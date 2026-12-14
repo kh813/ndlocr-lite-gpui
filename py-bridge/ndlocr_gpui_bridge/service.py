@@ -316,25 +316,75 @@ class NdlOcrBackendService:
                 self._args = self._parse_cli_args([])
 
             lang = str(self._config.get("langcode", "ja"))
-            self._emit(
-                "model_loading",
-                {"loading": True, "message": build_translations(lang)["loading_models"]},
-            )
+
+            def emit_loading(ratio: float, ja_msg: str, en_msg: str) -> None:
+                self._emit(
+                    "model_loading",
+                    {
+                        "loading": True,
+                        "ratio": max(0.0, min(1.0, float(ratio))),
+                        "message": ja_msg if lang == "ja" else en_msg,
+                    },
+                )
+
+            emit_loading(0.05, "OCRモデルを準備中…", "Preparing OCR models…")
 
             started = time.perf_counter()
             self._load_runtime_modules()
 
             assert self._source_dir is not None
-            from model_download import TABLE_MODEL, get_model_path, resolve_model_paths
+            from model_download import MODELS, TABLE_MODEL, get_model_path, model_cache_dir
 
             bundled_dir = _find_bundled_model_dir(self._source_dir)
-            resolve_model_paths(self._args, bundled_dir)
+            cache_dir = model_cache_dir()
 
+            model_items = list(MODELS.items())
+            if self._table_feature is not None:
+                model_items.append(("table_weights", TABLE_MODEL))
+            total_models = max(len(model_items), 1)
+
+            for idx, (option, (filename, expected_hash)) in enumerate(model_items):
+                if getattr(self._args, option, None) is not None:
+                    continue
+                is_cached = (bundled_dir / filename).is_file() or (cache_dir / filename).is_file()
+                ratio = 0.08 + 0.50 * (idx / total_models)
+                if is_cached:
+                    emit_loading(
+                        ratio,
+                        f"モデルを確認中 ({idx + 1}/{total_models}): {filename}",
+                        f"Checking model ({idx + 1}/{total_models}): {filename}",
+                    )
+                else:
+                    emit_loading(
+                        ratio,
+                        f"初回モデルをダウンロード中 ({idx + 1}/{total_models}): {filename}",
+                        f"Downloading model ({idx + 1}/{total_models}): {filename}",
+                    )
+                try:
+                    resolved_path = str(get_model_path(filename, expected_hash, bundled_dir))
+                    setattr(self._args, option, resolved_path)
+                except Exception as exc:
+                    if option == "table_weights":
+                        self._table_error = str(exc)
+                        print(
+                            f"[WARN] Table model download failed: {exc}",
+                            file=sys.stderr,
+                        )
+                    else:
+                        raise
+
+            emit_loading(0.62, "レイアウト認識モデルを読み込み中…", "Loading layout detector…")
             self._detector = self._ocr.get_detector(self._args)
+
+            emit_loading(0.74, "文字認識モデルを読み込み中 (1/3)…", "Loading recognizer (1/3)…")
             self._recognizer100 = self._ocr.get_recognizer(self._args)
+
+            emit_loading(0.82, "文字認識モデルを読み込み中 (2/3)…", "Loading recognizer (2/3)…")
             self._recognizer30 = self._ocr.get_recognizer(
                 self._args, weights_path=self._args.rec_weights30
             )
+
+            emit_loading(0.88, "文字認識モデルを読み込み中 (3/3)…", "Loading recognizer (3/3)…")
             self._recognizer50 = self._ocr.get_recognizer(
                 self._args, weights_path=self._args.rec_weights50
             )
@@ -342,13 +392,9 @@ class NdlOcrBackendService:
 
             self._table_recognizer = None
             self._table_ready = False
-            self._table_error = None
-            if self._table_feature is not None:
+            if self._table_feature is not None and self._table_error is None:
+                emit_loading(0.94, "表構造認識モデルを読み込み中…", "Loading table recognizer…")
                 try:
-                    if getattr(self._args, "table_weights", None) is None:
-                        self._args.table_weights = str(
-                            get_model_path(*TABLE_MODEL, bundled_dir)
-                        )
                     rec = self._table_feature.create_recognizer(self._args)
                     rec.load()
                     self._table_recognizer = rec

@@ -29,6 +29,13 @@ if [ "$(uname -s)" = "Darwin" ]; then
   cp "${BIN_SRC}" "${MACOS_DIR}/ndlocr-lite"
   chmod +x "${MACOS_DIR}/ndlocr-lite"
 
+  # Bundle py-bridge inside Resources so double-clicking .app can self-bootstrap venv without CLI.
+  cp -R "${REPO_ROOT}/py-bridge" "${RES_DIR}/py-bridge"
+  rm -rf \
+    "${RES_DIR}/py-bridge/tests" \
+    "${RES_DIR}/py-bridge/ndlocr_gpui_bridge/__pycache__" \
+    "${RES_DIR}/py-bridge/"*.egg-info
+
   cat > "${APP_BUNDLE}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -49,9 +56,9 @@ if [ "$(uname -s)" = "Darwin" ]; then
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.0.1</string>
+    <string>0.0.2</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>

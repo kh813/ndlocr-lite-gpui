@@ -1,4 +1,5 @@
 mod backend;
+mod bootstrap;
 mod capture;
 mod protocol;
 mod shortcuts;
@@ -62,13 +63,7 @@ fn main() {
             move |window, cx| {
                 let args = cli_args.clone();
                 let slot = Arc::clone(&open_slot);
-                cx.new(|cx| {
-                    let (view, backend) = AppView::new(args, window, cx);
-                    if let Ok(mut guard) = slot.lock() {
-                        *guard = backend;
-                    }
-                    view
-                })
+                cx.new(|cx| AppView::new(args, slot, window, cx))
             },
         )
         .detach_and_log_err(cx);

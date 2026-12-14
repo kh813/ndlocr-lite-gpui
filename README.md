@@ -9,7 +9,16 @@
 - **本家アップデート時に Rust バイナリ改変不要**: バージョン・日英翻訳・出力設定フォーム定義（`settings_schema`）を Python バックエンドから動的取得して描画するため、本家更新時は同列の `venv/` 内を更新するだけで追従できます。
 - **同列 `venv/` 構成**: `ndlocr-lite.app`（macOS） / `ndlocr-lite.exe`（Windows） / `ndlocr-lite`（Linux）と同列に `venv/` を配置します。
 
-## セットアップ & ビルド（macOS / Linux）
+## 使い方（macOS `.app` ダブルクリック起動）
+
+コマンドライン操作は不要です。`ndlocr-lite.app` をダブルクリックして起動すると、初回のみ自動でセットアップ画面が開き、プログレスバーを表示しながら以下を自動構成します。
+
+1. `uv` の検出（未導入の場合は自動取得）
+2. `.app` と同列に Python 3.12 仮想環境（`venv/`）を作成（書き込み不可環境では `~/Library/Application Support/ndlocr-lite-gpui/venv` へ自動フォールバック）
+3. 本家 `ndlocr-lite`（`flet` 除外）と `ndlocr-gpui-bridge` をインストール
+4. メイン画面へ自動遷移し、初回のみ ONNX モデルを自動ダウンロード
+
+## 開発者向けセットアップ & ビルド（macOS / Linux）
 
 前提: `uv` および Rust ツールチェーン（`cargo`）がインストールされていること。
 

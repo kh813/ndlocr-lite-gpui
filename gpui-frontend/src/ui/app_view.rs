@@ -1,4 +1,5 @@
 use crate::backend::BackendClient;
+use crate::bootstrap::{BOOTSTRAP_STEPS, BootstrapProgress, run_auto_bootstrap};
 use crate::capture::{CaptureRect, capture_fullscreen, crop_captured_image};
 use crate::protocol::{
     BackendEvent, Capabilities, CaptureOcrResult, CropOcrResult, InitializeResult, LocaleOption,
@@ -16,10 +17,10 @@ use gpui::{
 };
 use serde_json::{Map, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -75,6 +76,8 @@ impl RectSelection {
 }
 
 enum UiMessage {
+    BootstrapProgress(BootstrapProgress),
+    BootstrapFinished(Result<PathBuf, String>),
     BackendEvent(BackendEvent),
     ModelsLoaded(Result<ModelLoadResult, String>),
     LocaleUpdated(Result<SetLocaleResult, String>),
@@ -89,11 +92,20 @@ enum UiMessage {
 pub struct AppView {
     focus_handle: FocusHandle,
     backend: Option<Arc<BackendClient>>,
+    backend_slot: Arc<Mutex<Option<Arc<BackendClient>>>>,
     ui_tx: mpsc::Sender<UiMessage>,
     ui_rx: mpsc::Receiver<UiMessage>,
     cli_args: Vec<String>,
 
-    // Startup / fatal error
+    // Startup / auto-bootstrap / fatal error
+    bootstrap_active: bool,
+    bootstrap_step: usize,
+    bootstrap_ratio: f32,
+    bootstrap_message: String,
+    bootstrap_target_venv: String,
+    bootstrap_logs: VecDeque<String>,
+    bootstrap_error: Option<String>,
+    pending_connect_python: Option<PathBuf>,
     fatal_error: Option<String>,
     python_info: String,
 
@@ -152,9 +164,10 @@ pub struct AppView {
 impl AppView {
     pub fn new(
         cli_args: Vec<String>,
+        backend_slot: Arc<Mutex<Option<Arc<BackendClient>>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Self, Option<Arc<BackendClient>>) {
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -163,9 +176,18 @@ impl AppView {
         let mut view = Self {
             focus_handle,
             backend: None,
+            backend_slot,
             ui_tx,
             ui_rx,
             cli_args,
+            bootstrap_active: false,
+            bootstrap_step: 0,
+            bootstrap_ratio: 0.0,
+            bootstrap_message: String::new(),
+            bootstrap_target_venv: String::new(),
+            bootstrap_logs: VecDeque::with_capacity(120),
+            bootstrap_error: None,
+            pending_connect_python: None,
             fatal_error: None,
             python_info: String::new(),
             app_version: "2.0.0".to_string(),
@@ -218,8 +240,7 @@ impl AppView {
             copied_notice: None,
         };
 
-        view.connect_backend(window);
-        let backend_handle = view.backend.clone();
+        view.connect_or_bootstrap(window);
 
         // Poll background events/results onto the GPUI UI thread
         cx.spawn(async move |this, cx| {
@@ -239,21 +260,54 @@ impl AppView {
         })
         .detach();
 
-        (view, backend_handle)
+        view
     }
 
-    fn connect_backend(&mut self, window: &mut Window) {
+    fn connect_or_bootstrap(&mut self, window: &mut Window) {
         self.fatal_error = None;
-        let resolved = match venv::resolve_python() {
-            Ok(r) => r,
-            Err(err) => {
-                self.fatal_error = Some(err);
-                return;
+        self.bootstrap_error = None;
+        match venv::resolve_python() {
+            Ok(r) => {
+                self.bootstrap_active = false;
+                self.connect_with_python(r.python_path, window);
             }
-        };
-        self.python_info = resolved.python_path.display().to_string();
+            Err(_) => {
+                self.start_bootstrap();
+            }
+        }
+    }
 
-        let (client, event_rx) = match BackendClient::spawn(&resolved.python_path, &self.cli_args) {
+    fn start_bootstrap(&mut self) {
+        self.bootstrap_active = true;
+        self.bootstrap_error = None;
+        self.bootstrap_step = 0;
+        self.bootstrap_ratio = 0.02;
+        self.bootstrap_message = BOOTSTRAP_STEPS[0].0.to_string();
+        self.bootstrap_logs.clear();
+
+        let ui_tx = self.ui_tx.clone();
+        let (prog_tx, prog_rx) = mpsc::channel::<BootstrapProgress>();
+
+        let forward_tx = ui_tx.clone();
+        thread::spawn(move || {
+            for p in prog_rx {
+                if forward_tx.send(UiMessage::BootstrapProgress(p)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        thread::spawn(move || {
+            let res = run_auto_bootstrap(prog_tx);
+            let _ = ui_tx.send(UiMessage::BootstrapFinished(res));
+        });
+    }
+
+    fn connect_with_python(&mut self, python_path: PathBuf, window: &mut Window) {
+        self.fatal_error = None;
+        self.python_info = python_path.display().to_string();
+
+        let (client, event_rx) = match BackendClient::spawn(&python_path, &self.cli_args) {
             Ok(pair) => pair,
             Err(err) => {
                 self.fatal_error = Some(err);
@@ -276,12 +330,15 @@ impl AppView {
                 self.apply_initialize(init);
                 window.set_window_title(&format!("NDLOCR-Lite-GUI v{}", self.app_version));
                 self.backend = Some(Arc::clone(&client));
+                if let Ok(mut guard) = self.backend_slot.lock() {
+                    *guard = Some(Arc::clone(&client));
+                }
                 self.start_model_loading();
             }
             Err(err) => {
                 self.fatal_error = Some(format!(
                     "Failed to initialize Python bridge ({}):\n{}",
-                    resolved.python_path.display(),
+                    python_path.display(),
                     err
                 ));
             }
@@ -319,10 +376,36 @@ impl AppView {
         while let Ok(msg) = self.ui_rx.try_recv() {
             changed = true;
             match msg {
+                UiMessage::BootstrapProgress(p) => {
+                    self.bootstrap_step = p.step_index;
+                    self.bootstrap_ratio = p.ratio.clamp(0.0, 1.0);
+                    self.bootstrap_message = p.message;
+                    self.bootstrap_target_venv = p.target_venv.display().to_string();
+                    if let Some(line) = p.log_line {
+                        if self.bootstrap_logs.len() >= 80 {
+                            self.bootstrap_logs.pop_front();
+                        }
+                        self.bootstrap_logs.push_back(line);
+                    }
+                }
+                UiMessage::BootstrapFinished(res) => match res {
+                    Ok(py_path) => {
+                        self.bootstrap_ratio = 1.0;
+                        self.bootstrap_active = false;
+                        self.bootstrap_error = None;
+                        self.pending_connect_python = Some(py_path);
+                    }
+                    Err(err) => {
+                        self.bootstrap_error = Some(err);
+                    }
+                },
                 UiMessage::BackendEvent(ev) => match ev {
-                    BackendEvent::ModelLoading { message } => {
+                    BackendEvent::ModelLoading { message, ratio } => {
                         self.model_loading = true;
                         self.status_message = message;
+                        if let Some(r) = ratio {
+                            self.progress_ratio = Some(r.clamp(0.0, 1.0));
+                        }
                     }
                     BackendEvent::ModelLoaded(res) => {
                         self.model_loading = false;
@@ -2259,9 +2342,224 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(py_path) = self.pending_connect_python.take() {
+            self.connect_with_python(py_path, window);
+        }
+
         let theme = Theme::from_window(window);
 
-        // Fatal error screen (missing venv / backend crash)
+        // First-launch automatic bootstrap screen (progress bar + step checklist + live logs)
+        if self.bootstrap_active {
+            let pct = (self.bootstrap_ratio * 100.0).round() as u32;
+            let bar_width = 560.0_f32;
+            let fill_width = bar_width * self.bootstrap_ratio.clamp(0.0, 1.0);
+            let is_err = self.bootstrap_error.is_some();
+
+            let mut steps_list = div().flex().flex_col().gap_1p5().w_full();
+            for (idx, (ja_label, en_label)) in BOOTSTRAP_STEPS.iter().enumerate() {
+                let done = !is_err && (idx < self.bootstrap_step || pct >= 100);
+                let active = idx == self.bootstrap_step && pct < 100;
+                let (marker, marker_color, text_color) = if done {
+                    ("✓", theme.success, theme.text)
+                } else if active && is_err {
+                    ("✕", theme.danger, theme.danger)
+                } else if active {
+                    ("●", theme.accent, theme.text)
+                } else {
+                    ("○", theme.text_muted, theme.text_muted)
+                };
+                steps_list = steps_list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(18.0))
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(marker_color)
+                                .child(marker),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(text_color)
+                                .child(format!("{} / {}", ja_label, en_label)),
+                        ),
+                );
+            }
+
+            let mut log_col = div().flex().flex_col().gap_0p5().w_full();
+            for line in self.bootstrap_logs.iter().rev().take(18).rev() {
+                log_col = log_col.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(line.clone()),
+                );
+            }
+
+            return div()
+                .size_full()
+                .bg(theme.bg)
+                .p_8()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(640.0))
+                        .p_6()
+                        .rounded_xl()
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(if is_err { theme.danger } else { theme.border })
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.text)
+                                        .child("NDLOCR-Lite 初回自動セットアップ"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .child("初回のみ Python 実行環境（venv）と OCR パッケージを自動構築します。数分かかる場合があります。"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if is_err {
+                                                    theme.danger
+                                                } else {
+                                                    theme.text
+                                                })
+                                                .child(self.bootstrap_message.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme.accent)
+                                                .child(format!("{}%", pct)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(bar_width))
+                                        .h(px(12.0))
+                                        .rounded_full()
+                                        .bg(theme.surface_alt)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(px(fill_width))
+                                                .bg(if is_err {
+                                                    theme.danger
+                                                } else {
+                                                    theme.accent
+                                                }),
+                                        ),
+                                )
+                                .when(!self.bootstrap_target_venv.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.text_muted)
+                                            .truncate()
+                                            .child(format!(
+                                                "インストール先: {}",
+                                                self.bootstrap_target_venv
+                                            )),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .p_3()
+                                .rounded_lg()
+                                .bg(theme.surface_alt)
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(steps_list),
+                        )
+                        .child(
+                            div()
+                                .id("bootstrap-log-scroll")
+                                .h(px(160.0))
+                                .p_3()
+                                .rounded_lg()
+                                .bg(theme.surface_alt)
+                                .border_1()
+                                .border_color(theme.border)
+                                .overflow_y_scroll()
+                                .child(log_col),
+                        )
+                        .when_some(self.bootstrap_error.clone(), |d, err| {
+                            d.child(
+                                div()
+                                    .p_3()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(theme.danger)
+                                    .bg(theme.surface_alt)
+                                    .text_xs()
+                                    .text_color(theme.danger)
+                                    .child(err),
+                            )
+                            .child(
+                                div().flex().justify_end().child(Self::button(
+                                    "retry-bootstrap",
+                                    "再試行 / Retry Setup",
+                                    true,
+                                    true,
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        this.start_bootstrap();
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                            )
+                        }),
+                )
+                .into_any_element();
+        }
+
+        // Fatal error screen (backend crash)
         if let Some(err) = self.fatal_error.clone() {
             return div()
                 .size_full()
@@ -2308,7 +2606,7 @@ impl Render for AppView {
                                 false,
                                 theme,
                                 |this, window, cx| {
-                                    this.connect_backend(window);
+                                    this.connect_or_bootstrap(window);
                                     cx.notify();
                                 },
                                 cx,
@@ -2394,30 +2692,49 @@ impl Render for AppView {
         }
 
         // Progress bar
+        let progress_pct_text = self
+            .progress_ratio
+            .filter(|_| self.model_loading || self.ocr_running)
+            .map(|r| format!("{}%", (r.clamp(0.0, 1.0) * 100.0).round() as u32));
         let progress_fill_w = match self.progress_ratio {
             Some(r) => px(260.0 * r.clamp(0.0, 1.0)),
             None => px(80.0),
         };
         let progress_bar = div()
-            .w(px(260.0))
-            .h(px(8.0))
-            .rounded_full()
-            .bg(theme.surface_alt)
-            .border_1()
-            .border_color(theme.border)
-            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap_2()
             .child(
                 div()
-                    .h_full()
-                    .w(progress_fill_w)
-                    .bg(if self.model_loading {
-                        theme.warning
-                    } else if self.ocr_running {
-                        theme.accent
-                    } else {
-                        theme.success
-                    }),
-            );
+                    .w(px(260.0))
+                    .h(px(8.0))
+                    .rounded_full()
+                    .bg(theme.surface_alt)
+                    .border_1()
+                    .border_color(theme.border)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(progress_fill_w)
+                            .bg(if self.model_loading {
+                                theme.warning
+                            } else if self.ocr_running {
+                                theme.accent
+                            } else {
+                                theme.success
+                            }),
+                    ),
+            )
+            .when_some(progress_pct_text, |d, pct| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child(pct),
+                )
+            });
 
         let open_out_dir = self.config_string("selected_output_path");
 

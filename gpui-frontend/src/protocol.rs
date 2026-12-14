@@ -159,7 +159,7 @@ pub struct OcrProgressEvent {
 
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
-    ModelLoading { message: String },
+    ModelLoading { message: String, ratio: Option<f32> },
     ModelLoaded(ModelLoadResult),
     Status { message: String, busy: bool },
     OcrProgress(OcrProgressEvent),

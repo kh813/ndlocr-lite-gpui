@@ -131,7 +131,11 @@ impl BackendClient {
                                         .and_then(Value::as_str)
                                         .unwrap_or("Loading models...")
                                         .to_string();
-                                    let _ = tx.send(BackendEvent::ModelLoading { message });
+                                    let ratio = payload
+                                        .get("ratio")
+                                        .and_then(Value::as_f64)
+                                        .map(|v| v as f32);
+                                    let _ = tx.send(BackendEvent::ModelLoading { message, ratio });
                                 }
                                 "model_loaded" => {
                                     if let Ok(parsed) =

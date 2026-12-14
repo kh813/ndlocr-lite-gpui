@@ -8,7 +8,7 @@ pub struct ResolvedPython {
     pub base_dir: PathBuf,
 }
 
-fn candidate_venv_pythons(venv_dir: &Path) -> Vec<PathBuf> {
+pub fn candidate_venv_pythons(venv_dir: &Path) -> Vec<PathBuf> {
     if cfg!(windows) {
         vec![venv_dir.join("Scripts").join("python.exe")]
     } else {
@@ -19,9 +19,36 @@ fn candidate_venv_pythons(venv_dir: &Path) -> Vec<PathBuf> {
     }
 }
 
+pub fn user_app_support_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        home.join("Library")
+            .join("Application Support")
+            .join("ndlocr-lite-gpui")
+    }
+    #[cfg(windows)]
+    {
+        let root = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData").join("Local")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        root.join("ndlocr-lite-gpui")
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let root = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        root.join("ndlocr-lite-gpui")
+    }
+}
+
 /// Resolve the base directory alongside the executable (or alongside the `.app` bundle on macOS).
 pub fn resolve_app_base_dir(exe_path: &Path) -> PathBuf {
-    // On macOS, an app bundle runs from `<dir>/Foo.app/Contents/MacOS/<bin>`.
     if cfg!(target_os = "macos") {
         if let Some(macos_dir) = exe_path.parent() {
             if macos_dir.file_name().and_then(|s| s.to_str()) == Some("MacOS") {
@@ -45,17 +72,52 @@ pub fn resolve_app_base_dir(exe_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Locate the Python interpreter in priority order:
+/// Return the macOS `.app/Contents/Resources` directory when running from inside an app bundle.
+pub fn resolve_bundle_resources_dir(exe_path: &Path) -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return None;
+    }
+    Some(contents_dir.join("Resources"))
+}
+
+/// Verify that a candidate Python interpreter has both upstream `ocr` and `ndlocr_gpui_bridge` installed.
+pub fn is_python_environment_ready(python_path: &Path) -> bool {
+    if !python_path.is_file() {
+        return false;
+    }
+    let mut cmd = std::process::Command::new(python_path);
+    cmd.args([
+        "-c",
+        "import importlib.util, sys; sys.exit(0 if (importlib.util.find_spec('ocr') and importlib.util.find_spec('ndlocr_gpui_bridge')) else 1)",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Locate a ready Python interpreter in priority order:
 /// 1. `NDLOCR_PYTHON` environment variable
 /// 2. Sibling `venv/` next to executable or `.app` bundle
-/// 3. macOS `.app/Contents/Resources/venv` fallback (App Translocation safeguard)
-/// 4. Dev fallback: walking up from `target/{debug,release}` or current working directory
+/// 3. macOS `.app/Contents/Resources/venv` fallback
+/// 4. User app-support fallback (`~/Library/Application Support/ndlocr-lite-gpui/venv` etc.)
+/// 5. Dev fallback: walking up from `target/{debug,release}` or current working directory
 pub fn resolve_python() -> Result<ResolvedPython, String> {
     let mut searched: Vec<PathBuf> = Vec::new();
 
     if let Ok(env_py) = env::var("NDLOCR_PYTHON") {
         let p = PathBuf::from(env_py.trim());
-        if p.is_file() {
+        if is_python_environment_ready(&p) {
             let base = p
                 .parent()
                 .and_then(Path::parent)
@@ -75,7 +137,7 @@ pub fn resolve_python() -> Result<ResolvedPython, String> {
 
     // 2. Sibling venv/
     for candidate in candidate_venv_pythons(&base_dir.join("venv")) {
-        if candidate.is_file() {
+        if is_python_environment_ready(&candidate) {
             return Ok(ResolvedPython {
                 python_path: candidate,
                 base_dir,
@@ -85,45 +147,56 @@ pub fn resolve_python() -> Result<ResolvedPython, String> {
     }
 
     // 3. macOS .app/Contents/Resources/venv fallback
-    if cfg!(target_os = "macos") {
-        if let Some(contents_dir) = exe_path.parent().and_then(Path::parent) {
-            if contents_dir.file_name().and_then(|s| s.to_str()) == Some("Contents") {
-                for candidate in
-                    candidate_venv_pythons(&contents_dir.join("Resources").join("venv"))
-                {
-                    if candidate.is_file() {
-                        return Ok(ResolvedPython {
-                            python_path: candidate,
-                            base_dir,
-                        });
-                    }
-                    searched.push(candidate);
-                }
+    if let Some(res_dir) = resolve_bundle_resources_dir(&exe_path) {
+        for candidate in candidate_venv_pythons(&res_dir.join("venv")) {
+            if is_python_environment_ready(&candidate) {
+                return Ok(ResolvedPython {
+                    python_path: candidate,
+                    base_dir,
+                });
             }
+            searched.push(candidate);
         }
     }
 
-    // 4. Dev fallback: check ancestor directories (e.g. cargo run from gpui-frontend/target/debug)
-    let mut ancestor_roots = vec![base_dir.clone()];
-    if let Ok(cwd) = env::current_dir() {
-        ancestor_roots.push(cwd);
+    // 4. User app-support fallback venv
+    let support_venv = user_app_support_dir().join("venv");
+    for candidate in candidate_venv_pythons(&support_venv) {
+        if is_python_environment_ready(&candidate) {
+            return Ok(ResolvedPython {
+                python_path: candidate,
+                base_dir: user_app_support_dir(),
+            });
+        }
+        searched.push(candidate);
     }
-    for root in ancestor_roots {
-        let mut cursor = Some(root.as_path());
-        for _ in 0..5 {
-            if let Some(dir) = cursor {
-                for candidate in candidate_venv_pythons(&dir.join("venv")) {
-                    if candidate.is_file() {
-                        return Ok(ResolvedPython {
-                            python_path: candidate,
-                            base_dir: dir.to_path_buf(),
-                        });
+
+    // 5. Dev fallback: only when running from cargo target/{debug,release}
+    let is_cargo_target = exe_path
+        .components()
+        .any(|c| c.as_os_str() == "target");
+    if is_cargo_target {
+        let mut ancestor_roots = vec![base_dir.clone()];
+        if let Ok(cwd) = env::current_dir() {
+            ancestor_roots.push(cwd);
+        }
+        for root in ancestor_roots {
+            let mut cursor = Some(root.as_path());
+            for _ in 0..5 {
+                if let Some(dir) = cursor {
+                    for candidate in candidate_venv_pythons(&dir.join("venv")) {
+                        if is_python_environment_ready(&candidate) {
+                            return Ok(ResolvedPython {
+                                python_path: candidate,
+                                base_dir: dir.to_path_buf(),
+                            });
+                        }
+                        if !searched.contains(&candidate) {
+                            searched.push(candidate);
+                        }
                     }
-                    if !searched.contains(&candidate) {
-                        searched.push(candidate);
-                    }
+                    cursor = dir.parent();
                 }
-                cursor = dir.parent();
             }
         }
     }
@@ -134,7 +207,7 @@ pub fn resolve_python() -> Result<ResolvedPython, String> {
         .collect::<Vec<_>>()
         .join("\n");
     Err(format!(
-        "Python venv not found alongside the application.\nSearched paths:\n{}\n\nRun `./scripts/setup_venv.sh` to create `venv/` alongside the app, or set `NDLOCR_PYTHON`.",
+        "Python venv not ready.\nSearched paths:\n{}",
         list
     ))
 }
@@ -151,11 +224,19 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn resolves_base_dir_outside_macos_app_bundle() {
-        let exe = PathBuf::from("/Applications/ndlocr-bundle/ndlocr-lite.app/Contents/MacOS/ndlocr-lite");
+    fn resolves_base_dir_and_resources_for_macos_app_bundle() {
+        let exe = PathBuf::from(
+            "/Applications/ndlocr-bundle/ndlocr-lite.app/Contents/MacOS/ndlocr-lite",
+        );
         assert_eq!(
             resolve_app_base_dir(&exe),
             PathBuf::from("/Applications/ndlocr-bundle")
+        );
+        assert_eq!(
+            resolve_bundle_resources_dir(&exe),
+            Some(PathBuf::from(
+                "/Applications/ndlocr-bundle/ndlocr-lite.app/Contents/Resources"
+            ))
         );
     }
 
