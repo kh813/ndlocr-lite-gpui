@@ -1,9 +1,13 @@
 [package]
 name = "ndlocr-lite-gpui"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "Apache-2.0"
-description = "Cross-platform Rust + GPUI frontend and MCP server for NDLOCR-Lite"
+description = "NDLOCR-Lite Alt: Unofficial cross-platform Rust + GPUI frontend and MCP server for NDLOCR-Lite"
+
+[[bin]]
+name = "ndlocr-lite-alt"
+path = "src/main.rs"
 
 [dependencies]
 gpui = "0.3.0"
@@ -15,3 +19,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 xcap = "0.10.1"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"

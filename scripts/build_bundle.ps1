@@ -14,7 +14,7 @@ if ([string]::IsNullOrWhiteSpace($OutputDir)) {
 Write-Host "==> Building gpui-frontend (release, Windows x64)"
 cargo build --release --manifest-path (Join-Path $RepoRoot "gpui-frontend\Cargo.toml")
 
-$BinSrc = Join-Path $RepoRoot "gpui-frontend\target\release\ndlocr-lite-gpui.exe"
+$BinSrc = Join-Path $RepoRoot "gpui-frontend\target\release\ndlocr-lite-alt.exe"
 if (-not (Test-Path $BinSrc)) {
     throw "Release binary not found: $BinSrc"
 }
@@ -24,7 +24,7 @@ if (Test-Path $OutputDir) {
 }
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
-Copy-Item $BinSrc (Join-Path $OutputDir "ndlocr-lite.exe")
+Copy-Item $BinSrc (Join-Path $OutputDir "ndlocr-lite-alt.exe")
 Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $OutputDir "README.md")
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $OutputDir "LICENSE")
 

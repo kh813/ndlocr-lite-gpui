@@ -388,7 +388,8 @@ pub fn download_and_schedule_gui_update(
         })?;
         let exe_path = env::current_exe().map_err(|e| e.to_string())?;
         let target_app = current_macos_app_bundle(&exe_path).ok_or_else(|| {
-            "Self-update requires running from ndlocr-lite.app bundle (not cargo run).".to_string()
+            "Self-update requires running from ndlocr-lite-alt.app bundle (not cargo run)."
+                .to_string()
         })?;
         let parent_dir = resolve_app_base_dir(&exe_path);
 
@@ -441,7 +442,7 @@ pub fn download_and_schedule_gui_update(
         run_streamed_step(tar_cmd, 0.68, 0.80, "アーカイブを展開中…", &tx)?;
 
         let new_app = find_extracted_app_bundle(&extract_dir).ok_or_else(|| {
-            "Downloaded archive did not contain a valid ndlocr-lite.app bundle.".to_string()
+            "Downloaded archive did not contain a valid .app bundle.".to_string()
         })?;
 
         // 3. Also refresh ndlocr-gpui-bridge in existing venv if bundled inside the new .app

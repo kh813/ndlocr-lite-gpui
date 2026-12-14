@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag name to build and attach assets (e.g. v0.1.1)"
+        description: "Existing tag name to build and attach assets (e.g. v0.1.2)"
         required: true
         type: string
 
@@ -58,18 +58,18 @@ jobs:
           TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           STAGE="$(mktemp -d)"
-          PKG="${STAGE}/ndlocr-lite-gpui-${TAG}-macos-arm64"
+          PKG="${STAGE}/ndlocr-lite-alt-${TAG}-macos-arm64"
           mkdir -p "$PKG"
-          cp -R ndlocr-lite.app "$PKG/"
+          cp -R ndlocr-lite-alt.app "$PKG/"
           cp README.md LICENSE "$PKG/"
           mkdir -p dist
-          tar -czf "dist/ndlocr-lite-gpui-${TAG}-macos-arm64.tar.gz" -C "$STAGE" "ndlocr-lite-gpui-${TAG}-macos-arm64"
+          tar -czf "dist/ndlocr-lite-alt-${TAG}-macos-arm64.tar.gz" -C "$STAGE" "ndlocr-lite-alt-${TAG}-macos-arm64"
           rm -rf "$STAGE"
       - name: Upload macOS arm64 asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
-        run: gh release upload "$TAG" "dist/ndlocr-lite-gpui-${TAG}-macos-arm64.tar.gz" --clobber
+        run: gh release upload "$TAG" "dist/ndlocr-lite-alt-${TAG}-macos-arm64.tar.gz" --clobber
 
   build-windows-x64:
     needs: prepare-release
@@ -91,8 +91,8 @@ jobs:
         env:
           TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
-          $stageDir = "dist\ndlocr-lite-gpui-$env:TAG-windows-x64"
-          $zipPath = "dist\ndlocr-lite-gpui-$env:TAG-windows-x64.zip"
+          $stageDir = "dist\ndlocr-lite-alt-$env:TAG-windows-x64"
+          $zipPath = "dist\ndlocr-lite-alt-$env:TAG-windows-x64.zip"
           ./scripts/build_bundle.ps1 -OutputDir $stageDir -ArchivePath $zipPath
       - name: Run full Python bridge & Windows release MCP binary E2E tests
         shell: pwsh
@@ -102,4 +102,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
-        run: gh release upload "$TAG" "dist/ndlocr-lite-gpui-${TAG}-windows-x64.zip" --clobber
+        run: gh release upload "$TAG" "dist/ndlocr-lite-alt-${TAG}-windows-x64.zip" --clobber

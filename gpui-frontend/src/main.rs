@@ -30,7 +30,7 @@ fn main() {
             std::process::exit(code);
         }
         if matches!(first, "--version" | "-V") {
-            println!("ndlocr-lite-gpui {}", env!("CARGO_PKG_VERSION"));
+            println!("ndlocr-lite-alt {}", env!("CARGO_PKG_VERSION"));
             return;
         }
     }
@@ -72,7 +72,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(1024.0), px(820.0))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("NDLOCR-Lite-GUI".into()),
+                    title: Some("NDLOCR-Lite Alt".into()),
                     ..Default::default()
                 }),
                 ..Default::default()

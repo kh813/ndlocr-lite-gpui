@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const MCP_SERVER_NAME: &str = "ndlocr-lite-gpui";
+pub const MCP_SERVER_NAME: &str = "ndlocr-lite-alt";
 pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];

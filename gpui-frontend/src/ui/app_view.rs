@@ -358,7 +358,10 @@ impl AppView {
         match client.initialize(&self.cli_args) {
             Ok(init) => {
                 self.apply_initialize(init);
-                window.set_window_title(&format!("NDLOCR-Lite-GUI v{}", self.app_version));
+                window.set_window_title(&format!(
+                    "NDLOCR-Lite Alt v{} (Engine v{})",
+                    CURRENT_GUI_VERSION, self.app_version
+                ));
                 self.backend = Some(Arc::clone(&client));
                 if let Ok(mut guard) = self.backend_slot.lock() {
                     *guard = Some(Arc::clone(&client));
@@ -3038,7 +3041,7 @@ impl Render for AppView {
                                         .text_xl()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(theme.text)
-                                        .child("NDLOCR-Lite 初回自動セットアップ"),
+                                        .child("NDLOCR-Lite Alt 初回自動セットアップ"),
                                 )
                                 .child(
                                     div()
@@ -3376,8 +3379,8 @@ impl Render for AppView {
                                     .text_xs()
                                     .text_color(theme.text_muted)
                                     .child(format!(
-                                        "NDLOCR-Lite v{} / GPUI v{}",
-                                        self.app_version, CURRENT_GUI_VERSION
+                                        "NDLOCR-Lite Alt v{} / Engine v{}",
+                                        CURRENT_GUI_VERSION, self.app_version
                                     )),
                             )
                             .child(Self::button(

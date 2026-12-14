@@ -13,11 +13,11 @@ import unittest
 def _find_mcp_binary() -> Path | None:
     repo_root = Path(__file__).resolve().parents[2]
     candidates = [
-        repo_root / "ndlocr-lite.app" / "Contents" / "MacOS" / "ndlocr-lite",
-        repo_root / "gpui-frontend" / "target" / "release" / "ndlocr-lite-gpui",
-        repo_root / "gpui-frontend" / "target" / "release" / "ndlocr-lite-gpui.exe",
-        repo_root / "gpui-frontend" / "target" / "debug" / "ndlocr-lite-gpui",
-        repo_root / "gpui-frontend" / "target" / "debug" / "ndlocr-lite-gpui.exe",
+        repo_root / "ndlocr-lite-alt.app" / "Contents" / "MacOS" / "ndlocr-lite-alt",
+        repo_root / "gpui-frontend" / "target" / "release" / "ndlocr-lite-alt",
+        repo_root / "gpui-frontend" / "target" / "release" / "ndlocr-lite-alt.exe",
+        repo_root / "gpui-frontend" / "target" / "debug" / "ndlocr-lite-alt",
+        repo_root / "gpui-frontend" / "target" / "debug" / "ndlocr-lite-alt.exe",
     ]
     for c in candidates:
         if c.is_file():
@@ -90,7 +90,7 @@ class TestMcpBinaryE2E(unittest.TestCase):
                 )
                 assert init is not None
                 self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
-                self.assertEqual(init["result"]["serverInfo"]["name"], "ndlocr-lite-gpui")
+                self.assertEqual(init["result"]["serverInfo"]["name"], "ndlocr-lite-alt")
 
                 # Notification produces no response
                 mcp.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -127,7 +127,7 @@ class TestMcpBinaryE2E(unittest.TestCase):
                 assert status is not None
                 self.assertFalse(status["result"]["isError"])
                 payload = json.loads(status["result"]["content"][0]["text"])
-                self.assertEqual(payload["server"], "ndlocr-lite-gpui")
+                self.assertEqual(payload["server"], "ndlocr-lite-alt")
                 self.assertTrue(payload["ocr_version"])
 
                 # get_config -> update_config -> get_config roundtrip

@@ -1,33 +1,39 @@
-# NDLOCR-Lite GPUI Frontend & MCP Server
+<p align="center">
+  <img src="./assets/icon-1024.png" width="112" alt="NDLOCR-Lite Alt Icon" />
+</p>
 
-本家 [ndl-lab/ndlocr-lite](https://github.com/ndl-lab/ndlocr-lite) の Python OCR 実装を無改変のまま利用し、GUI 層と **MCP（Model Context Protocol）サーバー** を **Rust + GPUI** で提供するネイティブアプリケーションです。
+# NDLOCR-Lite Alt
+
+本家 [ndl-lab/ndlocr-lite](https://github.com/ndl-lab/ndlocr-lite) の Python OCR 実装を無改変のまま利用し、GUI 層と **MCP（Model Context Protocol）サーバー** を **Rust + GPUI** で提供する**非公式サードパーティ製**ネイティブフロントエンドです。
+
+> **免責・非公式の明記**: 本プロジェクト（`NDLOCR-Lite Alt`）は独立した個人開発の OSS であり、国立国会図書館（NDL）による公式アプリケーションではありません。また、本リポジトリのソースコードおよび専用アイコンはすべてオリジナル（Apache-2.0）であり、本家 `ndlocr-lite` の公式アイコンや配布バイナリは同梱していません。
 
 ## サポート対象 OS
 
 | OS | サポート区分 | 配布物・位置づけ |
 |---|---|---|
-| **macOS**（Apple Silicon / 最新 macOS） | **メインサポート（Primary）** | ビルド済み `ndlocr-lite.app`（`.tar.gz`）をリリース配布。本家 Flet 版が起動できない最新 macOS 環境向けの代替。 |
-| **Windows**（x64） | **サブサポート（Secondary）** | GitHub Actions でビルド済み `ndlocr-lite.exe`（`.zip`）をリリース配布。軽量・高速起動や MCP サーバー用途向け。 |
+| **macOS**（Apple Silicon / 最新 macOS） | **メインサポート（Primary）** | ビルド済み `ndlocr-lite-alt.app`（`.tar.gz`）をリリース配布。本家 Flet 版が起動できない最新 macOS 環境向けの代替。 |
+| **Windows**（x64） | **サブサポート（Secondary）** | GitHub Actions でビルド済み `ndlocr-lite-alt.exe`（`.zip`）をリリース配布。軽量・高速起動や MCP サーバー用途向け。 |
 | **Linux** | **Best-effort** | ソースからビルド可能。 |
 
 ## 特長
 
 - **最新 macOS（macOS 27 / Apple Silicon）対応**: Flet / Flutter ランタイムを使わず、Rust + GPUI のネイティブアプリとして起動します。
 - **ダブルクリック自動セットアップ**: 初回起動時にプログレスバー付きで `uv`・Python 3.12 `venv`・本家 `ndlocr-lite`（`flet` 除外）・ONNX モデルを自動構築します。
-- **MCP サーバー内蔵（`--mcp`）**: 同じバイナリを Claude Desktop / Cursor / Antigravity / Zed 等の MCP クライアントに登録し、AI エージェントからローカル日本語 OCR を直接呼び出せます。
+- **MCP サーバー内蔵（`--mcp`）**: 同じバイナリを Gemini CLI / Claude Code / Claude Desktop / Cursor / Antigravity 等の MCP クライアントに登録し、AI エージェントからローカル日本語 OCR を直接操作できます。
 - **本家 Python 実装を 100% 維持**: DEIMv2 / PARSeq / TableCenterNet / 読み順整序 / TXT・JSON・XML・TEI・Markdown・HTML・透明テキスト付 PDF・Text DAISY 出力はすべて本家パッケージを直接呼び出します。
 - **アプリ内アップデート**: GUI 本体（GitHub Releases）および OCR エンジン本体（PyPI `ndlocr-lite` の `venv` 内更新）の両方をアプリ内から更新できます。
 
 ## 使い方（GUI）
 
 ### macOS（Apple Silicon）
-1. [Releases](https://github.com/kh813/ndlocr-lite-gpui/releases) から `ndlocr-lite-gpui-v*-macos-arm64.tar.gz` をダウンロードして展開します。
-2. `ndlocr-lite.app` をダブルクリックして起動します（初回のみ自動で `venv/` と ONNX モデルが構成されます）。
-   - 未署名アプリの警告が出る場合は、「システム設定」→「プライバシーとセキュリティ」から許可するか、`xattr -dr com.apple.quarantine ndlocr-lite.app` を実行してください。
+1. [Releases](https://github.com/kh813/ndlocr-lite-gpui/releases) から `ndlocr-lite-alt-v*-macos-arm64.tar.gz` をダウンロードして展開します。
+2. `ndlocr-lite-alt.app` をダブルクリックして起動します（初回のみ自動で `venv/` と ONNX モデルが構成されます）。
+   - 未署名アプリの警告が出る場合は、「システム設定」→「プライバシーとセキュリティ」から許可するか、`xattr -dr com.apple.quarantine ndlocr-lite-alt.app` を実行してください。
 
 ### Windows（x64）
-1. [Releases](https://github.com/kh813/ndlocr-lite-gpui/releases) から `ndlocr-lite-gpui-v*-windows-x64.zip` をダウンロードして展開します。
-2. 展開先フォルダの `ndlocr-lite.exe` をダブルクリックして起動します（初回のみ同列に `venv\` が自動構成されます）。
+1. [Releases](https://github.com/kh813/ndlocr-lite-gpui/releases) から `ndlocr-lite-alt-v*-windows-x64.zip` をダウンロードして展開します。
+2. 展開先フォルダの `ndlocr-lite-alt.exe` をダブルクリックして起動します（初回のみ同列に `venv\` が自動構成されます）。
 
 ## 使い方（MCP サーバー：Gemini / Claude Code / Claude Desktop / Cursor 等）
 
@@ -36,39 +42,39 @@ GUI アプリを一度起動して `venv` を構築したあと、同じ実行�
 ### Claude Code への登録例
 ```bash
 # macOS
-claude mcp add ndlocr-lite -- /path/to/ndlocr-lite.app/Contents/MacOS/ndlocr-lite --mcp
+claude mcp add ndlocr-lite-alt -- /path/to/ndlocr-lite-alt.app/Contents/MacOS/ndlocr-lite-alt --mcp
 
 # Windows (PowerShell)
-claude mcp add ndlocr-lite -- C:\path\to\ndlocr-lite-gpui\ndlocr-lite.exe --mcp
+claude mcp add ndlocr-lite-alt -- C:\path\to\ndlocr-lite-alt\ndlocr-lite-alt.exe --mcp
 ```
 
 ### Gemini CLI への登録例
 ```bash
 # macOS
-gemini mcp add ndlocr-lite /path/to/ndlocr-lite.app/Contents/MacOS/ndlocr-lite --mcp
+gemini mcp add ndlocr-lite-alt /path/to/ndlocr-lite-alt.app/Contents/MacOS/ndlocr-lite-alt --mcp
 
 # Windows (PowerShell)
-gemini mcp add ndlocr-lite C:\path\to\ndlocr-lite-gpui\ndlocr-lite.exe --mcp
+gemini mcp add ndlocr-lite-alt C:\path\to\ndlocr-lite-alt\ndlocr-lite-alt.exe --mcp
 ```
 
 ### JSON 設定例（Claude Desktop / Cursor / Antigravity 等）
 ```json
 {
   "mcpServers": {
-    "ndlocr-lite": {
-      "command": "/path/to/ndlocr-lite.app/Contents/MacOS/ndlocr-lite",
+    "ndlocr-lite-alt": {
+      "command": "/path/to/ndlocr-lite-alt.app/Contents/MacOS/ndlocr-lite-alt",
       "args": ["--mcp"]
     }
   }
 }
 ```
-Windows の場合は `"command": "C:\\path\\to\\ndlocr-lite-gpui\\ndlocr-lite.exe"` を指定してください。
+Windows の場合は `"command": "C:\\path\\to\\ndlocr-lite-alt\\ndlocr-lite-alt.exe"` を指定してください。
 
 ### 提供する MCP ツール（全 8 ツール）
 
 | ツール名 | 概要 |
 |---|---|
-| `get_ocr_status` | NDLOCR-Lite / GPUI バージョン、Python `venv` パス、対応拡張子、モデル読込状態を取得 |
+| `get_ocr_status` | NDLOCR-Lite / Alt バージョン、Python `venv` パス、対応拡張子、モデル読込状態を取得 |
 | `get_config` | 現在の設定（`userconf.yaml`）および動的設定スキーマを取得 |
 | `update_config` | 出力形式・PDF 解像度・出力先・言語・表構造・異体字包摂などの設定を更新・保存 |
 | `ocr_image` | 単一の画像ファイルまたは PDF を OCR し、Markdown / プレーンテキストを返却（`output_dir` 指定時は各種形式のファイルも保存） |
@@ -99,7 +105,7 @@ NDLOCR_RUN_MODEL_TESTS=1 ./scripts/run_tests.sh
 
 ## ライセンス
 
-本リポジトリ（Rust + GPUI フロントエンド、MCP サーバー、および Python ブリッジ）は GPUI のライセンスを継承し、**Apache License, Version 2.0** の下で公開します。詳細は [LICENSE](./LICENSE) を参照してください。
+本リポジトリ（Rust + GPUI フロントエンド、MCP サーバー、Python ブリッジ、および専用オリジナルアイコン）は GPUI のライセンスを継承し、**Apache License, Version 2.0** の下で公開します。詳細は [LICENSE](./LICENSE) を参照してください。
 
 なお、実行時に利用する本家 [ndl-lab/ndlocr-lite](https://github.com/ndl-lab/ndlocr-lite) および学習済みモデルには本家ライセンス（CC BY 4.0、DINOv3 ライセンス、DEIMv2 Apache-2.0 等）が適用されます。
 
