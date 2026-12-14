@@ -1,5 +1,7 @@
 use crate::backend::BackendClient;
+use crate::capture::{CaptureRect, capture_fullscreen, crop_captured_image};
 use crate::protocol::{Capabilities, InitializeResult, PagePreview};
+use crate::updater::check_all_updates;
 use crate::venv;
 use serde_json::{Map, Value, json};
 use std::fs;
@@ -148,6 +150,29 @@ impl McpServer {
                 }
             },
             {
+                "name": "get_config",
+                "description": "Get the current persisted NDLOCR-Lite GUI/OCR configuration (userconf.yaml) and backend-driven settings schema.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "update_config",
+                "description": "Update and persist NDLOCR-Lite configuration options (e.g. output formats txt/json/xml/tei/markdown/html/pdf/text_daisy, visualize, pdf_resolution, character_inclusion, table_structure, selected_output_path, langcode).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "patch": {
+                            "type": "object",
+                            "description": "Key-value pairs to merge into userconf.yaml."
+                        }
+                    },
+                    "required": ["patch"]
+                }
+            },
+            {
                 "name": "ocr_image",
                 "description": "Run Japanese/English OCR (NDLOCR-Lite: DEIMv2 + PARSeq + reading order + optional TableCenterNet) on an image file (jpg, png, tiff, jp2, bmp, webp) or PDF file and return recognized text/Markdown.",
                 "inputSchema": {
@@ -247,6 +272,35 @@ impl McpServer {
                     },
                     "required": ["image_path", "x", "y", "width", "height"]
                 }
+            },
+            {
+                "name": "ocr_screen_capture",
+                "description": "Capture the current screen (full screen or optional rectangular region x, y, width, height) and run NDLOCR-Lite OCR on it.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "integer", "minimum": 0, "description": "Optional left X coordinate in pixels." },
+                        "y": { "type": "integer", "minimum": 0, "description": "Optional top Y coordinate in pixels." },
+                        "width": { "type": "integer", "minimum": 6, "description": "Optional capture width in pixels." },
+                        "height": { "type": "integer", "minimum": 6, "description": "Optional capture height in pixels." },
+                        "output_dir": { "type": "string", "description": "Optional output directory." },
+                        "format": {
+                            "type": "string",
+                            "enum": ["markdown", "text", "both"],
+                            "default": "markdown"
+                        },
+                        "table_structure": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "check_updates",
+                "description": "Check GitHub Releases (GPUI frontend) and PyPI (upstream ndlocr-lite) for available updates.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
             }
         ])
     }
@@ -279,6 +333,36 @@ impl McpServer {
                     "supported_extensions": init.map(|i| &i.supported_extensions),
                 });
                 serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+            }
+            "get_config" => {
+                let _ = self.ensure_backend()?;
+                let init = self
+                    .init_info
+                    .as_ref()
+                    .ok_or_else(|| "Backend not initialized".to_string())?;
+                let payload = json!({
+                    "locale": init.locale,
+                    "config": init.config,
+                    "settings_schema": init.settings_schema,
+                });
+                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+            }
+            "update_config" => {
+                let patch = args
+                    .get("patch")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .ok_or_else(|| "Missing required object argument `patch`".to_string())?;
+                if patch.is_empty() {
+                    return Err("`patch` object must not be empty".to_string());
+                }
+                let client = self.ensure_backend()?;
+                let updated = client.update_config(patch)?;
+                if let Some(init) = &mut self.init_info {
+                    init.config = updated.config.clone();
+                }
+                serde_json::to_string_pretty(&json!({ "config": updated.config }))
+                    .map_err(|e| e.to_string())
             }
             "ocr_image" => {
                 let path = args
@@ -424,6 +508,111 @@ impl McpServer {
                     }
                 };
                 Ok(text)
+            }
+            "ocr_screen_capture" => {
+                let full_path = capture_fullscreen()?;
+                let region_args = (
+                    args.get("x").and_then(Value::as_u64),
+                    args.get("y").and_then(Value::as_u64),
+                    args.get("width").and_then(Value::as_u64),
+                    args.get("height").and_then(Value::as_u64),
+                );
+                let target_path = match region_args {
+                    (Some(x), Some(y), Some(w), Some(h)) => {
+                        let cropped = crop_captured_image(
+                            &full_path,
+                            CaptureRect {
+                                x: x as u32,
+                                y: y as u32,
+                                width: w as u32,
+                                height: h as u32,
+                            },
+                        )?;
+                        let _ = fs::remove_file(&full_path);
+                        cropped
+                    }
+                    (None, None, None, None) => full_path,
+                    _ => {
+                        let _ = fs::remove_file(&full_path);
+                        return Err(
+                            "Provide either all of `x`, `y`, `width`, `height` or none of them."
+                                .to_string(),
+                        );
+                    }
+                };
+                let format = args
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .unwrap_or("markdown");
+                let enable_table = args.get("table_structure").and_then(Value::as_bool);
+                let explicit_out = args
+                    .get("output_dir")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let temp_out = if explicit_out.is_none() {
+                    Some(Self::make_temp_output_dir("cap")?)
+                } else {
+                    None
+                };
+                let out_dir = explicit_out
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| temp_out.as_ref().unwrap().to_string_lossy().to_string());
+
+                let client = self.ensure_models()?;
+                let res = client.run_capture_ocr(
+                    &target_path.to_string_lossy(),
+                    &out_dir,
+                    enable_table,
+                );
+                let _ = fs::remove_file(&target_path);
+                if let Some(tmp) = temp_out {
+                    let _ = fs::remove_dir_all(tmp);
+                }
+                let done = res?;
+                Ok(match format {
+                    "text" | "plain" => done.plain_text,
+                    "both" => format!(
+                        "### Plain Text\n{}\n\n### Markdown\n{}",
+                        done.plain_text, done.markdown_text
+                    ),
+                    _ => {
+                        if done.markdown_text.is_empty() {
+                            done.plain_text
+                        } else {
+                            done.markdown_text
+                        }
+                    }
+                })
+            }
+            "check_updates" => {
+                let current_ocr = self
+                    .init_info
+                    .as_ref()
+                    .map(|i| i.app_version.clone())
+                    .unwrap_or_else(|| "2.0.0".to_string());
+                let res = check_all_updates(&current_ocr);
+                let payload = json!({
+                    "gui": match res.gui {
+                        Ok(g) => json!({
+                            "current": MCP_SERVER_VERSION,
+                            "latest": g.tag_name,
+                            "has_update": g.has_update,
+                            "url": g.html_url,
+                            "asset_url": g.asset_url,
+                        }),
+                        Err(e) => json!({ "error": e }),
+                    },
+                    "upstream_ocr": match res.upstream {
+                        Ok(u) => json!({
+                            "current": current_ocr,
+                            "latest": u.latest_version,
+                            "has_update": u.has_update,
+                            "url": u.url,
+                        }),
+                        Err(e) => json!({ "error": e }),
+                    }
+                });
+                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
             }
             _ => Err(format!("Unknown tool: {}", name)),
         }
@@ -605,7 +794,16 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["get_ocr_status", "ocr_image", "ocr_directory", "ocr_crop"]
+            vec![
+                "get_ocr_status",
+                "get_config",
+                "update_config",
+                "ocr_image",
+                "ocr_directory",
+                "ocr_crop",
+                "ocr_screen_capture",
+                "check_updates",
+            ]
         );
 
         let unknown_resp = server
@@ -617,22 +815,37 @@ mod tests {
     #[test]
     fn mcp_tools_call_returns_structured_tool_error_for_missing_args() {
         let mut server = McpServer::new(vec![]);
-        let resp = server
-            .handle_message(&json!({
-                "jsonrpc": "2.0",
-                "id": 10,
-                "method": "tools/call",
-                "params": {
-                    "name": "ocr_image",
-                    "arguments": {}
-                }
-            }))
-            .expect("tools/call returns response");
-        assert_eq!(resp["result"]["isError"], true);
-        let text = resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(text.contains("Missing required argument `path`"));
+        for (tool, args, expected) in [
+            ("ocr_image", json!({}), "Missing required argument `path`"),
+            ("ocr_directory", json!({ "path": "/tmp" }), "Missing required argument `output_dir`"),
+            ("ocr_crop", json!({ "image_path": "a.png", "x": 0 }), "Missing integer argument `y`"),
+            ("update_config", json!({}), "Missing required object argument `patch`"),
+            ("update_config", json!({ "patch": {} }), "`patch` object must not be empty"),
+            ("nonexistent_tool", json!({}), "Unknown tool"),
+        ] {
+            let resp = server
+                .handle_message(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool,
+                        "arguments": args
+                    }
+                }))
+                .expect("tools/call returns response");
+            assert_eq!(resp["result"]["isError"], true, "tool={} should error", tool);
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                text.contains(expected),
+                "tool={} expected '{}' in '{}'",
+                tool,
+                expected,
+                text
+            );
+        }
     }
 
     #[test]

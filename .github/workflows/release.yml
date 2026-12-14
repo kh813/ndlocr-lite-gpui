@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag name to build and attach assets (e.g. v0.1.0)"
+        description: "Existing tag name to build and attach assets (e.g. v0.1.1)"
         required: true
         type: string
 
@@ -44,30 +44,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: gpui-frontend -> target
-      - name: Run Rust unit tests
-        run: cargo test --manifest-path gpui-frontend/Cargo.toml
-      - name: Build macOS arm64 bundle and archive
+      - name: Setup venv & run full Rust + Python + MCP tests
+        run: |
+          ./scripts/setup_venv.sh ndlocr-lite ./venv
+          ./scripts/build_bundle.sh "$PWD"
+          ./scripts/run_tests.sh
+      - name: Package macOS arm64 release archive
         env:
           TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
-          ./scripts/build_bundle.sh "$PWD"
-          # Smoke test MCP stdio mode on release binary
-          python3 - <<'PY'
-          import json, subprocess
-          proc = subprocess.Popen(
-              ["./ndlocr-lite.app/Contents/MacOS/ndlocr-lite", "--mcp"],
-              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
-          )
-          proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}) + "\n")
-          proc.stdin.flush()
-          resp = json.loads(proc.stdout.readline())
-          assert resp["result"]["serverInfo"]["name"] == "ndlocr-lite-gpui"
-          proc.stdin.close()
-          assert proc.wait(timeout=10) == 0
-          PY
           STAGE="$(mktemp -d)"
           PKG="${STAGE}/ndlocr-lite-gpui-${TAG}-macos-arm64"
           mkdir -p "$PKG"
@@ -88,12 +77,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: gpui-frontend -> target
-      - name: Run Rust unit tests
-        run: cargo test --manifest-path gpui-frontend/Cargo.toml
-      - name: Build Windows x64 bundle and zip
+      - name: Setup venv & run full Rust tests
+        shell: pwsh
+        run: |
+          ./scripts/setup_venv.ps1 -UpstreamSource ndlocr-lite -VenvDir .\venv
+          cargo test --manifest-path gpui-frontend\Cargo.toml
+      - name: Build Windows x64 release bundle and zip
         shell: pwsh
         env:
           TAG: ${{ needs.prepare-release.outputs.tag }}
@@ -101,14 +94,11 @@ jobs:
           $stageDir = "dist\ndlocr-lite-gpui-$env:TAG-windows-x64"
           $zipPath = "dist\ndlocr-lite-gpui-$env:TAG-windows-x64.zip"
           ./scripts/build_bundle.ps1 -OutputDir $stageDir -ArchivePath $zipPath
-      - name: Smoke-test Windows release binary in MCP stdio mode
+      - name: Run full Python bridge & Windows release MCP binary E2E tests
         shell: pwsh
-        env:
-          TAG: ${{ needs.prepare-release.outputs.tag }}
-        run: |
-          $bin = "dist\ndlocr-lite-gpui-$env:TAG-windows-x64\ndlocr-lite.exe"
-          python -c "import json, subprocess, sys; p=subprocess.Popen([sys.argv[1], '--mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True); p.stdin.write(json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-03-26'}})+'\n'); p.stdin.flush(); r=json.loads(p.stdout.readline()); assert r['result']['serverInfo']['name']=='ndlocr-lite-gpui'; p.stdin.close(); assert p.wait(timeout=10)==0; print('[OK] Windows release MCP stdio passed!')" $bin
+        run: .\venv\Scripts\python.exe -m unittest discover -s py-bridge\tests -v
       - name: Upload Windows x64 asset
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare-release.outputs.tag }}

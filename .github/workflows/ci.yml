@@ -6,58 +6,44 @@ on:
   pull_request:
 
 jobs:
-  rust-and-mcp-check:
+  full-cross-platform-test:
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
-            bin: gpui-frontend/target/debug/ndlocr-lite-gpui
+            is_win: false
           - os: windows-latest
-            bin: gpui-frontend/target/debug/ndlocr-lite-gpui.exe
+            is_win: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: gpui-frontend -> target
-      - name: Run Rust tests
-        run: cargo test --manifest-path gpui-frontend/Cargo.toml
-      - name: Build debug binary and smoke-test MCP stdio
-        shell: bash
-        run: |
-          cargo build --manifest-path gpui-frontend/Cargo.toml
-          python3 - <<'PY'
-          import json, subprocess, sys
-          proc = subprocess.Popen(
-              ["${{ matrix.bin }}", "--mcp"],
-              stdin=subprocess.PIPE,
-              stdout=subprocess.PIPE,
-              stderr=subprocess.PIPE,
-              text=True,
-          )
-          req = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
-          proc.stdin.write(json.dumps(req) + "\n")
-          proc.stdin.flush()
-          init = json.loads(proc.stdout.readline())
-          assert init["result"]["serverInfo"]["name"] == "ndlocr-lite-gpui", init
-          proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n")
-          proc.stdin.flush()
-          listed = json.loads(proc.stdout.readline())
-          names = [t["name"] for t in listed["result"]["tools"]]
-          assert names == ["get_ocr_status", "ocr_image", "ocr_directory", "ocr_crop"], names
-          proc.stdin.close()
-          assert proc.wait(timeout=10) == 0
-          print("[OK] MCP stdio smoke test passed on ${{ matrix.os }}!")
-          PY
 
-  python-bridge-tests:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - name: Setup flet-free venv from PyPI ndlocr-lite
+      - name: Setup flet-free venv (macOS)
+        if: ${{ !matrix.is_win }}
         run: ./scripts/setup_venv.sh ndlocr-lite ./venv
-      - name: Run Python bridge tests
+
+      - name: Setup flet-free venv (Windows)
+        if: ${{ matrix.is_win }}
+        shell: pwsh
+        run: ./scripts/setup_venv.ps1 -UpstreamSource ndlocr-lite -VenvDir .\venv
+
+      - name: Run Rust unit, state-machine, and backend/MCP integration tests
+        run: cargo test --manifest-path gpui-frontend/Cargo.toml
+
+      - name: Build binary for MCP E2E tests
+        run: cargo build --manifest-path gpui-frontend/Cargo.toml
+
+      - name: Run Python bridge & MCP binary E2E tests (macOS)
+        if: ${{ !matrix.is_win }}
         run: ./venv/bin/python -m unittest discover -s py-bridge/tests -v
+
+      - name: Run Python bridge & MCP binary E2E tests (Windows)
+        if: ${{ matrix.is_win }}
+        shell: pwsh
+        run: .\venv\Scripts\python.exe -m unittest discover -s py-bridge\tests -v

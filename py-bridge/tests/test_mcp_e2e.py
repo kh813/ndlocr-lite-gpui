@@ -104,7 +104,16 @@ class TestMcpBinaryE2E(unittest.TestCase):
                 tool_names = [t["name"] for t in listed["result"]["tools"]]
                 self.assertEqual(
                     tool_names,
-                    ["get_ocr_status", "ocr_image", "ocr_directory", "ocr_crop"],
+                    [
+                        "get_ocr_status",
+                        "get_config",
+                        "update_config",
+                        "ocr_image",
+                        "ocr_directory",
+                        "ocr_crop",
+                        "ocr_screen_capture",
+                        "check_updates",
+                    ],
                 )
 
                 status = mcp.send(
@@ -120,6 +129,37 @@ class TestMcpBinaryE2E(unittest.TestCase):
                 payload = json.loads(status["result"]["content"][0]["text"])
                 self.assertEqual(payload["server"], "ndlocr-lite-gpui")
                 self.assertTrue(payload["ocr_version"])
+
+                # get_config -> update_config -> get_config roundtrip
+                cfg_before = mcp.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 41,
+                        "method": "tools/call",
+                        "params": {"name": "get_config", "arguments": {}},
+                    }
+                )
+                assert cfg_before is not None
+                self.assertFalse(cfg_before["result"]["isError"])
+                cfg_data = json.loads(cfg_before["result"]["content"][0]["text"])
+                self.assertIn("settings_schema", cfg_data)
+
+                cfg_updated = mcp.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 42,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "update_config",
+                            "arguments": {"patch": {"markdown": True, "pdf_resolution": 350}},
+                        },
+                    }
+                )
+                assert cfg_updated is not None
+                self.assertFalse(cfg_updated["result"]["isError"])
+                updated_data = json.loads(cfg_updated["result"]["content"][0]["text"])
+                self.assertTrue(updated_data["config"]["markdown"])
+                self.assertEqual(updated_data["config"]["pdf_resolution"], 350)
 
                 # Invalid tool arguments return MCP isError=true without crashing server
                 bad = mcp.send(

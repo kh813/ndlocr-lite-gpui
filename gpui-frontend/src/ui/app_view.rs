@@ -1036,28 +1036,27 @@ impl AppView {
         cx.notify();
     }
 
-    fn compute_image_pixel_rect(
-        image_path: &str,
-        canvas_bounds: Bounds<Pixels>,
+    fn compute_pixel_rect_from_dims(
+        img_w: u32,
+        img_h: u32,
+        canvas_w: f32,
+        canvas_h: f32,
         selection: &RectSelection,
     ) -> Option<(i32, i32, i32, i32)> {
         let (left, top, sel_w, sel_h) = selection.normalized_local()?;
-        let (img_w, img_h) = image::image_dimensions(image_path).ok()?;
-        let cw: f32 = canvas_bounds.size.width.into();
-        let ch: f32 = canvas_bounds.size.height.into();
-        if cw <= 1.0 || ch <= 1.0 || img_w == 0 || img_h == 0 {
+        if canvas_w <= 1.0 || canvas_h <= 1.0 || img_w == 0 || img_h == 0 {
             return None;
         }
         let img_aspect = img_w as f32 / img_h as f32;
-        let canvas_aspect = cw / ch;
+        let canvas_aspect = canvas_w / canvas_h;
         let (draw_w, draw_h, offset_x, offset_y) = if img_aspect > canvas_aspect {
-            let dw = cw;
-            let dh = cw / img_aspect;
-            (dw, dh, 0.0, (ch - dh) * 0.5)
+            let dw = canvas_w;
+            let dh = canvas_w / img_aspect;
+            (dw, dh, 0.0, (canvas_h - dh) * 0.5)
         } else {
-            let dh = ch;
-            let dw = ch * img_aspect;
-            (dw, dh, (cw - dw) * 0.5, 0.0)
+            let dh = canvas_h;
+            let dw = canvas_h * img_aspect;
+            (dw, dh, (canvas_w - dw) * 0.5, 0.0)
         };
         let scale_x = img_w as f32 / draw_w;
         let scale_y = img_h as f32 / draw_h;
@@ -1072,6 +1071,39 @@ impl AppView {
             return None;
         }
         Some((rx, ry, rw, rh))
+    }
+
+    fn compute_image_pixel_rect(
+        image_path: &str,
+        canvas_bounds: Bounds<Pixels>,
+        selection: &RectSelection,
+    ) -> Option<(i32, i32, i32, i32)> {
+        let (img_w, img_h) = image::image_dimensions(image_path).ok()?;
+        let cw: f32 = canvas_bounds.size.width.into();
+        let ch: f32 = canvas_bounds.size.height.into();
+        Self::compute_pixel_rect_from_dims(img_w, img_h, cw, ch, selection)
+    }
+
+    fn is_settings_field_enabled(
+        field: &SettingsField,
+        draft_config: &Map<String, Value>,
+        capabilities: &Capabilities,
+    ) -> bool {
+        if let Some(dep_key) = &field.depends_on {
+            let dep_val = draft_config
+                .get(dep_key)
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !dep_val {
+                return false;
+            }
+        }
+        if let Some(cap) = &field.requires_capability {
+            if cap == "table_structure_ready" && !capabilities.table_structure_ready {
+                return false;
+            }
+        }
+        true
     }
 
     fn run_crop_ocr(&mut self, cx: &mut Context<Self>) {
@@ -1765,22 +1797,8 @@ impl AppView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut enabled = true;
-        if let Some(dep_key) = &field.depends_on {
-            let dep_val = self
-                .draft_config
-                .get(dep_key)
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if !dep_val {
-                enabled = false;
-            }
-        }
-        if let Some(cap) = &field.requires_capability {
-            if cap == "table_structure_ready" && !self.capabilities.table_structure_ready {
-                enabled = false;
-            }
-        }
+        let enabled =
+            Self::is_settings_field_enabled(field, &self.draft_config, &self.capabilities);
 
         let key = field.key.clone();
         let indent_px = if field.indent { px(20.0) } else { px(0.0) };
@@ -3922,6 +3940,8 @@ impl Render for AppView {
 
 #[cfg(test)]
 mod regression_tests {
+    use super::*;
+
     #[test]
     fn file_picker_uses_async_gpui_prompt_to_prevent_reentrant_borrow_panic() {
         let src = include_str!("app_view.rs");
@@ -3934,5 +3954,91 @@ mod regression_tests {
             !prod_src.contains("rfd::FileDialog") && !prod_src.contains("pick_file("),
             "Synchronous modal file pickers must not be called from GPUI handlers"
         );
+    }
+
+    #[test]
+    fn crop_coordinate_mapping_handles_landscape_portrait_reverse_drag_and_clamping() {
+        // Landscape 2000x1000 inside 600x600 canvas -> drawn at 600x300, offset_y = 150
+        let sel = RectSelection {
+            start: Point { x: px(300.0), y: px(300.0) },
+            current: Point { x: px(0.0), y: px(150.0) }, // reversed drag (bottom-right -> top-left)
+            dragging: false,
+            active: true,
+        };
+        let rect = AppView::compute_pixel_rect_from_dims(2000, 1000, 600.0, 600.0, &sel)
+            .expect("valid landscape selection");
+        assert_eq!(rect, (0, 0, 1000, 500));
+
+        // Portrait 1000x2000 inside 600x600 canvas -> drawn at 300x600, offset_x = 150
+        let sel_portrait = RectSelection {
+            start: Point { x: px(150.0), y: px(0.0) },
+            current: Point { x: px(450.0), y: px(300.0) },
+            dragging: false,
+            active: true,
+        };
+        let rect_p = AppView::compute_pixel_rect_from_dims(1000, 2000, 600.0, 600.0, &sel_portrait)
+            .expect("valid portrait selection");
+        assert_eq!(rect_p, (0, 0, 1000, 1000));
+
+        // Dragging completely in letterbox margin must return None
+        let margin_only = RectSelection {
+            start: Point { x: px(0.0), y: px(0.0) },
+            current: Point { x: px(100.0), y: px(100.0) },
+            dragging: false,
+            active: true,
+        };
+        assert_eq!(
+            AppView::compute_pixel_rect_from_dims(2000, 1000, 600.0, 600.0, &margin_only),
+            None
+        );
+
+        // Tiny selection (<= 10px width) must return None
+        let tiny = RectSelection {
+            start: Point { x: px(150.0), y: px(150.0) },
+            current: Point { x: px(152.0), y: px(170.0) },
+            dragging: false,
+            active: true,
+        };
+        assert_eq!(
+            AppView::compute_pixel_rect_from_dims(600, 600, 600.0, 600.0, &tiny),
+            None
+        );
+    }
+
+    #[test]
+    fn dynamic_settings_field_evaluates_depends_on_and_capabilities() {
+        let pdf_dep_field = SettingsField {
+            key: "pdf_viztxt".into(),
+            field_type: "bool".into(),
+            label: "PDF text".into(),
+            suffix: None,
+            min: None,
+            max: None,
+            depends_on: Some("pdf".into()),
+            requires_capability: None,
+            indent: true,
+        };
+        let table_field = SettingsField {
+            key: "table_structure".into(),
+            field_type: "bool".into(),
+            label: "Table".into(),
+            suffix: None,
+            min: None,
+            max: None,
+            depends_on: None,
+            requires_capability: Some("table_structure_ready".into()),
+            indent: false,
+        };
+
+        let mut cfg = Map::new();
+        cfg.insert("pdf".into(), Value::Bool(false));
+        let mut caps = Capabilities::default();
+        assert!(!AppView::is_settings_field_enabled(&pdf_dep_field, &cfg, &caps));
+        assert!(!AppView::is_settings_field_enabled(&table_field, &cfg, &caps));
+
+        cfg.insert("pdf".into(), Value::Bool(true));
+        caps.table_structure_ready = true;
+        assert!(AppView::is_settings_field_enabled(&pdf_dep_field, &cfg, &caps));
+        assert!(AppView::is_settings_field_enabled(&table_field, &cfg, &caps));
     }
 }

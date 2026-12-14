@@ -116,5 +116,16 @@ mod tests {
             resolve_main_shortcut("m", false, false, false, true),
             Some(MainShortcutAction::ToggleMarkdown)
         );
+        // Plain keys without modifiers (except Escape) must never trigger actions
+        assert_eq!(resolve_main_shortcut("o", false, false, false, false), None);
+        assert_eq!(resolve_main_shortcut("enter", false, false, false, false), None);
+        assert_eq!(resolve_main_shortcut("c", false, false, false, false), None);
+        // Escape with modifiers should not trigger stop_ocr
+        assert_eq!(resolve_main_shortcut("escape", true, false, false, false), None);
+        // Case and whitespace normalization
+        assert_eq!(
+            resolve_main_shortcut("  Enter ", false, true, false, false),
+            Some(MainShortcutAction::RunOcr)
+        );
     }
 }

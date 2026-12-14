@@ -157,3 +157,26 @@ pub fn render_result_text(
 
     container.into_any_element()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_markdown_links_including_japanese_file_uris() {
+        assert_eq!(
+            extract_markdown_link("[表 1 をHTMLで開く](file:///tmp/%E8%A1%A8_00001.html)"),
+            Some((
+                "表 1 をHTMLで開く".to_string(),
+                "file:///tmp/%E8%A1%A8_00001.html".to_string()
+            ))
+        );
+        assert_eq!(
+            extract_markdown_link("  [Link](https://example.com/a)  "),
+            Some(("Link".to_string(), "https://example.com/a".to_string()))
+        );
+        assert_eq!(extract_markdown_link("plain text"), None);
+        assert_eq!(extract_markdown_link("[](https://example.com)"), None);
+        assert_eq!(extract_markdown_link("[label]()"), None);
+    }
+}

@@ -29,11 +29,29 @@
 1. [Releases](https://github.com/kh813/ndlocr-lite-gpui/releases) から `ndlocr-lite-gpui-v*-windows-x64.zip` をダウンロードして展開します。
 2. 展開先フォルダの `ndlocr-lite.exe` をダブルクリックして起動します（初回のみ同列に `venv\` が自動構成されます）。
 
-## 使い方（MCP サーバー）
+## 使い方（MCP サーバー：Gemini / Claude Code / Claude Desktop / Cursor 等）
 
-GUI アプリを一度起動して `venv` を構築したあと、同じ実行ファイルに `--mcp` を渡して MCP クライアント（Claude Desktop / Cursor / Antigravity 等）へ登録します。
+GUI アプリを一度起動して `venv` を構築したあと、同じ実行ファイルに `--mcp` を渡して AI エージェントの MCP クライアントへ登録します。
 
-### 設定例（macOS）
+### Claude Code への登録例
+```bash
+# macOS
+claude mcp add ndlocr-lite -- /path/to/ndlocr-lite.app/Contents/MacOS/ndlocr-lite --mcp
+
+# Windows (PowerShell)
+claude mcp add ndlocr-lite -- C:\path\to\ndlocr-lite-gpui\ndlocr-lite.exe --mcp
+```
+
+### Gemini CLI への登録例
+```bash
+# macOS
+gemini mcp add ndlocr-lite /path/to/ndlocr-lite.app/Contents/MacOS/ndlocr-lite --mcp
+
+# Windows (PowerShell)
+gemini mcp add ndlocr-lite C:\path\to\ndlocr-lite-gpui\ndlocr-lite.exe --mcp
+```
+
+### JSON 設定例（Claude Desktop / Cursor / Antigravity 等）
 ```json
 {
   "mcpServers": {
@@ -44,27 +62,20 @@ GUI アプリを一度起動して `venv` を構築したあと、同じ実行�
   }
 }
 ```
+Windows の場合は `"command": "C:\\path\\to\\ndlocr-lite-gpui\\ndlocr-lite.exe"` を指定してください。
 
-### 設定例（Windows）
-```json
-{
-  "mcpServers": {
-    "ndlocr-lite": {
-      "command": "C:\\path\\to\\ndlocr-lite-gpui\\ndlocr-lite.exe",
-      "args": ["--mcp"]
-    }
-  }
-}
-```
-
-### 提供する MCP ツール
+### 提供する MCP ツール（全 8 ツール）
 
 | ツール名 | 概要 |
 |---|---|
 | `get_ocr_status` | NDLOCR-Lite / GPUI バージョン、Python `venv` パス、対応拡張子、モデル読込状態を取得 |
+| `get_config` | 現在の設定（`userconf.yaml`）および動的設定スキーマを取得 |
+| `update_config` | 出力形式・PDF 解像度・出力先・言語・表構造・異体字包摂などの設定を更新・保存 |
 | `ocr_image` | 単一の画像ファイルまたは PDF を OCR し、Markdown / プレーンテキストを返却（`output_dir` 指定時は各種形式のファイルも保存） |
 | `ocr_directory` | フォルダ内の画像・PDF を再帰的に一括 OCR して `output_dir` へ出力 |
 | `ocr_crop` | 画像の矩形領域（`x`, `y`, `width`, `height`）を切り抜いて OCR |
+| `ocr_screen_capture` | 現在の画面（全体または指定矩形）をキャプチャして OCR 実行 |
+| `check_updates` | GUI 本体（GitHub Releases）および本家 OCR（PyPI）の最新バージョンを確認 |
 
 ## アップデート方法（GUI 本体 & 本家 OCR 本体）
 
