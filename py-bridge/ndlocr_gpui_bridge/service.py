@@ -560,8 +560,9 @@ class NdlOcrBackendService:
     # Helpers matching upstream GUI output logic
     # ------------------------------------------------------------------
 
-    def _get_text_transform(self):
-        if self._config.get("character_inclusion", False):
+    def _get_text_transform(self, cfg: Optional[Dict[str, Any]] = None):
+        target_cfg = cfg if cfg is not None else self._config
+        if target_cfg.get("character_inclusion", False):
             from character_inclusion import apply_character_inclusion
 
             return apply_character_inclusion
@@ -708,12 +709,17 @@ class NdlOcrBackendService:
         with self._Image.open(input_path) as pil_img:
             return self._np.asarray(pil_img.convert("RGB"))
 
-    def _should_run_table_structure(self, override: Optional[bool] = None) -> bool:
+    def _should_run_table_structure(
+        self,
+        override: Optional[bool] = None,
+        cfg: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         if self._table_feature is None or not self._table_ready or self._table_recognizer is None:
             return False
         if override is not None:
             return bool(override)
-        return bool(self._config.get("table_structure", True))
+        target_cfg = cfg if cfg is not None else self._config
+        return bool(target_cfg.get("table_structure", True))
 
     # ------------------------------------------------------------------
     # Batch OCR execution & cancellation
@@ -726,7 +732,11 @@ class NdlOcrBackendService:
         self._emit("status", {"message": msg, "busy": True})
         return {"cancel_requested": True, "message": msg}
 
-    def run_ocr(self, output_dir: Optional[str] = None) -> Dict[str, Any]:
+    def run_ocr(
+        self,
+        output_dir: Optional[str] = None,
+        config_override: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         if not self._models_ready:
             raise RuntimeError("OCR models are not ready yet.")
 
@@ -759,7 +769,9 @@ class NdlOcrBackendService:
 
         completed = 0
         cancelled = False
-        cfg = self._config
+        cfg = dict(self._config)
+        if isinstance(config_override, dict):
+            cfg.update(config_override)
         lang = str(cfg.get("langcode", "ja"))
         render_dpi = max(float(cfg.get("pdf_resolution", 300)), 1.0)
         render_scale = render_dpi / 72.0
@@ -809,10 +821,10 @@ class NdlOcrBackendService:
                         img=img,
                         outputpath=outputpath,
                         save_viz=False,
-                        text_transform=self._get_text_transform(),
+                        text_transform=self._get_text_transform(cfg),
                     )
                     page_tables: List[Dict[str, Any]] = []
-                    if self._should_run_table_structure():
+                    if self._should_run_table_structure(cfg=cfg):
                         page_result, page_tables = self._table_feature.infer(
                             img, page_result, self._table_recognizer, table_crop_padding
                         )
@@ -974,10 +986,10 @@ class NdlOcrBackendService:
                     img=img,
                     outputpath=outputpath,
                     save_viz=False,
-                    text_transform=self._get_text_transform(),
+                    text_transform=self._get_text_transform(cfg),
                 )
                 page_tables = []
-                if self._should_run_table_structure():
+                if self._should_run_table_structure(cfg=cfg):
                     page_result, page_tables = self._table_feature.infer(
                         img, page_result, self._table_recognizer, table_crop_padding
                     )
@@ -1154,10 +1166,14 @@ class NdlOcrBackendService:
         image_path: str,
         crop_rect: Dict[str, int],
         output_dir: Optional[str] = None,
+        config_override: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if not self._models_ready:
             raise RuntimeError("OCR models are not ready yet.")
         self._load_runtime_modules()
+        cfg = dict(self._config)
+        if isinstance(config_override, dict):
+            cfg.update(config_override)
 
         started = time.time()
         with self._Image.open(image_path) as pil_img:
@@ -1194,10 +1210,10 @@ class NdlOcrBackendService:
             img=npimg,
             outputpath=out_dir,
             save_viz=False,
-            text_transform=self._get_text_transform(),
+            text_transform=self._get_text_transform(cfg),
         )
         page_tables: List[Dict[str, Any]] = []
-        if self._should_run_table_structure():
+        if self._should_run_table_structure(cfg=cfg):
             page_result, page_tables = self._table_feature.infer(
                 npimg, page_result, self._table_recognizer
             )
@@ -1206,7 +1222,7 @@ class NdlOcrBackendService:
                     crop_name, page_tables, out_dir, output_stem
                 )
 
-        if self._config.get("html", False):
+        if cfg.get("html", False):
             Path(out_dir, f"{output_stem}.html").write_text(
                 self._build_output_html(crop_name, [(page_result, page_tables)]),
                 encoding="utf-8",

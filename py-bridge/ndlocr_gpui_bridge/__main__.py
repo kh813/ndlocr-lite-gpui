@@ -77,12 +77,16 @@ def main() -> int:
             elif method == "prepare_input_directory":
                 res = service.prepare_input_directory(params["path"])
             elif method == "run_ocr":
-                res = service.run_ocr(output_dir=params.get("output_dir"))
+                res = service.run_ocr(
+                    output_dir=params.get("output_dir"),
+                    config_override=params.get("config_override"),
+                )
             elif method == "run_crop_ocr":
                 res = service.run_crop_ocr(
                     image_path=params["image_path"],
                     crop_rect=params["crop_rect"],
                     output_dir=params.get("output_dir"),
+                    config_override=params.get("config_override"),
                 )
             elif method == "run_capture_ocr":
                 res = service.run_capture_ocr(

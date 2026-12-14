@@ -280,7 +280,20 @@ impl BackendClient {
     }
 
     pub fn run_ocr(&self, output_dir: &str) -> Result<OcrRunResult, String> {
-        self.call("run_ocr", json!({ "output_dir": output_dir }))
+        self.run_ocr_with_options(output_dir, None)
+    }
+
+    pub fn run_ocr_with_options(
+        &self,
+        output_dir: &str,
+        config_override: Option<Map<String, Value>>,
+    ) -> Result<OcrRunResult, String> {
+        let mut params = Map::new();
+        params.insert("output_dir".into(), Value::String(output_dir.to_string()));
+        if let Some(cfg) = config_override {
+            params.insert("config_override".into(), Value::Object(cfg));
+        }
+        self.call("run_ocr", Value::Object(params))
     }
 
     pub fn cancel_ocr(&self) -> Result<Value, String> {
@@ -296,14 +309,30 @@ impl BackendClient {
         height: i32,
         output_dir: &str,
     ) -> Result<CropOcrResult, String> {
-        self.call(
-            "run_crop_ocr",
-            json!({
-                "image_path": image_path,
-                "crop_rect": { "x": x, "y": y, "width": width, "height": height },
-                "output_dir": output_dir,
-            }),
-        )
+        self.run_crop_ocr_with_options(image_path, x, y, width, height, output_dir, None)
+    }
+
+    pub fn run_crop_ocr_with_options(
+        &self,
+        image_path: &str,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        output_dir: &str,
+        config_override: Option<Map<String, Value>>,
+    ) -> Result<CropOcrResult, String> {
+        let mut params = Map::new();
+        params.insert("image_path".into(), Value::String(image_path.to_string()));
+        params.insert(
+            "crop_rect".into(),
+            json!({ "x": x, "y": y, "width": width, "height": height }),
+        );
+        params.insert("output_dir".into(), Value::String(output_dir.to_string()));
+        if let Some(cfg) = config_override {
+            params.insert("config_override".into(), Value::Object(cfg));
+        }
+        self.call("run_crop_ocr", Value::Object(params))
     }
 
     pub fn run_capture_ocr(

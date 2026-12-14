@@ -1,0 +1,217 @@
+"""End-to-end stdio tests launching the compiled Rust binary in `--mcp` mode."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+def _find_mcp_binary() -> Path | None:
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates = [
+        repo_root / "ndlocr-lite.app" / "Contents" / "MacOS" / "ndlocr-lite",
+        repo_root / "gpui-frontend" / "target" / "release" / "ndlocr-lite-gpui",
+        repo_root / "gpui-frontend" / "target" / "release" / "ndlocr-lite-gpui.exe",
+        repo_root / "gpui-frontend" / "target" / "debug" / "ndlocr-lite-gpui",
+        repo_root / "gpui-frontend" / "target" / "debug" / "ndlocr-lite-gpui.exe",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+class _McpProcess:
+    def __init__(self, binary: Path, data_dir: str) -> None:
+        env = os.environ.copy()
+        env["NDLOCR_DATA_DIR"] = data_dir
+        self.proc = subprocess.Popen(
+            [str(binary), "--mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+
+    def send(self, obj: dict) -> dict | None:
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+        if "id" not in obj:
+            return None
+        line = self.proc.stdout.readline()
+        if not line:
+            stderr_text = self.proc.stderr.read() if self.proc.stderr else ""
+            raise AssertionError(f"MCP server closed stdout unexpectedly. stderr={stderr_text}")
+        return json.loads(line)
+
+    def close(self) -> int:
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+            return self.proc.wait(timeout=10)
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+            for stream in (self.proc.stdout, self.proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+
+class TestMcpBinaryE2E(unittest.TestCase):
+    def test_mcp_stdio_handshake_tools_list_and_status(self) -> None:
+        binary = _find_mcp_binary()
+        if binary is None:
+            self.skipTest("Compiled ndlocr-lite-gpui binary not found")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mcp = _McpProcess(binary, tmpdir)
+            try:
+                init = mcp.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "clientInfo": {"name": "unittest", "version": "1.0"},
+                        },
+                    }
+                )
+                assert init is not None
+                self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
+                self.assertEqual(init["result"]["serverInfo"]["name"], "ndlocr-lite-gpui")
+
+                # Notification produces no response
+                mcp.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+                ping = mcp.send({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+                assert ping is not None
+                self.assertEqual(ping["result"], {})
+
+                listed = mcp.send({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+                assert listed is not None
+                tool_names = [t["name"] for t in listed["result"]["tools"]]
+                self.assertEqual(
+                    tool_names,
+                    ["get_ocr_status", "ocr_image", "ocr_directory", "ocr_crop"],
+                )
+
+                status = mcp.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "get_ocr_status", "arguments": {}},
+                    }
+                )
+                assert status is not None
+                self.assertFalse(status["result"]["isError"])
+                payload = json.loads(status["result"]["content"][0]["text"])
+                self.assertEqual(payload["server"], "ndlocr-lite-gpui")
+                self.assertTrue(payload["ocr_version"])
+
+                # Invalid tool arguments return MCP isError=true without crashing server
+                bad = mcp.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {"name": "ocr_image", "arguments": {}},
+                    }
+                )
+                assert bad is not None
+                self.assertTrue(bad["result"]["isError"])
+            finally:
+                rc = mcp.close()
+                self.assertEqual(rc, 0)
+
+    @unittest.skipUnless(
+        os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
+        "Set NDLOCR_RUN_MODEL_TESTS=1 to run full MCP OCR inference test",
+    )
+    def test_mcp_ocr_image_and_crop_e2e(self) -> None:
+        binary = _find_mcp_binary()
+        if binary is None:
+            self.skipTest("Compiled ndlocr-lite-gpui binary not found")
+
+        env_sample = os.environ.get("NDLOCR_SAMPLE_IMAGE")
+        sample_img = (
+            Path(env_sample)
+            if env_sample
+            else Path(__file__).resolve().parents[3]
+            / "ndlocr-lite"
+            / "resource"
+            / "yokogaki2026-04-24-103617.png"
+        )
+        if not sample_img.is_file():
+            self.skipTest("Sample image not found")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mcp = _McpProcess(binary, tmpdir)
+            try:
+                mcp.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-03-26"},
+                    }
+                )
+                res = mcp.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "ocr_image",
+                            "arguments": {
+                                "path": str(sample_img),
+                                "format": "text",
+                            },
+                        },
+                    }
+                )
+                assert res is not None
+                self.assertFalse(res["result"]["isError"], res)
+                text = res["result"]["content"][0]["text"]
+                self.assertIn("つれづれ", text)
+
+                crop_res = mcp.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "ocr_crop",
+                            "arguments": {
+                                "image_path": str(sample_img),
+                                "x": 20,
+                                "y": 20,
+                                "width": 300,
+                                "height": 200,
+                                "format": "text",
+                            },
+                        },
+                    }
+                )
+                assert crop_res is not None
+                self.assertFalse(crop_res["result"]["isError"], crop_res)
+                self.assertTrue(crop_res["result"]["content"][0]["text"].strip())
+            finally:
+                rc = mcp.close()
+                self.assertEqual(rc, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

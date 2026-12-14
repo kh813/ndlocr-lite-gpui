@@ -1,8 +1,9 @@
 [package]
 name = "ndlocr-lite-gpui"
-version = "0.0.3"
+version = "0.1.0"
 edition = "2024"
-description = "Cross-platform Rust + GPUI frontend for NDLOCR-Lite"
+license = "Apache-2.0"
+description = "Cross-platform Rust + GPUI frontend and MCP server for NDLOCR-Lite"
 
 [dependencies]
 gpui = "0.3.0"

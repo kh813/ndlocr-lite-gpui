@@ -1,69 +1,96 @@
-# NDLOCR-Lite GPUI Frontend
+# NDLOCR-Lite GPUI Frontend & MCP Server
 
-本家 [ndl-lab/ndlocr-lite](https://github.com/ndl-lab/ndlocr-lite) の Python OCR 実装を無改変のまま利用し、GUI 層だけを **Rust + GPUI** で代替するネイティブ・フロントエンドです。
+本家 [ndl-lab/ndlocr-lite](https://github.com/ndl-lab/ndlocr-lite) の Python OCR 実装を無改変のまま利用し、GUI 層と **MCP（Model Context Protocol）サーバー** を **Rust + GPUI** で提供するネイティブアプリケーションです。
 
 ## サポート対象 OS
 
-| OS | サポート区分 | 位置づけ・備考 |
+| OS | サポート区分 | 配布物・位置づけ |
 |---|---|---|
-| **macOS**（Apple Silicon / 最新 macOS） | **メインサポート（Primary）** | 本家 Flet 版が起動できない最新 macOS 環境向けの公式代替として、ビルド済み `.app` の配布および動作確認を行います。 |
-| **Windows / Linux** | **サブサポート（Best-effort / Experimental）** | 本家公式版が正常に動作するため、軽量・高速起動を求める方向けにソースビルド可能な構成を維持しています（ビルド済みバイナリ配布や実機検証は対象外・ベストエフォート対応）。 |
+| **macOS**（Apple Silicon / 最新 macOS） | **メインサポート（Primary）** | ビルド済み `ndlocr-lite.app`（`.tar.gz`）をリリース配布。本家 Flet 版が起動できない最新 macOS 環境向けの代替。 |
+| **Windows**（x64） | **サブサポート（Secondary）** | GitHub Actions でビルド済み `ndlocr-lite.exe`（`.zip`）をリリース配布。軽量・高速起動や MCP サーバー用途向け。 |
+| **Linux** | **Best-effort** | ソースからビルド可能。 |
 
 ## 特長
 
 - **最新 macOS（macOS 27 / Apple Silicon）対応**: Flet / Flutter ランタイムを使わず、Rust + GPUI のネイティブアプリとして起動します。
-- **本家 Python 実装を 100% 維持**: レイアウト認識（DEIMv2）、文字認識（PARSeq）、表構造推定（TableCenterNet）、読み順整序、TXT / JSON / XML / TEI / Markdown / HTML / 透明テキスト付 PDF / Text DAISY 出力はすべて本家パッケージを直接呼び出します。
-- **本家アップデート時に Rust バイナリ改変不要**: バージョン・日英翻訳・出力設定フォーム定義（`settings_schema`）を Python バックエンドから動的取得して描画するため、本家更新時は同列の `venv/` 内を更新するだけで追従できます。
-- **同列 `venv/` 構成**: `ndlocr-lite.app`（macOS） / `ndlocr-lite.exe`（Windows） / `ndlocr-lite`（Linux）と同列に `venv/` を配置します。
+- **ダブルクリック自動セットアップ**: 初回起動時にプログレスバー付きで `uv`・Python 3.12 `venv`・本家 `ndlocr-lite`（`flet` 除外）・ONNX モデルを自動構築します。
+- **MCP サーバー内蔵（`--mcp`）**: 同じバイナリを Claude Desktop / Cursor / Antigravity / Zed 等の MCP クライアントに登録し、AI エージェントからローカル日本語 OCR を直接呼び出せます。
+- **本家 Python 実装を 100% 維持**: DEIMv2 / PARSeq / TableCenterNet / 読み順整序 / TXT・JSON・XML・TEI・Markdown・HTML・透明テキスト付 PDF・Text DAISY 出力はすべて本家パッケージを直接呼び出します。
+- **アプリ内アップデート**: GUI 本体（GitHub Releases）および OCR エンジン本体（PyPI `ndlocr-lite` の `venv` 内更新）の両方をアプリ内から更新できます。
 
-## 使い方（macOS `.app` ダブルクリック起動）
+## 使い方（GUI）
 
-コマンドライン操作は不要です。`ndlocr-lite.app` をダブルクリックして起動すると、初回のみ自動でセットアップ画面が開き、プログレスバーを表示しながら以下を自動構成します。
+### macOS（Apple Silicon）
+1. [Releases](https://github.com/kh813/ndlocr-lite-gpui/releases) から `ndlocr-lite-gpui-v*-macos-arm64.tar.gz` をダウンロードして展開します。
+2. `ndlocr-lite.app` をダブルクリックして起動します（初回のみ自動で `venv/` と ONNX モデルが構成されます）。
+   - 未署名アプリの警告が出る場合は、「システム設定」→「プライバシーとセキュリティ」から許可するか、`xattr -dr com.apple.quarantine ndlocr-lite.app` を実行してください。
 
-1. `uv` の検出（未導入の場合は自動取得）
-2. `.app` と同列に Python 3.12 仮想環境（`venv/`）を作成（書き込み不可環境では `~/Library/Application Support/ndlocr-lite-gpui/venv` へ自動フォールバック）
-3. 本家 `ndlocr-lite`（`flet` 除外）と `ndlocr-gpui-bridge` をインストール
-4. メイン画面へ自動遷移し、初回のみ ONNX モデルを自動ダウンロード
+### Windows（x64）
+1. [Releases](https://github.com/kh813/ndlocr-lite-gpui/releases) から `ndlocr-lite-gpui-v*-windows-x64.zip` をダウンロードして展開します。
+2. 展開先フォルダの `ndlocr-lite.exe` をダブルクリックして起動します（初回のみ同列に `venv\` が自動構成されます）。
 
-## 開発者向けセットアップ & ビルド（macOS / Linux）
+## 使い方（MCP サーバー）
 
-前提: `uv` および Rust ツールチェーン（`cargo`）がインストールされていること。
+GUI アプリを一度起動して `venv` を構築したあと、同じ実行ファイルに `--mcp` を渡して MCP クライアント（Claude Desktop / Cursor / Antigravity 等）へ登録します。
 
-```bash
-# 1. flet を除外した Python 3.12 venv を構築（PyPI またはローカルの本家クローンを指定）
-./scripts/setup_venv.sh ../ndlocr-lite ./venv
-# PyPI から導入する場合:
-# ./scripts/setup_venv.sh ndlocr-lite ./venv
-
-# 2. Rust + GPUI アプリをビルドして同列に ndlocr-lite.app（Linux は ndlocr-lite）を作成
-./scripts/build_bundle.sh
-
-# 3. 起動（macOS）
-open ./ndlocr-lite.app
+### 設定例（macOS）
+```json
+{
+  "mcpServers": {
+    "ndlocr-lite": {
+      "command": "/path/to/ndlocr-lite.app/Contents/MacOS/ndlocr-lite",
+      "args": ["--mcp"]
+    }
+  }
+}
 ```
+
+### 設定例（Windows）
+```json
+{
+  "mcpServers": {
+    "ndlocr-lite": {
+      "command": "C:\\path\\to\\ndlocr-lite-gpui\\ndlocr-lite.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+### 提供する MCP ツール
+
+| ツール名 | 概要 |
+|---|---|
+| `get_ocr_status` | NDLOCR-Lite / GPUI バージョン、Python `venv` パス、対応拡張子、モデル読込状態を取得 |
+| `ocr_image` | 単一の画像ファイルまたは PDF を OCR し、Markdown / プレーンテキストを返却（`output_dir` 指定時は各種形式のファイルも保存） |
+| `ocr_directory` | フォルダ内の画像・PDF を再帰的に一括 OCR して `output_dir` へ出力 |
+| `ocr_crop` | 画像の矩形領域（`x`, `y`, `width`, `height`）を切り抜いて OCR |
 
 ## アップデート方法（GUI 本体 & 本家 OCR 本体）
 
-ヘッダーの **「更新を確認」**（新バージョン検知時は **「↑ 更新あり」**）ボタンから、コマンドライン不要で両方アップデートできます。
+ヘッダーの **「更新を確認」**（新バージョン検知時は **「↑ 更新あり」**）ボタンから、GUI 本体と本家 `ndlocr-lite` の両方を更新できます。
 
-- **GUI アプリ本体 (`kh813/ndlocr-lite-gpui`)**: GitHub Releases の最新 `.app` を自動ダウンロード・差し替え（同列 `venv/` はそのまま維持）・自動再起動
-- **OCR エンジン本体 (本家 `ndlocr-lite`)**: 同列 `venv/` 内のみ最新化＆バックエンドを自動再接続（Rust バイナリ再ビルド不要）
-
-コマンドラインから本家のみ更新する場合:
+## 開発者向けビルド & テスト
 
 ```bash
-./venv/bin/pip install --upgrade --no-deps ndlocr-lite
-```
+# 1. flet 除外の Python 3.12 venv を構築
+./scripts/setup_venv.sh ndlocr-lite ./venv
 
-## テスト実行
+# 2. リリースビルド & バンドル作成（macOS / Linux）
+./scripts/build_bundle.sh
 
-```bash
-# 高速な回帰テスト（Rust ユニット/結合テスト + Python JSON-RPC テスト）
+# 3. 回帰テスト実行（Rust ユニット/MCP テスト + Python JSON-RPC / MCP バイナリ E2E）
 ./scripts/run_tests.sh
 
-# 実 ONNX モデル推論を含むフル E2E テスト
+# 4. 実 ONNX モデル推論を含むフル E2E テスト（MCP ocr_image / ocr_crop 含む）
 NDLOCR_RUN_MODEL_TESTS=1 ./scripts/run_tests.sh
 ```
+
+## ライセンス
+
+本リポジトリ（Rust + GPUI フロントエンド、MCP サーバー、および Python ブリッジ）は GPUI のライセンスを継承し、**Apache License, Version 2.0** の下で公開します。詳細は [LICENSE](./LICENSE) を参照してください。
+
+なお、実行時に利用する本家 [ndl-lab/ndlocr-lite](https://github.com/ndl-lab/ndlocr-lite) および学習済みモデルには本家ライセンス（CC BY 4.0、DINOv3 ライセンス、DEIMv2 Apache-2.0 等）が適用されます。
 
 ## 設計仕様書
 

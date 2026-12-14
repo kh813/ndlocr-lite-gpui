@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag name to build and attach assets (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --generate-notes
+          fi
+
+  build-macos-arm64:
+    needs: prepare-release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gpui-frontend -> target
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path gpui-frontend/Cargo.toml
+      - name: Build macOS arm64 bundle and archive
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          ./scripts/build_bundle.sh "$PWD"
+          # Smoke test MCP stdio mode on release binary
+          python3 - <<'PY'
+          import json, subprocess
+          proc = subprocess.Popen(
+              ["./ndlocr-lite.app/Contents/MacOS/ndlocr-lite", "--mcp"],
+              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+          )
+          proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}) + "\n")
+          proc.stdin.flush()
+          resp = json.loads(proc.stdout.readline())
+          assert resp["result"]["serverInfo"]["name"] == "ndlocr-lite-gpui"
+          proc.stdin.close()
+          assert proc.wait(timeout=10) == 0
+          PY
+          STAGE="$(mktemp -d)"
+          PKG="${STAGE}/ndlocr-lite-gpui-${TAG}-macos-arm64"
+          mkdir -p "$PKG"
+          cp -R ndlocr-lite.app "$PKG/"
+          cp README.md LICENSE "$PKG/"
+          mkdir -p dist
+          tar -czf "dist/ndlocr-lite-gpui-${TAG}-macos-arm64.tar.gz" -C "$STAGE" "ndlocr-lite-gpui-${TAG}-macos-arm64"
+          rm -rf "$STAGE"
+      - name: Upload macOS arm64 asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: gh release upload "$TAG" "dist/ndlocr-lite-gpui-${TAG}-macos-arm64.tar.gz" --clobber
+
+  build-windows-x64:
+    needs: prepare-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gpui-frontend -> target
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path gpui-frontend/Cargo.toml
+      - name: Build Windows x64 bundle and zip
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          $stageDir = "dist\ndlocr-lite-gpui-$env:TAG-windows-x64"
+          $zipPath = "dist\ndlocr-lite-gpui-$env:TAG-windows-x64.zip"
+          ./scripts/build_bundle.ps1 -OutputDir $stageDir -ArchivePath $zipPath
+      - name: Smoke-test Windows release binary in MCP stdio mode
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          $bin = "dist\ndlocr-lite-gpui-$env:TAG-windows-x64\ndlocr-lite.exe"
+          python -c "import json, subprocess, sys; p=subprocess.Popen([sys.argv[1], '--mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True); p.stdin.write(json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-03-26'}})+'\n'); p.stdin.flush(); r=json.loads(p.stdout.readline()); assert r['result']['serverInfo']['name']=='ndlocr-lite-gpui'; p.stdin.close(); assert p.wait(timeout=10)==0; print('[OK] Windows release MCP stdio passed!')" $bin
+      - name: Upload Windows x64 asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: gh release upload "$TAG" "dist/ndlocr-lite-gpui-${TAG}-windows-x64.zip" --clobber
