@@ -436,15 +436,17 @@ class NdlOcrBackendService:
         doc = self._pypdfium2.PdfDocument(pdf_path)
         preview_paths: List[str] = []
         try:
-            rendered = doc.render(
-                self._pypdfium2.PdfBitmap.to_pil,
-                page_indices=list(range(len(doc))),
-                scale=100 / 72,
-            )
-            for idx, image in enumerate(list(rendered)):
-                out_path = str(self._pdf_tmp_dir / f"{filestem}_{idx:05}.jpg")
-                image.convert("RGB").save(out_path)
-                preview_paths.append(out_path)
+            scale = 100 / 72
+            for idx in range(len(doc)):
+                page = doc[idx]
+                try:
+                    bitmap = page.render(scale=scale)
+                    image = bitmap.to_pil()
+                    out_path = str(self._pdf_tmp_dir / f"{filestem}_{idx:05}.jpg")
+                    image.convert("RGB").save(out_path)
+                    preview_paths.append(out_path)
+                finally:
+                    page.close()
         finally:
             doc.close()
         return preview_paths
@@ -696,12 +698,12 @@ class NdlOcrBackendService:
     def _render_pdf_page_array(self, pdf_path: str, page_index: int, scale: float):
         pdf_doc = self._pypdfium2.PdfDocument(pdf_path)
         try:
-            rendered = pdf_doc.render(
-                self._pypdfium2.PdfBitmap.to_pil,
-                page_indices=[page_index],
-                scale=scale,
-            )
-            return self._np.asarray(next(iter(rendered)).convert("RGB"))
+            page = pdf_doc[page_index]
+            try:
+                bitmap = page.render(scale=scale)
+                return self._np.asarray(bitmap.to_pil().convert("RGB"))
+            finally:
+                page.close()
         finally:
             pdf_doc.close()
 

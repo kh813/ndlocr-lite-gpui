@@ -102,7 +102,10 @@ def main() -> int:
             channel.send_error(req_id, -32000, str(exc), traceback.format_exc())
 
     try:
-        for raw_line in sys.stdin:
+        while True:
+            raw_line = sys.stdin.readline()
+            if not raw_line:
+                break
             line = raw_line.strip()
             if not line:
                 continue

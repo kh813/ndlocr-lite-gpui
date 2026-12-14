@@ -1,4 +1,5 @@
 use crate::bootstrap::{ensure_uv, filter_upstream_requirements, find_py_bridge_source};
+#[allow(unused_imports)]
 use crate::venv::{resolve_app_base_dir, resolve_bundle_resources_dir};
 use serde_json::Value;
 use std::env;
@@ -208,6 +209,7 @@ pub fn check_all_updates(current_ocr_version: &str) -> UpdateCheckResult {
 }
 
 /// Return the enclosing `.app` bundle path when running from inside a macOS app bundle.
+#[allow(dead_code)]
 pub fn current_macos_app_bundle(exe_path: &Path) -> Option<PathBuf> {
     if !cfg!(target_os = "macos") {
         return None;
@@ -222,6 +224,7 @@ pub fn current_macos_app_bundle(exe_path: &Path) -> Option<PathBuf> {
     }
 }
 
+#[allow(dead_code)]
 fn find_extracted_app_bundle(dir: &Path) -> Option<PathBuf> {
     if dir.extension().and_then(|s| s.to_str()) == Some("app")
         && dir.join("Contents").join("MacOS").is_dir()
@@ -323,6 +326,7 @@ fn run_streamed_step(
 /// Build the detached macOS helper script that waits for the current PID to exit,
 /// atomically swaps the `.app` bundle (with rollback on error), clears quarantine,
 /// and relaunches the updated app while keeping the sibling `venv/` untouched.
+#[allow(dead_code)]
 pub fn build_macos_replace_script(
     pid: u32,
     target_app: &Path,
