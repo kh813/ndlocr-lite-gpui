@@ -1,6 +1,13 @@
 # NDLOCR-Lite GPUI Frontend
 
-本家 [ndl-lab/ndlocr-lite](https://github.com/ndl-lab/ndlocr-lite) の Python OCR 実装を無改変のまま利用し、GUI 層だけを **Rust + GPUI** で代替するクロスプラットフォーム・フロントエンドです。
+本家 [ndl-lab/ndlocr-lite](https://github.com/ndl-lab/ndlocr-lite) の Python OCR 実装を無改変のまま利用し、GUI 層だけを **Rust + GPUI** で代替するネイティブ・フロントエンドです。
+
+## サポート対象 OS
+
+| OS | サポート区分 | 位置づけ・備考 |
+|---|---|---|
+| **macOS**（Apple Silicon / 最新 macOS） | **メインサポート（Primary）** | 本家 Flet 版が起動できない最新 macOS 環境向けの公式代替として、ビルド済み `.app` の配布および動作確認を行います。 |
+| **Windows / Linux** | **サブサポート（Best-effort / Experimental）** | 本家公式版が正常に動作するため、軽量・高速起動を求める方向けにソースビルド可能な構成を維持しています（ビルド済みバイナリ配布や実機検証は対象外・ベストエフォート対応）。 |
 
 ## 特長
 
