@@ -4,6 +4,7 @@ mod capture;
 mod protocol;
 mod shortcuts;
 mod ui;
+mod updater;
 mod venv;
 
 use crate::backend::BackendClient;

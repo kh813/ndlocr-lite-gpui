@@ -9,6 +9,10 @@ use crate::protocol::{
 use crate::shortcuts::{MainShortcutAction, resolve_main_shortcut};
 use crate::ui::markdown::render_result_text;
 use crate::ui::theme::Theme;
+use crate::updater::{
+    CURRENT_GUI_VERSION, GuiReleaseInfo, UpdateCheckResult, UpdateProgress, check_all_updates,
+    download_and_schedule_gui_update, upgrade_upstream_ocr_in_venv,
+};
 use crate::venv;
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, FocusHandle, FontWeight, KeyDownEvent,
@@ -28,6 +32,7 @@ use std::time::Duration;
 enum ActiveModal {
     None,
     Settings,
+    Update,
     CropSelect,
     CropZoom,
     CropResult,
@@ -78,6 +83,10 @@ impl RectSelection {
 enum UiMessage {
     BootstrapProgress(BootstrapProgress),
     BootstrapFinished(Result<PathBuf, String>),
+    UpdateChecked(UpdateCheckResult),
+    UpdateProgress(UpdateProgress),
+    GuiUpdateFinished(Result<(), String>),
+    OcrUpdateFinished(Result<PathBuf, String>),
     BackendEvent(BackendEvent),
     ModelsLoaded(Result<ModelLoadResult, String>),
     LocaleUpdated(Result<SetLocaleResult, String>),
@@ -106,8 +115,19 @@ pub struct AppView {
     bootstrap_logs: VecDeque<String>,
     bootstrap_error: Option<String>,
     pending_connect_python: Option<PathBuf>,
+    current_python_path: Option<PathBuf>,
     fatal_error: Option<String>,
     python_info: String,
+
+    // In-app updater state (GUI self-update + upstream OCR update)
+    update_checking: bool,
+    update_check_result: Option<UpdateCheckResult>,
+    update_running: bool,
+    update_ratio: f32,
+    update_message: String,
+    update_logs: VecDeque<String>,
+    update_error: Option<String>,
+    pending_quit_for_update: bool,
 
     // Backend-driven metadata & config
     app_version: String,
@@ -188,8 +208,17 @@ impl AppView {
             bootstrap_logs: VecDeque::with_capacity(120),
             bootstrap_error: None,
             pending_connect_python: None,
+            current_python_path: None,
             fatal_error: None,
             python_info: String::new(),
+            update_checking: false,
+            update_check_result: None,
+            update_running: false,
+            update_ratio: 0.0,
+            update_message: String::new(),
+            update_logs: VecDeque::with_capacity(80),
+            update_error: None,
+            pending_quit_for_update: false,
             app_version: "2.0.0".to_string(),
             locale: "ja".to_string(),
             supported_locales: vec![
@@ -305,6 +334,7 @@ impl AppView {
 
     fn connect_with_python(&mut self, python_path: PathBuf, window: &mut Window) {
         self.fatal_error = None;
+        self.current_python_path = Some(python_path.clone());
         self.python_info = python_path.display().to_string();
 
         let (client, event_rx) = match BackendClient::spawn(&python_path, &self.cli_args) {
@@ -334,6 +364,9 @@ impl AppView {
                     *guard = Some(Arc::clone(&client));
                 }
                 self.start_model_loading();
+                if self.update_check_result.is_none() && !self.update_checking {
+                    self.start_update_check();
+                }
             }
             Err(err) => {
                 self.fatal_error = Some(format!(
@@ -343,6 +376,94 @@ impl AppView {
                 ));
             }
         }
+    }
+
+    fn start_update_check(&mut self) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        let current_ocr = self.app_version.clone();
+        let tx = self.ui_tx.clone();
+        thread::spawn(move || {
+            let res = check_all_updates(&current_ocr);
+            let _ = tx.send(UiMessage::UpdateChecked(res));
+        });
+    }
+
+    fn has_any_update(&self) -> bool {
+        let Some(res) = &self.update_check_result else {
+            return false;
+        };
+        let gui_has = res.gui.as_ref().map(|g| g.has_update).unwrap_or(false);
+        let ocr_has = res.upstream.as_ref().map(|u| u.has_update).unwrap_or(false);
+        gui_has || ocr_has
+    }
+
+    fn start_gui_self_update(&mut self, release: GuiReleaseInfo, cx: &mut Context<Self>) {
+        if self.update_running {
+            return;
+        }
+        self.update_running = true;
+        self.update_ratio = 0.05;
+        self.update_message = format!("{} を準備中…", release.tag_name);
+        self.update_logs.clear();
+        self.update_error = None;
+
+        let py_path = self.current_python_path.clone();
+        let ui_tx = self.ui_tx.clone();
+        let (prog_tx, prog_rx) = mpsc::channel::<UpdateProgress>();
+        let forward_tx = ui_tx.clone();
+        thread::spawn(move || {
+            for p in prog_rx {
+                if forward_tx.send(UiMessage::UpdateProgress(p)).is_err() {
+                    break;
+                }
+            }
+        });
+        thread::spawn(move || {
+            let res = download_and_schedule_gui_update(&release, py_path.as_deref(), prog_tx);
+            let _ = ui_tx.send(UiMessage::GuiUpdateFinished(res));
+        });
+        cx.notify();
+    }
+
+    fn start_upstream_ocr_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_running {
+            return;
+        }
+        let Some(py_path) = self.current_python_path.clone() else {
+            return;
+        };
+        self.update_running = true;
+        self.update_ratio = 0.05;
+        self.update_message = "OCR 本体のアップデートを開始しています…".to_string();
+        self.update_logs.clear();
+        self.update_error = None;
+
+        let old_client = self.backend.take();
+        if let Ok(mut guard) = self.backend_slot.lock() {
+            *guard = None;
+        }
+
+        let ui_tx = self.ui_tx.clone();
+        let (prog_tx, prog_rx) = mpsc::channel::<UpdateProgress>();
+        let forward_tx = ui_tx.clone();
+        thread::spawn(move || {
+            for p in prog_rx {
+                if forward_tx.send(UiMessage::UpdateProgress(p)).is_err() {
+                    break;
+                }
+            }
+        });
+        thread::spawn(move || {
+            if let Some(client) = old_client {
+                client.shutdown();
+            }
+            let res = upgrade_upstream_ocr_in_venv(&py_path, prog_tx).map(|()| py_path);
+            let _ = ui_tx.send(UiMessage::OcrUpdateFinished(res));
+        });
+        cx.notify();
     }
 
     fn apply_initialize(&mut self, init: InitializeResult) {
@@ -399,6 +520,48 @@ impl AppView {
                         self.bootstrap_error = Some(err);
                     }
                 },
+                UiMessage::UpdateChecked(res) => {
+                    self.update_checking = false;
+                    self.update_check_result = Some(res);
+                }
+                UiMessage::UpdateProgress(p) => {
+                    self.update_ratio = p.ratio.clamp(0.0, 1.0);
+                    self.update_message = p.message;
+                    if let Some(line) = p.log_line {
+                        if self.update_logs.len() >= 60 {
+                            self.update_logs.pop_front();
+                        }
+                        self.update_logs.push_back(line);
+                    }
+                }
+                UiMessage::GuiUpdateFinished(res) => match res {
+                    Ok(()) => {
+                        self.update_ratio = 1.0;
+                        self.pending_quit_for_update = true;
+                    }
+                    Err(err) => {
+                        self.update_running = false;
+                        self.update_error = Some(err);
+                    }
+                },
+                UiMessage::OcrUpdateFinished(res) => {
+                    self.update_running = false;
+                    match res {
+                        Ok(py_path) => {
+                            self.update_ratio = 1.0;
+                            self.update_error = None;
+                            self.update_check_result = None;
+                            self.active_modal = ActiveModal::None;
+                            self.pending_connect_python = Some(py_path);
+                        }
+                        Err(err) => {
+                            self.update_error = Some(err);
+                            if let Some(py_path) = self.current_python_path.clone() {
+                                self.pending_connect_python = Some(py_path);
+                            }
+                        }
+                    }
+                }
                 UiMessage::BackendEvent(ev) => match ev {
                     BackendEvent::ModelLoading { message, ratio } => {
                         self.model_loading = true;
@@ -428,6 +591,9 @@ impl AppView {
                     }
                     BackendEvent::StderrLine(_) => {}
                     BackendEvent::ProcessExited(reason) => {
+                        if self.update_running || self.pending_quit_for_update {
+                            continue;
+                        }
                         self.model_loading = false;
                         self.busy = false;
                         self.ocr_running = false;
@@ -1178,6 +1344,415 @@ impl AppView {
                 .on_click(cx.listener(move |this, _, window, cx| on_toggle(this, window, cx)));
         }
         el.into_any_element()
+    }
+
+    // ------------------------------------------------------------------
+    // Update Modal (GUI Self-Update + Upstream OCR Update)
+    // ------------------------------------------------------------------
+
+    fn render_update_modal(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let is_ja = self.locale == "ja";
+
+        let gui_section = {
+            let (status_text, status_color, can_apply, release_opt, html_url) =
+                match self.update_check_result.as_ref().map(|r| &r.gui) {
+                    None => (
+                        if is_ja {
+                            "確認中…".to_string()
+                        } else {
+                            "Checking…".to_string()
+                        },
+                        theme.text_muted,
+                        false,
+                        None,
+                        format!("https://github.com/{}/releases", crate::updater::GUI_REPO),
+                    ),
+                    Some(Ok(info)) => {
+                        if info.has_update {
+                            (
+                                if is_ja {
+                                    format!("新しいバージョン {} が利用可能", info.tag_name)
+                                } else {
+                                    format!("New version {} available", info.tag_name)
+                                },
+                                theme.accent,
+                                info.asset_url.is_some(),
+                                Some(info.clone()),
+                                info.html_url.clone(),
+                            )
+                        } else {
+                            (
+                                if is_ja {
+                                    format!("最新です ({})", info.tag_name)
+                                } else {
+                                    format!("Up to date ({})", info.tag_name)
+                                },
+                                theme.success,
+                                false,
+                                Some(info.clone()),
+                                info.html_url.clone(),
+                            )
+                        }
+                    }
+                    Some(Err(err)) => (
+                        if is_ja {
+                            format!("確認失敗: {}", err)
+                        } else {
+                            format!("Check failed: {}", err)
+                        },
+                        theme.warning,
+                        false,
+                        None,
+                        format!("https://github.com/{}/releases", crate::updater::GUI_REPO),
+                    ),
+                };
+
+            let rel_for_btn = release_opt.clone();
+            div()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.surface_alt)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(if is_ja {
+                                    "GUI アプリ本体 (GPUI)"
+                                } else {
+                                    "GUI Application (GPUI)"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(format!("v{}", CURRENT_GUI_VERSION)),
+                        ),
+                )
+                .child(div().text_xs().text_color(status_color).child(status_text))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pt_1()
+                        .child(Self::button(
+                            "apply-gui-update",
+                            if is_ja {
+                                "GUI をアップデートして再起動"
+                            } else {
+                                "Update GUI & Restart"
+                            },
+                            !self.update_running && !self.ocr_running && can_apply,
+                            can_apply,
+                            false,
+                            theme,
+                            move |this, _, cx| {
+                                if let Some(rel) = rel_for_btn.clone() {
+                                    this.start_gui_self_update(rel, cx);
+                                }
+                            },
+                            cx,
+                        ))
+                        .child(Self::button(
+                            "open-gui-releases",
+                            "GitHub Releases",
+                            true,
+                            false,
+                            false,
+                            theme,
+                            move |_, _, _| {
+                                let _ = open::that(&html_url);
+                            },
+                            cx,
+                        )),
+                )
+        };
+
+        let ocr_section = {
+            let (status_text, status_color, has_update, pypi_url) =
+                match self.update_check_result.as_ref().map(|r| &r.upstream) {
+                    None => (
+                        if is_ja {
+                            "確認中…".to_string()
+                        } else {
+                            "Checking…".to_string()
+                        },
+                        theme.text_muted,
+                        false,
+                        "https://pypi.org/project/ndlocr-lite/".to_string(),
+                    ),
+                    Some(Ok(info)) => {
+                        if info.has_update {
+                            (
+                                if is_ja {
+                                    format!("本家新バージョン v{} が利用可能", info.latest_version)
+                                } else {
+                                    format!("Upstream v{} available", info.latest_version)
+                                },
+                                theme.accent,
+                                true,
+                                info.url.clone(),
+                            )
+                        } else {
+                            (
+                                if is_ja {
+                                    format!("最新です (v{})", info.latest_version)
+                                } else {
+                                    format!("Up to date (v{})", info.latest_version)
+                                },
+                                theme.success,
+                                false,
+                                info.url.clone(),
+                            )
+                        }
+                    }
+                    Some(Err(err)) => (
+                        if is_ja {
+                            format!("確認失敗: {}", err)
+                        } else {
+                            format!("Check failed: {}", err)
+                        },
+                        theme.warning,
+                        false,
+                        "https://pypi.org/project/ndlocr-lite/".to_string(),
+                    ),
+                };
+
+            div()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.surface_alt)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(if is_ja {
+                                    "OCR エンジン本体 (本家 ndlocr-lite)"
+                                } else {
+                                    "OCR Engine (Upstream ndlocr-lite)"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(format!("v{}", self.app_version)),
+                        ),
+                )
+                .child(div().text_xs().text_color(status_color).child(status_text))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pt_1()
+                        .child(Self::button(
+                            "apply-ocr-update",
+                            if is_ja {
+                                "OCR 本体をアップデート (venv 内更新)"
+                            } else {
+                                "Update OCR Engine (venv)"
+                            },
+                            !self.update_running
+                                && !self.ocr_running
+                                && self.current_python_path.is_some(),
+                            has_update,
+                            false,
+                            theme,
+                            |this, _, cx| this.start_upstream_ocr_update(cx),
+                            cx,
+                        ))
+                        .child(Self::button(
+                            "open-pypi-page",
+                            "PyPI",
+                            true,
+                            false,
+                            false,
+                            theme,
+                            move |_, _, _| {
+                                let _ = open::that(&pypi_url);
+                            },
+                            cx,
+                        )),
+                )
+        };
+
+        let show_progress = self.update_running || !self.update_logs.is_empty() || self.update_error.is_some();
+        let pct = (self.update_ratio * 100.0).round() as u32;
+        let mut log_col = div().flex().flex_col().gap_0p5().w_full();
+        for line in self.update_logs.iter().rev().take(12).rev() {
+            log_col = log_col.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(line.clone()),
+            );
+        }
+
+        div()
+            .id("update-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(theme.overlay_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(640.0))
+                    .p_5()
+                    .rounded_xl()
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.text)
+                            .child(if is_ja {
+                                "アップデート管理"
+                            } else {
+                                "Software Updates"
+                            }),
+                    )
+                    .child(gui_section)
+                    .child(ocr_section)
+                    .when(show_progress, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text)
+                                                .child(self.update_message.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme.accent)
+                                                .child(format!("{}%", pct)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(590.0))
+                                        .h(px(10.0))
+                                        .rounded_full()
+                                        .bg(theme.surface_alt)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(px(590.0 * self.update_ratio.clamp(0.0, 1.0)))
+                                                .bg(if self.update_error.is_some() {
+                                                    theme.danger
+                                                } else {
+                                                    theme.accent
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("update-log-scroll")
+                                        .h(px(110.0))
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(theme.surface_alt)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .overflow_y_scroll()
+                                        .child(log_col),
+                                )
+                                .when_some(self.update_error.clone(), |d2, err| {
+                                    d2.child(
+                                        div()
+                                            .p_2()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(theme.danger)
+                                            .text_xs()
+                                            .text_color(theme.danger)
+                                            .child(err),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .pt_1()
+                            .child(Self::button(
+                                "recheck-updates",
+                                if is_ja { "再確認" } else { "Check Again" },
+                                !self.update_running && !self.update_checking,
+                                false,
+                                false,
+                                theme,
+                                |this, _, cx| {
+                                    this.update_check_result = None;
+                                    this.start_update_check();
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(Self::button(
+                                "close-update-modal",
+                                self.tr("common_close", "Close"),
+                                !self.update_running,
+                                false,
+                                false,
+                                theme,
+                                |this, _, cx| {
+                                    this.active_modal = ActiveModal::None;
+                                    cx.notify();
+                                },
+                                cx,
+                            )),
+                    ),
+            )
+            .into_any_element()
     }
 
     // ------------------------------------------------------------------
@@ -2342,6 +2917,16 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_quit_for_update {
+            self.pending_quit_for_update = false;
+            if let Some(client) = self.backend.take() {
+                client.shutdown();
+            }
+            if let Ok(mut guard) = self.backend_slot.lock() {
+                *guard = None;
+            }
+            cx.quit();
+        }
         if let Some(py_path) = self.pending_connect_python.take() {
             self.connect_with_python(py_path, window);
         }
@@ -2772,8 +3357,38 @@ impl Render for AppView {
                                     .border_color(theme.border)
                                     .text_xs()
                                     .text_color(theme.text_muted)
-                                    .child(format!("NDLOCR-Lite v{} (GPUI)", self.app_version)),
-                            ),
+                                    .child(format!(
+                                        "NDLOCR-Lite v{} / GPUI v{}",
+                                        self.app_version, CURRENT_GUI_VERSION
+                                    )),
+                            )
+                            .child(Self::button(
+                                "open-update-modal-btn",
+                                if self.has_any_update() {
+                                    if self.locale == "ja" {
+                                        "↑ 更新あり"
+                                    } else {
+                                        "↑ Update Available"
+                                    }
+                                } else if self.locale == "ja" {
+                                    "更新を確認"
+                                } else {
+                                    "Updates"
+                                },
+                                !locked,
+                                self.has_any_update(),
+                                false,
+                                theme,
+                                |this, _, cx| {
+                                    this.active_modal = ActiveModal::Update;
+                                    this.update_error = None;
+                                    if this.update_check_result.is_none() && !this.update_checking {
+                                        this.start_update_check();
+                                    }
+                                    cx.notify();
+                                },
+                                cx,
+                            )),
                     )
                     .child(
                         div()
@@ -3277,6 +3892,9 @@ impl Render for AppView {
             ActiveModal::None => {}
             ActiveModal::Settings => {
                 root = root.child(self.render_settings_modal(theme, cx));
+            }
+            ActiveModal::Update => {
+                root = root.child(self.render_update_modal(theme, cx));
             }
             ActiveModal::CropSelect => {
                 root = root.child(self.render_crop_modal(theme, cx));

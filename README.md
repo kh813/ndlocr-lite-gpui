@@ -42,14 +42,17 @@
 open ./ndlocr-lite.app
 ```
 
-## 本家 `ndlocr-lite` アップデート時の更新方法
+## アップデート方法（GUI 本体 & 本家 OCR 本体）
 
-Rust + GPUI バイナリの再ビルドは不要です。`venv/` 内のみ更新してください。
+ヘッダーの **「更新を確認」**（新バージョン検知時は **「↑ 更新あり」**）ボタンから、コマンドライン不要で両方アップデートできます。
+
+- **GUI アプリ本体 (`kh813/ndlocr-lite-gpui`)**: GitHub Releases の最新 `.app` を自動ダウンロード・差し替え（同列 `venv/` はそのまま維持）・自動再起動
+- **OCR エンジン本体 (本家 `ndlocr-lite`)**: 同列 `venv/` 内のみ最新化＆バックエンドを自動再接続（Rust バイナリ再ビルド不要）
+
+コマンドラインから本家のみ更新する場合:
 
 ```bash
 ./venv/bin/pip install --upgrade --no-deps ndlocr-lite
-# ローカルクローンから更新する場合:
-# ./venv/bin/pip install --upgrade --no-deps ../ndlocr-lite
 ```
 
 ## テスト実行

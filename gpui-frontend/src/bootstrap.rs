@@ -144,7 +144,7 @@ fn find_existing_uv() -> Option<PathBuf> {
     known_uv_candidates().into_iter().find(|p| p.is_file())
 }
 
-fn run_streaming_command(
+pub(crate) fn run_streaming_command(
     mut cmd: Command,
     step_index: usize,
     start_ratio: f32,
@@ -231,7 +231,7 @@ fn run_streaming_command(
     Ok(())
 }
 
-fn ensure_uv(
+pub(crate) fn ensure_uv(
     target_venv: &Path,
     progress_tx: &mpsc::Sender<BootstrapProgress>,
 ) -> Result<PathBuf, String> {
