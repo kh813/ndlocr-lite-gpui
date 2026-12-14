@@ -1,0 +1,51 @@
+# NDLOCR-Lite GPUI Frontend
+
+本家 [ndl-lab/ndlocr-lite](https://github.com/ndl-lab/ndlocr-lite) の Python OCR 実装を無改変のまま利用し、GUI 層だけを **Rust + GPUI** で代替するクロスプラットフォーム・フロントエンドです。
+
+## 特長
+
+- **最新 macOS（macOS 27 / Apple Silicon）対応**: Flet / Flutter ランタイムを使わず、Rust + GPUI のネイティブアプリとして起動します。
+- **本家 Python 実装を 100% 維持**: レイアウト認識（DEIMv2）、文字認識（PARSeq）、表構造推定（TableCenterNet）、読み順整序、TXT / JSON / XML / TEI / Markdown / HTML / 透明テキスト付 PDF / Text DAISY 出力はすべて本家パッケージを直接呼び出します。
+- **本家アップデート時に Rust バイナリ改変不要**: バージョン・日英翻訳・出力設定フォーム定義（`settings_schema`）を Python バックエンドから動的取得して描画するため、本家更新時は同列の `venv/` 内を更新するだけで追従できます。
+- **同列 `venv/` 構成**: `ndlocr-lite.app`（macOS） / `ndlocr-lite.exe`（Windows） / `ndlocr-lite`（Linux）と同列に `venv/` を配置します。
+
+## セットアップ & ビルド（macOS / Linux）
+
+前提: `uv` および Rust ツールチェーン（`cargo`）がインストールされていること。
+
+```bash
+# 1. flet を除外した Python 3.12 venv を構築（PyPI またはローカルの本家クローンを指定）
+./scripts/setup_venv.sh ../ndlocr-lite ./venv
+# PyPI から導入する場合:
+# ./scripts/setup_venv.sh ndlocr-lite ./venv
+
+# 2. Rust + GPUI アプリをビルドして同列に ndlocr-lite.app（Linux は ndlocr-lite）を作成
+./scripts/build_bundle.sh
+
+# 3. 起動（macOS）
+open ./ndlocr-lite.app
+```
+
+## 本家 `ndlocr-lite` アップデート時の更新方法
+
+Rust + GPUI バイナリの再ビルドは不要です。`venv/` 内のみ更新してください。
+
+```bash
+./venv/bin/pip install --upgrade --no-deps ndlocr-lite
+# ローカルクローンから更新する場合:
+# ./venv/bin/pip install --upgrade --no-deps ../ndlocr-lite
+```
+
+## テスト実行
+
+```bash
+# 高速な回帰テスト（Rust ユニット/結合テスト + Python JSON-RPC テスト）
+./scripts/run_tests.sh
+
+# 実 ONNX モデル推論を含むフル E2E テスト
+NDLOCR_RUN_MODEL_TESTS=1 ./scripts/run_tests.sh
+```
+
+## 設計仕様書
+
+詳細なアーキテクチャ・IPC プロトコル・機能仕様は [docs/gpui-frontend-spec.md](./docs/gpui-frontend-spec.md) を参照してください。

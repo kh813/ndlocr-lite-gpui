@@ -1,0 +1,26 @@
+# Rust / Cargo
+/target
+/gpui-frontend/target
+**/*.rs.bk
+
+# Python / venv
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Models / local runtime artifacts
+models/
+userconf.yaml
+*.onnx
+
+# macOS / OS
+.DS_Store
+Thumbs.db
+ndlocr-lite.app/
+ndlocr-lite
+ndlocr-lite.exe

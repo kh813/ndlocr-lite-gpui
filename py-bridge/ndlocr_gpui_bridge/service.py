@@ -1,0 +1,1232 @@
+"""Core backend service wrapping unmodified upstream ndlocr-lite modules."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import glob
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from uuid import uuid4
+
+import yaml
+
+from .flet_stub import ensure_flet_stub
+from .schema import (
+    SUPPORTED_EXTENSIONS,
+    SUPPORTED_LOCALES,
+    build_settings_schema,
+    build_translations,
+)
+
+
+EmitEventFn = Callable[[str, Dict[str, Any]], None]
+
+
+def _default_data_dir() -> Path:
+    env_dir = os.environ.get("NDLOCR_DATA_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "ndlocr-lite"
+    if sys.platform == "win32":
+        root = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+        return root / "ndlocr-lite"
+    root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return root / "ndlocr-lite"
+
+
+def _find_bundled_model_dir(source_dir: Path) -> Path:
+    candidates: List[Path] = []
+    env_model_dir = os.environ.get("NDLOCR_MODEL_DIR")
+    if env_model_dir:
+        candidates.append(Path(env_model_dir).expanduser().resolve())
+    candidates.extend(
+        [
+            source_dir / "model",
+            Path(sys.prefix).resolve().parent / "models",
+            Path(sys.prefix).resolve().parent / "model",
+            Path(sys.prefix).resolve().parent.parent / "ndlocr-lite" / "src" / "model",
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_dir() and any(candidate.glob("*.onnx")):
+            return candidate
+    return source_dir / "model"
+
+
+class NdlOcrBackendService:
+    """Stateful backend orchestrating upstream ndlocr-lite for the GPUI frontend."""
+
+    def __init__(self, emit_event: EmitEventFn) -> None:
+        ensure_flet_stub()
+
+        self._emit = emit_event
+        self._data_dir = _default_data_dir()
+        self._config_path = self._data_dir / "userconf.yaml"
+        self._temp_root = Path(tempfile.gettempdir()) / f"ndlocr-lite-gpui-{os.getpid()}"
+        self._pdf_tmp_dir = self._temp_root / "pdf_preview"
+        self._crop_tmp_dir = self._temp_root / "crop_preview"
+
+        self._runtime_loaded = False
+        self._runtime_lock = threading.Lock()
+        self._model_lock = threading.Lock()
+        self._cancel_event = threading.Event()
+
+        # Upstream modules loaded lazily or on initialize
+        self._ocr: Any = None
+        self._np: Any = None
+        self._Image: Any = None
+        self._pypdfium2: Any = None
+        self._convert_tei: Any = None
+        self._categories_org_name_index: Any = None
+        self._table_feature: Any = None
+        self._source_dir: Optional[Path] = None
+
+        # Loaded model sessions
+        self._detector: Any = None
+        self._recognizer100: Any = None
+        self._recognizer30: Any = None
+        self._recognizer50: Any = None
+        self._table_recognizer: Any = None
+        self._models_ready = False
+        self._table_ready = False
+        self._table_error: Optional[str] = None
+        self._model_elapsed: Optional[float] = None
+
+        # Current input state
+        self._input_preview_paths: List[str] = []
+        self._standalone_image_paths: List[str] = []
+        self._pdf_job_paths: List[str] = []
+        self._crop_counter = 0
+
+        # CLI args & config
+        self._args: Optional[argparse.Namespace] = None
+        self._config: Dict[str, Any] = {}
+
+    # ------------------------------------------------------------------
+    # Initialization & configuration
+    # ------------------------------------------------------------------
+
+    def _load_lightweight_upstream(self) -> None:
+        if self._source_dir is not None:
+            return
+        import version as upstream_version
+        from optional_features import load_optional_features
+
+        self._source_dir = Path(upstream_version.__file__).resolve().parent
+        features = load_optional_features()
+        self._table_feature = (
+            features.table_structure.create_feature()
+            if features.table_structure is not None
+            else None
+        )
+
+    def _load_runtime_modules(self) -> None:
+        if self._runtime_loaded:
+            return
+        with self._runtime_lock:
+            if self._runtime_loaded:
+                return
+            import numpy as np_mod
+            from PIL import Image as pil_image_mod
+            from PIL import ImageFile as pil_image_file_mod
+            import ocr as ocr_mod
+            import pypdfium2 as pypdfium2_mod
+            from tools.ndlkoten2tei import convert_tei as convert_tei_fn
+            from ndl_parser import categories_org_name_index as cat_map
+
+            pil_image_file_mod.MAXBLOCK = 1024 * 1024 * 128
+            self._np = np_mod
+            self._Image = pil_image_mod
+            self._ocr = ocr_mod
+            self._pypdfium2 = pypdfium2_mod
+            self._convert_tei = convert_tei_fn
+            self._categories_org_name_index = cat_map
+            self._runtime_loaded = True
+
+    def _build_default_config(self) -> Dict[str, Any]:
+        try:
+            from ndlocr_lite_gui.gui_config import build_default_config
+
+            cfg = dict(build_default_config())
+        except Exception:
+            cfg = {
+                "langcode": "ja",
+                "json": True,
+                "xml": True,
+                "tei": True,
+                "txt": True,
+                "markdown": False,
+                "html": False,
+                "pdf": False,
+                "pdf_viztxt": False,
+                "pdf_merge": True,
+                "pdf_page_output": True,
+                "pdf_resolution": 300,
+                "text_daisy": False,
+                "character_inclusion": False,
+                "result_markdown_display": False,
+                "selected_output_path": None,
+                "visualize": True,
+            }
+        cfg.setdefault("html", False)
+        cfg.setdefault("character_inclusion", False)
+        if self._table_feature is not None:
+            cfg.update(self._table_feature.default_config())
+        return cfg
+
+    def _load_user_config(self) -> Dict[str, Any]:
+        default_cfg = self._build_default_config()
+        loaded: Dict[str, Any] = {}
+        if self._config_path.is_file():
+            try:
+                with self._config_path.open("r", encoding="utf-8") as f:
+                    raw = yaml.safe_load(f)
+                    if isinstance(raw, dict):
+                        loaded = raw
+            except Exception as exc:
+                print(f"[WARN] Failed to load {self._config_path}: {exc}", file=sys.stderr)
+        return default_cfg | loaded
+
+    def _save_user_config(self) -> None:
+        self._data_dir.mkdir(parents=True, exist_ok=True)
+        with self._config_path.open("w", encoding="utf-8") as f:
+            yaml.dump(self._config, f, default_flow_style=False, allow_unicode=True)
+
+    def _parse_cli_args(self, argv: List[str]) -> argparse.Namespace:
+        assert self._source_dir is not None
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--det-weights", type=str, default=None)
+        parser.add_argument(
+            "--det-classes",
+            type=str,
+            default=str(self._source_dir / "config" / "ndl.yaml"),
+        )
+        parser.add_argument("--det-score-threshold", type=float, default=0.2)
+        parser.add_argument("--det-conf-threshold", type=float, default=0.2)
+        parser.add_argument("--det-iou-threshold", type=float, default=0.2)
+        parser.add_argument("--det-overlap-threshold", type=float, default=0.7)
+        parser.add_argument("--rec-weights30", type=str, default=None)
+        parser.add_argument("--rec-weights50", type=str, default=None)
+        parser.add_argument("--rec-weights", type=str, default=None)
+        parser.add_argument(
+            "--rec-classes",
+            type=str,
+            default=str(self._source_dir / "config" / "NDLmoji.yaml"),
+        )
+        parser.add_argument("--device", type=str, choices=["cpu", "cuda"], default="cpu")
+        if self._table_feature is not None:
+            self._table_feature.add_arguments(parser, self._source_dir)
+            parser.set_defaults(table_weights=None)
+        args, _ = parser.parse_known_args(argv)
+        return args
+
+    def _capabilities_payload(self) -> Dict[str, Any]:
+        return {
+            "models_ready": self._models_ready,
+            "table_structure_available": self._table_feature is not None,
+            "table_structure_ready": self._table_ready,
+            "crop_ocr": True,
+            "capture_ocr": True,
+        }
+
+    def initialize(self, cli_args: Optional[List[str]] = None) -> Dict[str, Any]:
+        self._load_lightweight_upstream()
+        import version as upstream_version
+
+        self._args = self._parse_cli_args(list(cli_args or []))
+        self._config = self._load_user_config()
+        lang = str(self._config.get("langcode", "ja"))
+
+        return {
+            "app_version": str(getattr(upstream_version, "__version__", "2.0.0")),
+            "locale": lang,
+            "supported_locales": SUPPORTED_LOCALES,
+            "supported_extensions": SUPPORTED_EXTENSIONS,
+            "capabilities": self._capabilities_payload(),
+            "config": dict(self._config),
+            "translations": build_translations(lang),
+            "settings_schema": build_settings_schema(
+                lang,
+                has_table_structure_feature=self._table_feature is not None,
+            ),
+            "config_path": str(self._config_path),
+        }
+
+    def set_locale(self, locale: str) -> Dict[str, Any]:
+        lang = "en" if str(locale).lower().startswith("en") else "ja"
+        self._config["langcode"] = lang
+        self._save_user_config()
+        return {
+            "locale": lang,
+            "config": dict(self._config),
+            "translations": build_translations(lang),
+            "settings_schema": build_settings_schema(
+                lang,
+                has_table_structure_feature=self._table_feature is not None,
+            ),
+            "status_message": self._model_ready_status_message(lang),
+        }
+
+    def update_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        if isinstance(patch, dict):
+            if "pdf_resolution" in patch:
+                try:
+                    patch["pdf_resolution"] = max(72, min(1200, int(patch["pdf_resolution"])))
+                except (TypeError, ValueError):
+                    patch["pdf_resolution"] = int(self._config.get("pdf_resolution", 300))
+            self._config.update(patch)
+            self._save_user_config()
+        return {"config": dict(self._config)}
+
+    # ------------------------------------------------------------------
+    # Model loading
+    # ------------------------------------------------------------------
+
+    def _model_ready_status_message(self, lang: Optional[str] = None) -> str:
+        lang = lang or str(self._config.get("langcode", "ja"))
+        if not self._models_ready or self._model_elapsed is None:
+            return build_translations(lang)["loading_models"]
+        elapsed = self._model_elapsed
+        if lang == "ja":
+            if self._table_feature is None:
+                return f"OCRモデル準備完了 ({elapsed:.1f}秒)"
+            if self._table_ready:
+                return f"OCR / 表推定モデル準備完了 ({elapsed:.1f}秒)"
+            return f"OCRモデル準備完了 / 表推定初期化失敗 ({elapsed:.1f}秒)"
+        if self._table_feature is None:
+            return f"OCR models ready ({elapsed:.1f} sec)"
+        if self._table_ready:
+            return f"OCR / TableInfer models ready ({elapsed:.1f} sec)"
+        return f"OCR models ready / TableInfer models unavailable ({elapsed:.1f} sec)"
+
+    def load_models(self) -> Dict[str, Any]:
+        with self._model_lock:
+            self._load_lightweight_upstream()
+            if self._args is None:
+                self._args = self._parse_cli_args([])
+
+            lang = str(self._config.get("langcode", "ja"))
+            self._emit(
+                "model_loading",
+                {"loading": True, "message": build_translations(lang)["loading_models"]},
+            )
+
+            started = time.perf_counter()
+            self._load_runtime_modules()
+
+            assert self._source_dir is not None
+            from model_download import TABLE_MODEL, get_model_path, resolve_model_paths
+
+            bundled_dir = _find_bundled_model_dir(self._source_dir)
+            resolve_model_paths(self._args, bundled_dir)
+
+            self._detector = self._ocr.get_detector(self._args)
+            self._recognizer100 = self._ocr.get_recognizer(self._args)
+            self._recognizer30 = self._ocr.get_recognizer(
+                self._args, weights_path=self._args.rec_weights30
+            )
+            self._recognizer50 = self._ocr.get_recognizer(
+                self._args, weights_path=self._args.rec_weights50
+            )
+            self._models_ready = True
+
+            self._table_recognizer = None
+            self._table_ready = False
+            self._table_error = None
+            if self._table_feature is not None:
+                try:
+                    if getattr(self._args, "table_weights", None) is None:
+                        self._args.table_weights = str(
+                            get_model_path(*TABLE_MODEL, bundled_dir)
+                        )
+                    rec = self._table_feature.create_recognizer(self._args)
+                    rec.load()
+                    self._table_recognizer = rec
+                    self._table_ready = True
+                except Exception as exc:
+                    self._table_error = str(exc)
+                    print(
+                        f"[WARN] Table structure initialization failed: {exc}",
+                        file=sys.stderr,
+                    )
+
+            self._model_elapsed = time.perf_counter() - started
+            message = self._model_ready_status_message()
+            payload = {
+                "loading": False,
+                "elapsed": self._model_elapsed,
+                "message": message,
+                "table_error": self._table_error,
+                "capabilities": self._capabilities_payload(),
+            }
+            self._emit("model_loaded", payload)
+            return payload
+
+    # ------------------------------------------------------------------
+    # Input preparation (single file / directory + PDF preview render)
+    # ------------------------------------------------------------------
+
+    def _clear_pdf_tmp(self) -> None:
+        self._pdf_tmp_dir.mkdir(parents=True, exist_ok=True)
+        for p in glob.glob(str(self._pdf_tmp_dir / "*.jpg")):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+    def _render_pdf_preview(self, pdf_path: str, filestem: str) -> List[str]:
+        self._load_runtime_modules()
+        self._pdf_tmp_dir.mkdir(parents=True, exist_ok=True)
+        doc = self._pypdfium2.PdfDocument(pdf_path)
+        preview_paths: List[str] = []
+        try:
+            rendered = doc.render(
+                self._pypdfium2.PdfBitmap.to_pil,
+                page_indices=list(range(len(doc))),
+                scale=100 / 72,
+            )
+            for idx, image in enumerate(list(rendered)):
+                out_path = str(self._pdf_tmp_dir / f"{filestem}_{idx:05}.jpg")
+                image.convert("RGB").save(out_path)
+                preview_paths.append(out_path)
+        finally:
+            doc.close()
+        return preview_paths
+
+    def prepare_input_file(self, file_path: str) -> Dict[str, Any]:
+        target = str(Path(file_path).expanduser().resolve())
+        if not os.path.isfile(target):
+            raise FileNotFoundError(f"Input file not found: {target}")
+
+        self._input_preview_paths.clear()
+        self._standalone_image_paths.clear()
+        self._pdf_job_paths.clear()
+        self._clear_pdf_tmp()
+
+        lang = str(self._config.get("langcode", "ja"))
+        ext = Path(target).suffix.lstrip(".").lower()
+
+        if ext == "pdf":
+            self._pdf_job_paths.append(target)
+            msg = (
+                f"pdfファイルの前処理中…… {target}"
+                if lang == "ja"
+                else f"preprocessing pdf…… {target}"
+            )
+            self._emit("status", {"message": msg, "busy": True})
+            previews = self._render_pdf_preview(target, Path(target).stem)
+            self._input_preview_paths.extend(previews)
+            done_msg = (
+                "pdfファイルの前処理完了"
+                if lang == "ja"
+                else "Preprocessing of pdf complete"
+            )
+        elif ext in SUPPORTED_EXTENSIONS["image"]:
+            self._standalone_image_paths.append(target)
+            self._input_preview_paths.append(target)
+            done_msg = ""
+        else:
+            raise ValueError(f"Unsupported file type: .{ext}")
+
+        return {
+            "input_path": target,
+            "preview_paths": list(self._input_preview_paths),
+            "image_count": len(self._standalone_image_paths),
+            "pdf_count": len(self._pdf_job_paths),
+            "total_preview_pages": len(self._input_preview_paths),
+            "message": done_msg,
+        }
+
+    def prepare_input_directory(self, dir_path: str) -> Dict[str, Any]:
+        target_dir = str(Path(dir_path).expanduser().resolve())
+        if not os.path.isdir(target_dir):
+            raise FileNotFoundError(f"Input directory not found: {target_dir}")
+
+        self._input_preview_paths.clear()
+        self._standalone_image_paths.clear()
+        self._pdf_job_paths.clear()
+        self._clear_pdf_tmp()
+
+        lang = str(self._config.get("langcode", "ja"))
+        image_exts = set(SUPPORTED_EXTENSIONS["image"])
+        all_files: List[Tuple[str, str]] = []
+        pdf_counter: Counter[str] = Counter()
+
+        for root, dirs, files in os.walk(target_dir):
+            dirs.sort()
+            files.sort()
+            for filename in files:
+                full_path = os.path.join(root, filename)
+                ext = Path(filename).suffix.lstrip(".").lower()
+                if ext in image_exts:
+                    all_files.append((full_path, "image"))
+                elif ext == "pdf":
+                    all_files.append((full_path, "pdf"))
+                    pdf_counter[filename] += 1
+
+        all_files.sort(key=lambda item: item[0])
+
+        for full_path, ftype in all_files:
+            if ftype == "image":
+                self._standalone_image_paths.append(full_path)
+                self._input_preview_paths.append(full_path)
+            else:
+                self._pdf_job_paths.append(full_path)
+                filename = os.path.basename(full_path)
+                if pdf_counter[filename] > 1:
+                    rel_path = os.path.relpath(full_path, start=target_dir)
+                    filestem = os.path.splitext(rel_path)[0].replace(os.sep, "-")
+                else:
+                    filestem = os.path.splitext(filename)[0]
+                msg = (
+                    f"pdfファイルの前処理中…… {full_path}"
+                    if lang == "ja"
+                    else f"preprocessing pdf…… {full_path}"
+                )
+                self._emit("status", {"message": msg, "busy": True})
+                try:
+                    previews = self._render_pdf_preview(full_path, filestem)
+                    self._input_preview_paths.extend(previews)
+                except Exception as exc:
+                    print(f"[WARN] Error preprocessing PDF {full_path}: {exc}", file=sys.stderr)
+
+        done_msg = "処理完了" if lang == "ja" else "Processing complete"
+        return {
+            "input_path": target_dir,
+            "preview_paths": list(self._input_preview_paths),
+            "image_count": len(self._standalone_image_paths),
+            "pdf_count": len(self._pdf_job_paths),
+            "total_preview_pages": len(self._input_preview_paths),
+            "message": done_msg,
+        }
+
+    # ------------------------------------------------------------------
+    # Helpers matching upstream GUI output logic
+    # ------------------------------------------------------------------
+
+    def _get_text_transform(self):
+        if self._config.get("character_inclusion", False):
+            from character_inclusion import apply_character_inclusion
+
+            return apply_character_inclusion
+        return None
+
+    def _build_result_markdown(self, page_result: Dict[str, Any], table_fragments: List[Dict[str, Any]]) -> str:
+        rendered = self._ocr.build_markdown_text_from_xml(
+            str(page_result.get("page_xml", "")),
+            table_markdowns=table_fragments,
+            markdown_styles=page_result.get("markdown_styles"),
+        )
+        if rendered or (page_result.get("page_xml") and table_fragments):
+            return rendered
+        return str(page_result.get("markdown_text") or page_result.get("text") or "")
+
+    def _build_gui_markdown(self, page_result: Dict[str, Any], page_tables: List[Dict[str, Any]]) -> str:
+        fragments = (
+            self._table_feature.preview_fragments(page_tables)
+            if self._table_feature is not None
+            else []
+        )
+        return self._build_result_markdown(page_result, fragments)
+
+    def _build_output_markdown(self, page_result: Dict[str, Any], page_tables: List[Dict[str, Any]]) -> str:
+        fragments = (
+            self._table_feature.markdown_fragments(page_tables)
+            if self._table_feature is not None
+            else []
+        )
+        return self._build_result_markdown(page_result, fragments)
+
+    def _build_output_html(
+        self,
+        document_name: str,
+        pages: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]],
+    ) -> str:
+        from html_output import build_html_document
+
+        markdown_pages: List[str] = []
+        table_snippets: Dict[str, str] = {}
+        for page_result, page_tables in pages:
+            fragments = (
+                self._table_feature.markdown_fragments(page_tables)
+                if self._table_feature is not None
+                else []
+            )
+            for fragment, item in zip(fragments, page_tables or []):
+                if item.get("html") and not item.get("error"):
+                    token = "NDLOCRTABLE" + uuid4().hex
+                    table_snippets[token] = str(item["html"])
+                    fragment["markdown"] = token
+            markdown_pages.append(self._build_result_markdown(page_result, fragments))
+        return build_html_document(document_name, markdown_pages, table_snippets)
+
+    def _create_image_pdf(
+        self,
+        output_path: str,
+        img: Any,
+        bboxlistobj: List[Dict[str, Any]],
+        viztxtflag: bool,
+        resolution: int = 300,
+    ) -> None:
+        from reportlab.lib.colors import blue
+        from reportlab.lib.utils import ImageReader
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+        from reportlab.pdfgen import canvas
+
+        img_h, img_w = img.shape[:2]
+        dpi = max(float(resolution), 1.0)
+        page_w = img_w * 72.0 / dpi
+        page_h = img_h * 72.0 / dpi
+
+        pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3", isVertical=True))
+        pdfmetrics.registerFont(UnicodeCIDFont("HeiseiKakuGo-W5", isVertical=False))
+
+        c = canvas.Canvas(output_path, pagesize=(page_w, page_h))
+        pilimg_data = io.BytesIO()
+        pilimg = self._Image.fromarray(img)
+        if pilimg.mode in ("RGBA", "LA", "P"):
+            pilimg = pilimg.convert("RGB")
+        try:
+            pilimg.save(pilimg_data, format="JPEG")
+        except Exception:
+            pilimg.save(pilimg_data, format="PNG")
+        pilimg_data.seek(0)
+
+        c.drawImage(
+            ImageReader(pilimg_data),
+            0,
+            0,
+            width=page_w,
+            height=page_h,
+            preserveAspectRatio=False,
+            mask=None,
+        )
+        if viztxtflag:
+            c.setFillAlpha(1)
+            c.setFillColor(blue)
+        else:
+            c.setFillAlpha(0)
+
+        for bboxobj in bboxlistobj:
+            text = bboxobj.get("text", "")
+            if not text:
+                continue
+            bbox = bboxobj["boundingBox"]
+            xmin = bbox[0][0]
+            ymin = bbox[0][1]
+            line_w = bbox[2][0] - bbox[0][0]
+            line_h = bbox[1][1] - bbox[0][1]
+            line = {
+                "x": xmin,
+                "y": ymin,
+                "width": line_w,
+                "height": line_h,
+                "text": text,
+                "is_vertical": line_h > line_w,
+            }
+            self._ocr._draw_text_layer_line(
+                canvas_obj=c,
+                line=line,
+                img_width=img_w,
+                img_height=img_h,
+                page_width=page_w,
+                page_height=page_h,
+                visible=viztxtflag,
+            )
+        c.save()
+
+    def _render_pdf_page_array(self, pdf_path: str, page_index: int, scale: float):
+        pdf_doc = self._pypdfium2.PdfDocument(pdf_path)
+        try:
+            rendered = pdf_doc.render(
+                self._pypdfium2.PdfBitmap.to_pil,
+                page_indices=[page_index],
+                scale=scale,
+            )
+            return self._np.asarray(next(iter(rendered)).convert("RGB"))
+        finally:
+            pdf_doc.close()
+
+    def _load_rgb_image_array(self, input_path: str):
+        with self._Image.open(input_path) as pil_img:
+            return self._np.asarray(pil_img.convert("RGB"))
+
+    def _should_run_table_structure(self, override: Optional[bool] = None) -> bool:
+        if self._table_feature is None or not self._table_ready or self._table_recognizer is None:
+            return False
+        if override is not None:
+            return bool(override)
+        return bool(self._config.get("table_structure", True))
+
+    # ------------------------------------------------------------------
+    # Batch OCR execution & cancellation
+    # ------------------------------------------------------------------
+
+    def cancel_ocr(self) -> Dict[str, Any]:
+        self._cancel_event.set()
+        lang = str(self._config.get("langcode", "ja"))
+        msg = build_translations(lang)["main_ocr_cancel_requested"]
+        self._emit("status", {"message": msg, "busy": True})
+        return {"cancel_requested": True, "message": msg}
+
+    def run_ocr(self, output_dir: Optional[str] = None) -> Dict[str, Any]:
+        if not self._models_ready:
+            raise RuntimeError("OCR models are not ready yet.")
+
+        outputpath = output_dir or self._config.get("selected_output_path")
+        if not outputpath:
+            raise ValueError("Output directory is not selected.")
+        os.makedirs(outputpath, exist_ok=True)
+
+        self._cancel_event.clear()
+        self._load_runtime_modules()
+        from pdf_output_utils import should_output_pdf_pages_separately, write_pdf_page_outputs
+
+        all_start = time.time()
+        all_json_list: List[Dict[str, Any]] = []
+        tei_json_list: List[Dict[str, Any]] = []
+        pdf_out_paths: List[str] = []
+        preview_results: List[Dict[str, Any]] = []
+
+        total_pages = len(self._standalone_image_paths)
+        for pdf_path in self._pdf_job_paths:
+            try:
+                doc_tmp = self._pypdfium2.PdfDocument(pdf_path)
+                total_pages += len(doc_tmp)
+                doc_tmp.close()
+            except Exception:
+                total_pages += 1
+
+        if total_pages == 0:
+            raise ValueError("No input images or PDFs selected.")
+
+        completed = 0
+        cancelled = False
+        cfg = self._config
+        lang = str(cfg.get("langcode", "ja"))
+        render_dpi = max(float(cfg.get("pdf_resolution", 300)), 1.0)
+        render_scale = render_dpi / 72.0
+        table_crop_padding = getattr(self._args, "table_crop_padding", 8)
+
+        # 1. Process PDF documents
+        for pdf_path in self._pdf_job_paths:
+            pdf_path_obj = Path(pdf_path)
+            output_stem = pdf_path_obj.stem
+            pdf_doc = self._pypdfium2.PdfDocument(str(pdf_path_obj))
+            page_results: List[Dict[str, Any]] = []
+            all_json_contents: List[Any] = []
+            page_infos: List[Dict[str, Any]] = []
+            all_text_pages: List[str] = []
+            all_md_pages: List[str] = []
+            html_pages: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
+            all_page_xml: List[str] = []
+            pdf_completed = True
+
+            try:
+                page_count = len(pdf_doc)
+                separate_pages = should_output_pdf_pages_separately(
+                    page_count, cfg.get("pdf_page_output", True)
+                )
+                for page_index in range(page_count):
+                    if self._cancel_event.is_set():
+                        pdf_completed = False
+                        cancelled = True
+                        break
+                    page_name = f"{output_stem}_{page_index + 1:05}.png"
+                    self._emit(
+                        "ocr_progress",
+                        {
+                            "completed": completed,
+                            "total": total_pages,
+                            "ratio": completed / max(total_pages, 1),
+                            "message": f"{pdf_path_obj.name} page {page_index + 1}/{page_count}",
+                        },
+                    )
+                    img = self._render_pdf_page_array(str(pdf_path_obj), page_index, render_scale)
+                    page_result = self._ocr._run_ocr_on_image_array(
+                        detector=self._detector,
+                        recognizer30=self._recognizer30,
+                        recognizer50=self._recognizer50,
+                        recognizer100=self._recognizer100,
+                        inputname=page_name,
+                        img=img,
+                        outputpath=outputpath,
+                        save_viz=False,
+                        text_transform=self._get_text_transform(),
+                    )
+                    page_tables: List[Dict[str, Any]] = []
+                    if self._should_run_table_structure():
+                        page_result, page_tables = self._table_feature.infer(
+                            img, page_result, self._table_recognizer, table_crop_padding
+                        )
+                        for item in page_tables:
+                            item["page_index"] = page_index
+                        self._table_feature.write_html_files(
+                            pdf_path_obj.name, page_tables, outputpath, output_stem
+                        )
+
+                    page_results.append(page_result)
+                    all_json_contents.append(page_result["json_lines"])
+                    page_infos.append(
+                        {
+                            "page_index": page_index,
+                            "img_width": page_result["img_width"],
+                            "img_height": page_result["img_height"],
+                            "img_name": page_result["img_name"],
+                        }
+                    )
+                    all_text_pages.append(page_result["text"])
+                    page_md = self._build_gui_markdown(page_result, page_tables)
+                    all_md_pages.append(self._build_output_markdown(page_result, page_tables))
+                    html_pages.append((page_result, page_tables))
+                    all_page_xml.append(page_result["page_xml"])
+
+                    if cfg.get("html", False) and separate_pages:
+                        Path(outputpath, f"{output_stem}_{page_index + 1:05}.html").write_text(
+                            self._build_output_html(page_name, [(page_result, page_tables)]),
+                            encoding="utf-8",
+                        )
+
+                    page_json_obj = write_pdf_page_outputs(
+                        outputpath,
+                        output_stem,
+                        page_index,
+                        page_result,
+                        source_path=str(pdf_path_obj),
+                        write_json=separate_pages and bool(cfg.get("json", True)),
+                        write_xml=separate_pages and bool(cfg.get("xml", True)),
+                        write_txt=separate_pages and bool(cfg.get("txt", True)),
+                        write_tei=separate_pages and bool(cfg.get("tei", True)),
+                        convert_tei_func=self._convert_tei if cfg.get("tei", True) else None,
+                        include_xml_in_json=True,
+                        source_dpi=render_dpi,
+                    )
+                    all_json_list.append(page_json_obj)
+                    if not separate_pages:
+                        tei_json_list.append(page_json_obj)
+
+                    preview_img_path = (
+                        self._input_preview_paths[completed]
+                        if completed < len(self._input_preview_paths)
+                        else ""
+                    )
+                    if cfg.get("visualize", True):
+                        viz_path = os.path.join(outputpath, f"viz_{page_name}")
+                        self._detector.drawxml_detections(
+                            npimg=img,
+                            xmlstr="<OCRDATASET>\n" + page_result["page_xml"] + "\n</OCRDATASET>",
+                            categories=self._categories_org_name_index,
+                            outputimgpath=viz_path,
+                        )
+                        if os.path.exists(viz_path):
+                            preview_img_path = viz_path
+
+                    item_preview = {
+                        "index": completed,
+                        "display_name": os.path.basename(preview_img_path) if preview_img_path else page_name,
+                        "image_path": preview_img_path,
+                        "plain_text": page_result["text"],
+                        "markdown_text": page_md,
+                    }
+                    preview_results.append(item_preview)
+                    completed += 1
+                    self._emit(
+                        "ocr_progress",
+                        {
+                            "completed": completed,
+                            "total": total_pages,
+                            "ratio": completed / max(total_pages, 1),
+                            "message": f"{pdf_path_obj.name} page {page_index + 1}/{page_count}",
+                            "page_result": item_preview,
+                        },
+                    )
+            finally:
+                pdf_doc.close()
+
+            if not pdf_completed:
+                break
+
+            if cfg.get("xml", True) and not separate_pages:
+                Path(outputpath, f"{output_stem}.xml").write_text(
+                    "<OCRDATASET>\n" + "\n".join(all_page_xml) + "\n</OCRDATASET>",
+                    encoding="utf-8",
+                )
+            if cfg.get("txt", True) and not separate_pages:
+                Path(outputpath, f"{output_stem}.txt").write_text(
+                    "\n\n".join(all_text_pages), encoding="utf-8"
+                )
+            if cfg.get("markdown", False):
+                Path(outputpath, f"{output_stem}.md").write_text(
+                    "\n\n---\n\n".join(all_md_pages), encoding="utf-8"
+                )
+            if cfg.get("html", False) and not separate_pages:
+                Path(outputpath, f"{output_stem}.html").write_text(
+                    self._build_output_html(pdf_path_obj.name, html_pages), encoding="utf-8"
+                )
+            if cfg.get("json", True) and not separate_pages:
+                pdf_json_obj = {
+                    "contents": all_json_contents,
+                    "pdfinfo": {
+                        "pdf_path": str(pdf_path_obj),
+                        "pdf_name": pdf_path_obj.name,
+                        "page_count": len(page_results),
+                        "render_dpi": render_dpi,
+                    },
+                    "pages": page_infos,
+                }
+                Path(outputpath, f"{output_stem}.json").write_text(
+                    json.dumps(pdf_json_obj, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            if cfg.get("pdf", False):
+                out_pdf = os.path.join(outputpath, f"{output_stem}_text.pdf")
+                self._ocr.embed_text_layer_pdf(
+                    input_pdf=str(pdf_path_obj),
+                    output_pdf=out_pdf,
+                    page_results=page_results,
+                    visible_text=bool(cfg.get("pdf_viztxt", False)),
+                )
+                pdf_out_paths.append(out_pdf)
+
+        # 2. Process standalone images
+        if not cancelled:
+            for inputpath in self._standalone_image_paths:
+                if self._cancel_event.is_set():
+                    cancelled = True
+                    break
+                self._emit(
+                    "ocr_progress",
+                    {
+                        "completed": completed,
+                        "total": total_pages,
+                        "ratio": completed / max(total_pages, 1),
+                        "message": inputpath,
+                    },
+                )
+                img = self._load_rgb_image_array(inputpath)
+                img_h, img_w = img.shape[:2]
+                imgname = os.path.basename(inputpath)
+                output_stem = os.path.splitext(imgname)[0]
+
+                page_result = self._ocr._run_ocr_on_image_array(
+                    detector=self._detector,
+                    recognizer30=self._recognizer30,
+                    recognizer50=self._recognizer50,
+                    recognizer100=self._recognizer100,
+                    inputname=imgname,
+                    img=img,
+                    outputpath=outputpath,
+                    save_viz=False,
+                    text_transform=self._get_text_transform(),
+                )
+                page_tables = []
+                if self._should_run_table_structure():
+                    page_result, page_tables = self._table_feature.infer(
+                        img, page_result, self._table_recognizer, table_crop_padding
+                    )
+                    if page_tables:
+                        self._table_feature.write_html_files(
+                            imgname, page_tables, outputpath, output_stem
+                        )
+
+                allxmlstr = "<OCRDATASET>\n" + page_result["page_xml"] + "\n</OCRDATASET>"
+                resjsonarray = page_result["json_lines"]
+                page_md = self._build_gui_markdown(page_result, page_tables)
+
+                alljsonobj = {
+                    "contents": [resjsonarray],
+                    "imginfo": {
+                        "img_width": img_w,
+                        "img_height": img_h,
+                        "img_path": inputpath,
+                        "img_name": imgname,
+                    },
+                    "xml": allxmlstr,
+                }
+                all_json_list.append(alljsonobj)
+                tei_json_list.append(alljsonobj)
+
+                if cfg.get("xml", True):
+                    Path(outputpath, f"{output_stem}.xml").write_text(allxmlstr, encoding="utf-8")
+
+                preview_img_path = inputpath
+                if cfg.get("visualize", True):
+                    viz_path = os.path.join(outputpath, "viz_" + imgname)
+                    if viz_path.lower().endswith(".jp2"):
+                        viz_path = viz_path[:-4] + ".jpg"
+                    self._detector.drawxml_detections(
+                        npimg=img,
+                        xmlstr=allxmlstr,
+                        categories=self._categories_org_name_index,
+                        outputimgpath=viz_path,
+                    )
+                    if os.path.exists(viz_path):
+                        preview_img_path = viz_path
+
+                if cfg.get("json", True):
+                    Path(outputpath, f"{output_stem}.json").write_text(
+                        json.dumps(alljsonobj, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                if cfg.get("txt", True):
+                    Path(outputpath, f"{output_stem}.txt").write_text(
+                        page_result["text"], encoding="utf-8"
+                    )
+                if cfg.get("markdown", False):
+                    Path(outputpath, f"{output_stem}.md").write_text(
+                        self._build_output_markdown(page_result, page_tables),
+                        encoding="utf-8",
+                    )
+                if cfg.get("html", False):
+                    Path(outputpath, f"{output_stem}.html").write_text(
+                        self._build_output_html(imgname, [(page_result, page_tables)]),
+                        encoding="utf-8",
+                    )
+                if cfg.get("pdf", False):
+                    pdf_outpath = os.path.join(outputpath, f"{output_stem}.pdf")
+                    self._create_image_pdf(
+                        pdf_outpath,
+                        img,
+                        resjsonarray,
+                        bool(cfg.get("pdf_viztxt", False)),
+                        resolution=int(cfg.get("pdf_resolution", 300)),
+                    )
+                    pdf_out_paths.append(pdf_outpath)
+
+                item_preview = {
+                    "index": completed,
+                    "display_name": os.path.basename(preview_img_path),
+                    "image_path": preview_img_path,
+                    "plain_text": page_result["text"],
+                    "markdown_text": page_md,
+                }
+                preview_results.append(item_preview)
+                completed += 1
+                self._emit(
+                    "ocr_progress",
+                    {
+                        "completed": completed,
+                        "total": total_pages,
+                        "ratio": completed / max(total_pages, 1),
+                        "message": inputpath,
+                        "page_result": item_preview,
+                    },
+                )
+
+        # 3. Document-level outputs (TEI, Text DAISY, merged PDF)
+        elapsed = time.time() - all_start
+        if cancelled:
+            summary_msg = build_translations(lang)["main_ocr_cancelled"].format(
+                completed=completed, total=total_pages, elapsed=elapsed
+            )
+        elif lang == "ja":
+            summary_msg = f"{total_pages} 件OCR完了 / 所要時間 {elapsed:.2f} 秒"
+        else:
+            summary_msg = f"{total_pages} items completed / Total time {elapsed:.2f} sec"
+
+        if cfg.get("tei", True) and tei_json_list:
+            tei_base = (
+                self._input_preview_paths[0]
+                if self._input_preview_paths
+                else tei_json_list[0]["imginfo"]["img_name"]
+            )
+            tei_path = os.path.join(
+                outputpath, os.path.splitext(os.path.basename(tei_base))[0] + "_tei.xml"
+            )
+            with open(tei_path, "wb") as wf:
+                wf.write(self._convert_tei(tei_json_list))
+
+        if cfg.get("text_daisy", False) and all_json_list:
+            from uicomponent.textdaisy import TextDaisyExporter
+
+            first_name = all_json_list[0].get("imginfo", {}).get("img_name", "ocr")
+            book_stem = os.path.splitext(os.path.basename(first_name))[0] or "ocr"
+            daisy_result = TextDaisyExporter(
+                title=book_stem,
+                language=lang,
+                producer="NDLOCR-Lite",
+            ).export(
+                all_json_list,
+                outputpath,
+                folder_name=book_stem + "_textdaisy",
+                make_zip=True,
+            )
+            daisy_path = daisy_result.zip_path or daisy_result.directory
+            summary_msg = f"{summary_msg} / Text DAISY: {os.path.basename(daisy_path)}"
+
+        if cfg.get("pdf", False) and cfg.get("pdf_merge", True) and len(pdf_out_paths) > 1:
+            from pypdf import PdfReader, PdfWriter
+
+            writer = PdfWriter()
+            for p in pdf_out_paths:
+                reader = PdfReader(p)
+                for page_obj in reader.pages:
+                    writer.add_page(page_obj)
+            base_name = (
+                self._input_preview_paths[0]
+                if self._input_preview_paths
+                else pdf_out_paths[0]
+            )
+            merged_pdf_path = os.path.join(
+                outputpath, os.path.splitext(os.path.basename(base_name))[0] + "_merged.pdf"
+            )
+            with open(merged_pdf_path, "wb") as wf:
+                writer.write(wf)
+            for p in pdf_out_paths:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+        self._cancel_event.clear()
+        return {
+            "completed": completed,
+            "total": total_pages,
+            "cancelled": cancelled,
+            "elapsed": elapsed,
+            "message": summary_msg,
+            "results": preview_results,
+        }
+
+    # ------------------------------------------------------------------
+    # Crop OCR & Capture OCR
+    # ------------------------------------------------------------------
+
+    def run_crop_ocr(
+        self,
+        image_path: str,
+        crop_rect: Dict[str, int],
+        output_dir: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not self._models_ready:
+            raise RuntimeError("OCR models are not ready yet.")
+        self._load_runtime_modules()
+
+        started = time.time()
+        with self._Image.open(image_path) as pil_img:
+            rgb_img = pil_img.convert("RGB")
+            img_w, img_h = rgb_img.size
+            x = max(0, min(img_w - 1, int(crop_rect.get("x", 0))))
+            y = max(0, min(img_h - 1, int(crop_rect.get("y", 0))))
+            w = max(0, int(crop_rect.get("width", 0)))
+            h = max(0, int(crop_rect.get("height", 0)))
+            x2 = min(img_w, x + w)
+            y2 = min(img_h, y + h)
+            if (x2 - x) <= 10 or (y2 - y) <= 0:
+                raise ValueError("Selected crop region is too small.")
+            im_crop = rgb_img.crop((x, y, x2, y2))
+
+        self._crop_tmp_dir.mkdir(parents=True, exist_ok=True)
+        stem = Path(image_path).stem
+        crop_name = f"{stem}_cropped_{self._crop_counter}.png"
+        self._crop_counter += 1
+        crop_preview_path = str(self._crop_tmp_dir / crop_name)
+        im_crop.save(crop_preview_path, format="PNG")
+
+        out_dir = output_dir or self._config.get("selected_output_path") or os.getcwd()
+        os.makedirs(out_dir, exist_ok=True)
+        output_stem = Path(crop_name).stem
+
+        npimg = self._np.asarray(im_crop)
+        page_result = self._ocr._run_ocr_on_image_array(
+            detector=self._detector,
+            recognizer30=self._recognizer30,
+            recognizer50=self._recognizer50,
+            recognizer100=self._recognizer100,
+            inputname=crop_name,
+            img=npimg,
+            outputpath=out_dir,
+            save_viz=False,
+            text_transform=self._get_text_transform(),
+        )
+        page_tables: List[Dict[str, Any]] = []
+        if self._should_run_table_structure():
+            page_result, page_tables = self._table_feature.infer(
+                npimg, page_result, self._table_recognizer
+            )
+            if page_tables:
+                self._table_feature.write_html_files(
+                    crop_name, page_tables, out_dir, output_stem
+                )
+
+        if self._config.get("html", False):
+            Path(out_dir, f"{output_stem}.html").write_text(
+                self._build_output_html(crop_name, [(page_result, page_tables)]),
+                encoding="utf-8",
+            )
+        Path(out_dir, f"{output_stem}.txt").write_text(
+            page_result["text"], encoding="utf-8"
+        )
+
+        return {
+            "crop_image_path": crop_preview_path,
+            "plain_text": page_result["text"],
+            "markdown_text": self._build_gui_markdown(page_result, page_tables),
+            "elapsed": time.time() - started,
+        }
+
+    def run_capture_ocr(
+        self,
+        image_path: str,
+        output_dir: Optional[str] = None,
+        enable_table_structure: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        if not self._models_ready:
+            raise RuntimeError("OCR models are not ready yet.")
+        self._load_runtime_modules()
+
+        started = time.time()
+        out_dir = output_dir or self._config.get("selected_output_path") or os.getcwd()
+        filename_base = f"captureimg_{time.time_ns()}"
+        npimg = self._load_rgb_image_array(image_path)
+
+        page_result = self._ocr._run_ocr_on_image_array(
+            detector=self._detector,
+            recognizer30=self._recognizer30,
+            recognizer50=self._recognizer50,
+            recognizer100=self._recognizer100,
+            inputname=filename_base,
+            img=npimg,
+            outputpath=out_dir,
+            save_viz=False,
+            text_transform=self._get_text_transform(),
+        )
+        page_tables: List[Dict[str, Any]] = []
+        if self._should_run_table_structure(override=enable_table_structure):
+            page_result, page_tables = self._table_feature.infer(
+                npimg, page_result, self._table_recognizer
+            )
+            if page_tables:
+                self._table_feature.write_html_files(
+                    filename_base, page_tables, out_dir, filename_base
+                )
+
+        if self._config.get("html", False):
+            os.makedirs(out_dir, exist_ok=True)
+            Path(out_dir, f"{filename_base}.html").write_text(
+                self._build_output_html(filename_base, [(page_result, page_tables)]),
+                encoding="utf-8",
+            )
+
+        return {
+            "image_path": image_path,
+            "plain_text": page_result["text"],
+            "markdown_text": self._build_gui_markdown(page_result, page_tables),
+            "json_lines": page_result["json_lines"],
+            "elapsed": time.time() - started,
+        }
+
+    def cleanup(self) -> None:
+        if self._temp_root.exists():
+            shutil.rmtree(self._temp_root, ignore_errors=True)

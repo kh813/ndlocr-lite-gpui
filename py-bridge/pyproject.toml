@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ndlocr-gpui-bridge"
+version = "0.0.1"
+description = "Thin JSON-RPC stdio bridge for NDLOCR-Lite GPUI frontend"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+ndlocr-gpui-bridge = "ndlocr_gpui_bridge.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ndlocr_gpui_bridge*"]

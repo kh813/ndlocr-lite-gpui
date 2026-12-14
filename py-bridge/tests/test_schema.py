@@ -1,0 +1,62 @@
+"""Tests for backend-driven translations and settings schema generation."""
+
+from __future__ import annotations
+
+import unittest
+
+from ndlocr_gpui_bridge.flet_stub import ensure_flet_stub
+from ndlocr_gpui_bridge.schema import build_settings_schema, build_translations
+
+
+class TestSchema(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        ensure_flet_stub()
+
+    def test_translations_for_ja_and_en(self) -> None:
+        ja = build_translations("ja")
+        en = build_translations("en")
+        for key in (
+            "main_explain",
+            "main_file_upload_btn",
+            "main_directory_upload_btn",
+            "main_directory_output_btn",
+            "main_stop_ocr_btn",
+            "main_cap_btn",
+            "main_customize_btn",
+            "preview_markdown_switch",
+        ):
+            self.assertTrue(ja.get(key), f"Missing ja key: {key}")
+            self.assertTrue(en.get(key), f"Missing en key: {key}")
+        self.assertNotEqual(ja["main_explain"], en["main_explain"])
+
+    def test_settings_schema_structure_and_dependencies(self) -> None:
+        schema = build_settings_schema("ja", has_table_structure_feature=True)
+        section_ids = [s["id"] for s in schema["sections"]]
+        self.assertEqual(section_ids, ["output_formats", "pdf", "additional"])
+
+        fields = {
+            f["key"]: f
+            for section in schema["sections"]
+            for f in section["fields"]
+        }
+        self.assertEqual(fields["pdf_resolution"]["depends_on"], "pdf")
+        self.assertEqual(fields["pdf_viztxt"]["depends_on"], "pdf")
+        self.assertEqual(fields["pdf_merge"]["depends_on"], "pdf")
+        self.assertEqual(
+            fields["table_structure"]["requires_capability"],
+            "table_structure_ready",
+        )
+
+    def test_settings_schema_omits_table_field_when_feature_absent(self) -> None:
+        schema = build_settings_schema("en", has_table_structure_feature=False)
+        keys = {
+            f["key"]
+            for section in schema["sections"]
+            for f in section["fields"]
+        }
+        self.assertNotIn("table_structure", keys)
+
+
+if __name__ == "__main__":
+    unittest.main()

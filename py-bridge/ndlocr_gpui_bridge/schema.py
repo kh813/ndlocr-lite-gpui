@@ -1,0 +1,183 @@
+"""Build backend-driven translations and settings schema from upstream ndlocr-lite."""
+
+from __future__ import annotations
+
+from typing import Any, Dict
+
+
+SUPPORTED_LOCALES = [
+    {"code": "ja", "label": "日本語"},
+    {"code": "en", "label": "English"},
+]
+
+SUPPORTED_EXTENSIONS = {
+    "image": ["jpg", "jpeg", "png", "tiff", "tif", "jp2", "bmp", "webp"],
+    "pdf": ["pdf"],
+}
+
+# Supplementary UI labels not yet keyed in upstream localelabel.TRANSLATIONS.
+_EXTRA_TRANSLATIONS = {
+    "preview_markdown_switch": {
+        "ja": "整形表示（Markdown）",
+        "en": "Formatted view (Markdown)",
+    },
+    "capture_table_structure_label": {
+        "ja": "表の構造化",
+        "en": "Table structure",
+    },
+    "output_txt_label": {"ja": "TXT", "en": "TXT"},
+    "output_json_label": {"ja": "JSON", "en": "JSON"},
+    "output_markdown_label": {"ja": "Markdown（.md）", "en": "Markdown (.md)"},
+    "output_html_label": {"ja": "HTML（.html）", "en": "HTML (.html)"},
+    "output_xml_label": {"ja": "XML", "en": "XML"},
+    "output_tei_label": {"ja": "TEI", "en": "TEI"},
+    "output_pdf_label": {"ja": "透明テキスト付PDF", "en": "Searchable PDF (invisible text)"},
+    "output_pdf_resolution_label": {"ja": "PDFの出力解像度", "en": "PDF resolution"},
+    "output_pdf_viztxt_label": {
+        "ja": "PDFに青色で文字を重ねる",
+        "en": "Overlay visible blue text on PDF",
+    },
+    "output_pdf_merge_label": {
+        "ja": "出力ファイルを1つのpdfにまとめる",
+        "en": "Merge output PDFs into one file",
+    },
+    "output_pdf_page_output_label": {
+        "ja": "複数ページPDFを入力とする時はTXT/JSON/XML/TEI/HTMLをページ毎に出力する",
+        "en": "Output TXT/JSON/XML/TEI/HTML per page for multi-page PDFs",
+    },
+    "output_text_daisy_label": {
+        "ja": "テキストDAISY（DAISY 3）",
+        "en": "Text DAISY (DAISY 3)",
+    },
+    "output_table_structure_label": {
+        "ja": "表構造の推定（HTML出力）",
+        "en": "Table structure recognition (HTML output)",
+    },
+    "loading_models": {
+        "ja": "OCRモデルを読み込み中…",
+        "en": "Loading OCR models…",
+    },
+    "crop_btn_label": {
+        "ja": "Crop&OCR",
+        "en": "Crop&OCR",
+    },
+    "ocr_btn_label": {
+        "ja": "OCR",
+        "en": "OCR",
+    },
+    "ok_label": {
+        "ja": "OK",
+        "en": "OK",
+    },
+}
+
+
+def build_translations(langcode: str) -> Dict[str, str]:
+    """Merge upstream TRANSLATIONS with supplementary UI labels for the given locale."""
+    from uicomponent.localelabel import TRANSLATIONS
+
+    lang = "en" if str(langcode).lower().startswith("en") else "ja"
+    result: Dict[str, str] = {}
+
+    for key, mapping in TRANSLATIONS.items():
+        if isinstance(mapping, dict):
+            result[key] = str(mapping.get(lang) or mapping.get("ja") or key)
+
+    for key, mapping in _EXTRA_TRANSLATIONS.items():
+        result.setdefault(key, str(mapping.get(lang) or mapping.get("ja") or key))
+
+    return result
+
+
+def build_settings_schema(
+    langcode: str,
+    *,
+    has_table_structure_feature: bool = True,
+) -> Dict[str, Any]:
+    """Return the backend-driven settings schema rendered dynamically by GPUI."""
+    t = build_translations(langcode)
+
+    additional_fields = [
+        {
+            "key": "text_daisy",
+            "type": "bool",
+            "label": t["output_text_daisy_label"],
+        },
+        {
+            "key": "character_inclusion",
+            "type": "bool",
+            "label": t["main_character_inclusion_label"],
+        },
+    ]
+    if has_table_structure_feature:
+        additional_fields.append(
+            {
+                "key": "table_structure",
+                "type": "bool",
+                "label": t["output_table_structure_label"],
+                "requires_capability": "table_structure_ready",
+            }
+        )
+
+    return {
+        "sections": [
+            {
+                "id": "output_formats",
+                "title": t["customize_formats_title"],
+                "description": t["customize_formats_explain"],
+                "layout": "grid",
+                "fields": [
+                    {"key": "txt", "type": "bool", "label": t["output_txt_label"]},
+                    {"key": "json", "type": "bool", "label": t["output_json_label"]},
+                    {"key": "markdown", "type": "bool", "label": t["output_markdown_label"]},
+                    {"key": "html", "type": "bool", "label": t["output_html_label"]},
+                    {"key": "xml", "type": "bool", "label": t["output_xml_label"]},
+                    {"key": "tei", "type": "bool", "label": t["output_tei_label"]},
+                ],
+            },
+            {
+                "id": "pdf",
+                "title": t["customize_pdf_title"],
+                "description": t["customize_pdf_explain"],
+                "layout": "column",
+                "fields": [
+                    {"key": "pdf", "type": "bool", "label": t["output_pdf_label"]},
+                    {
+                        "key": "pdf_resolution",
+                        "type": "int",
+                        "label": t["output_pdf_resolution_label"],
+                        "suffix": "dpi",
+                        "min": 72,
+                        "max": 1200,
+                        "depends_on": "pdf",
+                    },
+                    {
+                        "key": "pdf_viztxt",
+                        "type": "bool",
+                        "label": t["output_pdf_viztxt_label"],
+                        "depends_on": "pdf",
+                        "indent": True,
+                    },
+                    {
+                        "key": "pdf_merge",
+                        "type": "bool",
+                        "label": t["output_pdf_merge_label"],
+                        "depends_on": "pdf",
+                        "indent": True,
+                    },
+                    {
+                        "key": "pdf_page_output",
+                        "type": "bool",
+                        "label": t["output_pdf_page_output_label"],
+                    },
+                ],
+            },
+            {
+                "id": "additional",
+                "title": t["customize_additional_title"],
+                "description": t["customize_additional_explain"],
+                "layout": "column",
+                "fields": additional_fields,
+            },
+        ]
+    }
