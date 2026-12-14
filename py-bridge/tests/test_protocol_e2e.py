@@ -24,6 +24,7 @@ class _BridgeSession:
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUNBUFFERED"] = "1"
+        env.setdefault("NDLOCR_HANG_DUMP_SEC", "20")
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "ndlocr_gpui_bridge"],
             stdin=subprocess.PIPE,
@@ -61,7 +62,7 @@ class _BridgeSession:
         with self._stderr_lock:
             return "".join(self._stderr_lines)
 
-    def call(self, method: str, params: dict | None = None, timeout: float = 60.0):
+    def call(self, method: str, params: dict | None = None, timeout: float = 40.0):
         assert self.proc.stdin is not None
         self._req_id += 1
         req_id = self._req_id
@@ -78,7 +79,7 @@ class _BridgeSession:
             except queue.Empty as exc:
                 rc = self.proc.poll()
                 raise AssertionError(
-                    f"Timed out after {timeout:.0f}s during {method} (params={params!r}). "
+                    f"Timed out after {timeout:.0f}s during {method} (params={params!r}, events={events!r}). "
                     f"returncode={rc} stderr={self.stderr_text()!r}"
                 ) from exc
             if line is None:

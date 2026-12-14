@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import faulthandler
 import json
 import os
 import sys
@@ -59,6 +60,12 @@ def main() -> int:
                 pass
     ensure_flet_stub()
     channel = _ProtocolChannel()
+    hang_dump_sec = os.environ.get("NDLOCR_HANG_DUMP_SEC")
+    if hang_dump_sec:
+        try:
+            faulthandler.dump_traceback_later(float(hang_dump_sec), repeat=True, file=sys.stderr)
+        except Exception:
+            pass
     service = NdlOcrBackendService(emit_event=channel.send_event)
     default_cli_args = sys.argv[1:]
 

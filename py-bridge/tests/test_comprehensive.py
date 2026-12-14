@@ -25,6 +25,7 @@ class _BridgeClient:
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUNBUFFERED"] = "1"
+        env.setdefault("NDLOCR_HANG_DUMP_SEC", "20")
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "ndlocr_gpui_bridge"],
             stdin=subprocess.PIPE,
@@ -98,13 +99,16 @@ class _BridgeClient:
         )
         return req_id
 
-    def call(self, method: str, params: dict | None = None, timeout: float = 60.0):
+    def call(self, method: str, params: dict | None = None, timeout: float = 40.0):
         req_id = self.send_request(method, params)
         events = []
         deadline = time.monotonic() + timeout
         while True:
             remaining = max(0.1, deadline - time.monotonic())
-            msg = self.read_line(timeout=remaining, context=f"method={method} params={params!r}")
+            msg = self.read_line(
+                timeout=remaining,
+                context=f"method={method} params={params!r} events={events!r}",
+            )
             if msg.get("method") == "event":
                 events.append(msg["params"])
                 continue
