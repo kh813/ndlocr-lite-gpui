@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import tempfile
@@ -31,10 +32,37 @@ class _BridgeClient:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
             env=env,
         )
         self._id = 0
         self._write_lock = threading.Lock()
+        self._stdout_queue: queue.Queue[str | None] = queue.Queue()
+        self._stderr_lines: list[str] = []
+        self._stderr_lock = threading.Lock()
+
+        self._stdout_thread = threading.Thread(target=self._pump_stdout, daemon=True)
+        self._stderr_thread = threading.Thread(target=self._pump_stderr, daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+
+    def _pump_stdout(self) -> None:
+        assert self.proc.stdout is not None
+        try:
+            for line in iter(self.proc.stdout.readline, ""):
+                self._stdout_queue.put(line)
+        finally:
+            self._stdout_queue.put(None)
+
+    def _pump_stderr(self) -> None:
+        assert self.proc.stderr is not None
+        for line in iter(self.proc.stderr.readline, ""):
+            with self._stderr_lock:
+                self._stderr_lines.append(line)
+
+    def stderr_text(self) -> str:
+        with self._stderr_lock:
+            return "".join(self._stderr_lines)
 
     def write_raw(self, raw_line: str) -> None:
         assert self.proc.stdin is not None
@@ -42,12 +70,21 @@ class _BridgeClient:
             self.proc.stdin.write(raw_line + "\n")
             self.proc.stdin.flush()
 
-    def read_line(self) -> dict:
-        assert self.proc.stdout is not None
-        line = self.proc.stdout.readline()
-        if not line:
-            err = self.proc.stderr.read() if self.proc.stderr else ""
-            raise AssertionError(f"Bridge closed stdout unexpectedly. stderr={err}")
+    def read_line(self, timeout: float = 60.0, context: str = "") -> dict:
+        try:
+            line = self._stdout_queue.get(timeout=timeout)
+        except queue.Empty as exc:
+            rc = self.proc.poll()
+            raise AssertionError(
+                f"Timed out after {timeout:.0f}s waiting for bridge stdout ({context}). "
+                f"returncode={rc} stderr={self.stderr_text()!r}"
+            ) from exc
+        if line is None:
+            rc = self.proc.poll()
+            raise AssertionError(
+                f"Bridge closed stdout unexpectedly ({context}). "
+                f"returncode={rc} stderr={self.stderr_text()!r}"
+            )
         return json.loads(line)
 
     def send_request(self, method: str, params: dict | None = None) -> int:
@@ -61,11 +98,13 @@ class _BridgeClient:
         )
         return req_id
 
-    def call(self, method: str, params: dict | None = None):
+    def call(self, method: str, params: dict | None = None, timeout: float = 60.0):
         req_id = self.send_request(method, params)
         events = []
+        deadline = time.monotonic() + timeout
         while True:
-            msg = self.read_line()
+            remaining = max(0.1, deadline - time.monotonic())
+            msg = self.read_line(timeout=remaining, context=f"method={method} params={params!r}")
             if msg.get("method") == "event":
                 events.append(msg["params"])
                 continue
@@ -74,18 +113,24 @@ class _BridgeClient:
 
     def close(self) -> int:
         try:
-            self.call("shutdown")
+            if self.proc.poll() is None:
+                try:
+                    self.call("shutdown", timeout=15.0)
+                except Exception:
+                    pass
             return self.proc.wait(timeout=10)
         finally:
             if self.proc.poll() is None:
                 self.proc.kill()
-                self.proc.wait()
+                self.proc.wait(timeout=5)
             for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
                 if stream is not None:
                     try:
                         stream.close()
                     except OSError:
                         pass
+            self._stdout_thread.join(timeout=2)
+            self._stderr_thread.join(timeout=2)
 
 
 class TestBridgeComprehensive(unittest.TestCase):
@@ -192,7 +237,7 @@ class TestBridgeComprehensive(unittest.TestCase):
                 client.call("update_config", {"patch": {"txt": True, "pdf": False, "markdown": False}})
                 before_yaml = (data_dir / "userconf.yaml").read_text(encoding="utf-8")
 
-                msg, _ = client.call("load_models")
+                msg, _ = client.call("load_models", timeout=300.0)
                 self.assertNotIn("error", msg)
 
                 # Run multi-page PDF with config_override (must NOT mutate userconf.yaml)
@@ -208,6 +253,7 @@ class TestBridgeComprehensive(unittest.TestCase):
                             "txt": True,
                         },
                     },
+                    timeout=300.0,
                 )
                 self.assertNotIn("error", msg)
                 self.assertEqual(msg["result"]["completed"], 2)

@@ -50,6 +50,13 @@ class _ProtocolChannel:
 
 
 def main() -> int:
+    for stream in (sys.stdin, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ensure_flet_stub()
     channel = _ProtocolChannel()
     service = NdlOcrBackendService(emit_event=channel.send_event)

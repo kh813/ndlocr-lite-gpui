@@ -40,6 +40,7 @@ jobs:
 
   build-macos-arm64:
     needs: prepare-release
+    timeout-minutes: 25
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -73,6 +74,7 @@ jobs:
 
   build-windows-x64:
     needs: prepare-release
+    timeout-minutes: 25
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -96,6 +98,9 @@ jobs:
           ./scripts/build_bundle.ps1 -OutputDir $stageDir -ArchivePath $zipPath
       - name: Run full Python bridge & Windows release MCP binary E2E tests
         shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONUNBUFFERED: "1"
         run: .\venv\Scripts\python.exe -m unittest discover -s py-bridge\tests -v
       - name: Upload Windows x64 asset
         shell: bash

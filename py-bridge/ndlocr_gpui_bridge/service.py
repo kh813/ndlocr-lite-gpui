@@ -430,10 +430,14 @@ class NdlOcrBackendService:
             except OSError:
                 pass
 
+    def _open_pdf_document(self, pdf_path: str):
+        # Load via bytes to avoid Windows PDFium C API non-ASCII path issues.
+        return self._pypdfium2.PdfDocument(Path(pdf_path).read_bytes())
+
     def _render_pdf_preview(self, pdf_path: str, filestem: str) -> List[str]:
         self._load_runtime_modules()
         self._pdf_tmp_dir.mkdir(parents=True, exist_ok=True)
-        doc = self._pypdfium2.PdfDocument(pdf_path)
+        doc = self._open_pdf_document(pdf_path)
         preview_paths: List[str] = []
         try:
             scale = 100 / 72
@@ -696,7 +700,7 @@ class NdlOcrBackendService:
         c.save()
 
     def _render_pdf_page_array(self, pdf_path: str, page_index: int, scale: float):
-        pdf_doc = self._pypdfium2.PdfDocument(pdf_path)
+        pdf_doc = self._open_pdf_document(pdf_path)
         try:
             page = pdf_doc[page_index]
             try:
@@ -760,7 +764,7 @@ class NdlOcrBackendService:
         total_pages = len(self._standalone_image_paths)
         for pdf_path in self._pdf_job_paths:
             try:
-                doc_tmp = self._pypdfium2.PdfDocument(pdf_path)
+                doc_tmp = self._open_pdf_document(pdf_path)
                 total_pages += len(doc_tmp)
                 doc_tmp.close()
             except Exception:
@@ -783,7 +787,7 @@ class NdlOcrBackendService:
         for pdf_path in self._pdf_job_paths:
             pdf_path_obj = Path(pdf_path)
             output_stem = pdf_path_obj.stem
-            pdf_doc = self._pypdfium2.PdfDocument(str(pdf_path_obj))
+            pdf_doc = self._open_pdf_document(str(pdf_path_obj))
             page_results: List[Dict[str, Any]] = []
             all_json_contents: List[Any] = []
             page_infos: List[Dict[str, Any]] = []

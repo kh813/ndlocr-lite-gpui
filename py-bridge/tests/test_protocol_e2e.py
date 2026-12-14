@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 from PIL import Image
@@ -19,6 +22,7 @@ class _BridgeSession:
         env = os.environ.copy()
         env["NDLOCR_DATA_DIR"] = data_dir
         env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUNBUFFERED"] = "1"
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "ndlocr_gpui_bridge"],
@@ -27,12 +31,38 @@ class _BridgeSession:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
             env=env,
         )
         self._req_id = 0
+        self._stdout_queue: queue.Queue[str | None] = queue.Queue()
+        self._stderr_lines: list[str] = []
+        self._stderr_lock = threading.Lock()
+        self._stdout_thread = threading.Thread(target=self._pump_stdout, daemon=True)
+        self._stderr_thread = threading.Thread(target=self._pump_stderr, daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
 
-    def call(self, method: str, params: dict | None = None):
-        assert self.proc.stdin is not None and self.proc.stdout is not None
+    def _pump_stdout(self) -> None:
+        assert self.proc.stdout is not None
+        try:
+            for line in iter(self.proc.stdout.readline, ""):
+                self._stdout_queue.put(line)
+        finally:
+            self._stdout_queue.put(None)
+
+    def _pump_stderr(self) -> None:
+        assert self.proc.stderr is not None
+        for line in iter(self.proc.stderr.readline, ""):
+            with self._stderr_lock:
+                self._stderr_lines.append(line)
+
+    def stderr_text(self) -> str:
+        with self._stderr_lock:
+            return "".join(self._stderr_lines)
+
+    def call(self, method: str, params: dict | None = None, timeout: float = 60.0):
+        assert self.proc.stdin is not None
         self._req_id += 1
         req_id = self._req_id
         payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
@@ -40,11 +70,22 @@ class _BridgeSession:
         self.proc.stdin.flush()
 
         events = []
+        deadline = time.monotonic() + timeout
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                stderr_out = self.proc.stderr.read() if self.proc.stderr else ""
-                raise AssertionError(f"Unexpected EOF during {method}. stderr={stderr_out}")
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                line = self._stdout_queue.get(timeout=remaining)
+            except queue.Empty as exc:
+                rc = self.proc.poll()
+                raise AssertionError(
+                    f"Timed out after {timeout:.0f}s during {method} (params={params!r}). "
+                    f"returncode={rc} stderr={self.stderr_text()!r}"
+                ) from exc
+            if line is None:
+                rc = self.proc.poll()
+                raise AssertionError(
+                    f"Unexpected EOF during {method}. returncode={rc} stderr={self.stderr_text()!r}"
+                )
             msg = json.loads(line)
             if msg.get("method") == "event":
                 events.append(msg["params"])
@@ -54,18 +95,24 @@ class _BridgeSession:
 
     def close(self) -> int:
         try:
-            self.call("shutdown")
-            return self.proc.wait(timeout=5)
+            if self.proc.poll() is None:
+                try:
+                    self.call("shutdown", timeout=15.0)
+                except Exception:
+                    pass
+            return self.proc.wait(timeout=10)
         finally:
             if self.proc.poll() is None:
                 self.proc.kill()
-                self.proc.wait()
+                self.proc.wait(timeout=5)
             for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
                 if stream is not None:
                     try:
                         stream.close()
                     except OSError:
                         pass
+            self._stdout_thread.join(timeout=2)
+            self._stderr_thread.join(timeout=2)
 
 
 class TestBridgeProtocol(unittest.TestCase):
@@ -162,7 +209,7 @@ class TestBridgeProtocol(unittest.TestCase):
             session = _BridgeSession(tmpdir)
             try:
                 session.call("initialize")
-                msg, _ = session.call("load_models")
+                msg, _ = session.call("load_models", timeout=300.0)
                 self.assertNotIn("error", msg)
                 self.assertTrue(msg["result"]["capabilities"]["models_ready"])
                 self.assertTrue(msg["result"]["capabilities"]["table_structure_ready"])
@@ -172,7 +219,7 @@ class TestBridgeProtocol(unittest.TestCase):
                     {"patch": {"markdown": True, "html": True, "text_daisy": True, "pdf": True}},
                 )
                 session.call("prepare_input_file", {"path": str(sample_img)})
-                msg, events = session.call("run_ocr", {"output_dir": str(out_dir)})
+                msg, events = session.call("run_ocr", {"output_dir": str(out_dir)}, timeout=300.0)
                 self.assertNotIn("error", msg)
                 self.assertEqual(msg["result"]["completed"], 1)
                 self.assertFalse(msg["result"]["cancelled"])

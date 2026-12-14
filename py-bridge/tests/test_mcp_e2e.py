@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import queue
 import subprocess
 import tempfile
+import threading
 import unittest
 
 
@@ -29,6 +31,8 @@ class _McpProcess:
     def __init__(self, binary: Path, data_dir: str) -> None:
         env = os.environ.copy()
         env["NDLOCR_DATA_DIR"] = data_dir
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         self.proc = subprocess.Popen(
             [str(binary), "--mcp"],
             stdin=subprocess.PIPE,
@@ -36,19 +40,55 @@ class _McpProcess:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
             env=env,
         )
+        self._stdout_queue: queue.Queue[str | None] = queue.Queue()
+        self._stderr_lines: list[str] = []
+        self._stderr_lock = threading.Lock()
+        self._stdout_thread = threading.Thread(target=self._pump_stdout, daemon=True)
+        self._stderr_thread = threading.Thread(target=self._pump_stderr, daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
 
-    def send(self, obj: dict) -> dict | None:
-        assert self.proc.stdin is not None and self.proc.stdout is not None
+    def _pump_stdout(self) -> None:
+        assert self.proc.stdout is not None
+        try:
+            for line in iter(self.proc.stdout.readline, ""):
+                self._stdout_queue.put(line)
+        finally:
+            self._stdout_queue.put(None)
+
+    def _pump_stderr(self) -> None:
+        assert self.proc.stderr is not None
+        for line in iter(self.proc.stderr.readline, ""):
+            with self._stderr_lock:
+                self._stderr_lines.append(line)
+
+    def stderr_text(self) -> str:
+        with self._stderr_lock:
+            return "".join(self._stderr_lines)
+
+    def send(self, obj: dict, timeout: float = 60.0) -> dict | None:
+        assert self.proc.stdin is not None
         self.proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
         self.proc.stdin.flush()
         if "id" not in obj:
             return None
-        line = self.proc.stdout.readline()
-        if not line:
-            stderr_text = self.proc.stderr.read() if self.proc.stderr else ""
-            raise AssertionError(f"MCP server closed stdout unexpectedly. stderr={stderr_text}")
+        try:
+            line = self._stdout_queue.get(timeout=timeout)
+        except queue.Empty as exc:
+            rc = self.proc.poll()
+            raise AssertionError(
+                f"Timed out after {timeout:.0f}s waiting for MCP response to {obj!r}. "
+                f"returncode={rc} stderr={self.stderr_text()!r}"
+            ) from exc
+        if line is None:
+            rc = self.proc.poll()
+            raise AssertionError(
+                f"MCP server closed stdout unexpectedly for {obj!r}. "
+                f"returncode={rc} stderr={self.stderr_text()!r}"
+            )
         return json.loads(line)
 
     def close(self) -> int:
@@ -59,13 +99,15 @@ class _McpProcess:
         finally:
             if self.proc.poll() is None:
                 self.proc.kill()
-                self.proc.wait()
+                self.proc.wait(timeout=5)
             for stream in (self.proc.stdout, self.proc.stderr):
                 if stream is not None:
                     try:
                         stream.close()
                     except OSError:
                         pass
+            self._stdout_thread.join(timeout=2)
+            self._stderr_thread.join(timeout=2)
 
 
 class TestMcpBinaryE2E(unittest.TestCase):
@@ -221,7 +263,8 @@ class TestMcpBinaryE2E(unittest.TestCase):
                                 "format": "text",
                             },
                         },
-                    }
+                    },
+                    timeout=300.0,
                 )
                 assert res is not None
                 self.assertFalse(res["result"]["isError"], res)
