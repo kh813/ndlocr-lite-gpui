@@ -1,6 +1,6 @@
 use crate::venv::{
-    candidate_venv_pythons, resolve_app_base_dir, resolve_bundle_resources_dir,
-    user_app_support_dir,
+    candidate_venv_pythons, legacy_user_app_support_dirs, resolve_app_base_dir,
+    resolve_bundle_resources_dir, user_app_support_dir,
 };
 use std::env;
 use std::fs;
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -116,6 +117,9 @@ fn known_uv_candidates() -> Vec<PathBuf> {
         list.push(res.join(bin_name));
     }
     list.push(user_app_support_dir().join("bin").join(bin_name));
+    for legacy in legacy_user_app_support_dirs() {
+        list.push(legacy.join("bin").join(bin_name));
+    }
 
     if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
         let h = PathBuf::from(home);
@@ -351,6 +355,117 @@ pub fn filter_upstream_requirements(lines: &[String]) -> Vec<String> {
     out
 }
 
+fn make_path_writable(path: &Path) -> Result<(), String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("Failed to read metadata for {}: {}", path.display(), e))?;
+    let mut perms = meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = perms.mode();
+        let target_mode = if meta.is_dir() {
+            mode | 0o700
+        } else {
+            mode | 0o600
+        };
+        perms.set_mode(target_mode);
+    }
+    #[cfg(not(unix))]
+    {
+        perms.set_readonly(false);
+    }
+    fs::set_permissions(path, perms)
+        .map_err(|e| format!("Failed to make {} writable: {}", path.display(), e))
+}
+
+/// Recursively copy `src` into a writable directory `dst`, skipping build/test artifacts
+/// and ensuring copied directories and files are writable even when `src` resides on a
+/// read-only mount (such as macOS AppTranslocation or `/Applications`).
+pub(crate) fn copy_dir_recursive_writable(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("Failed to create staging dir {}: {}", dst.display(), e))?;
+    make_path_writable(dst)?;
+
+    let entries = fs::read_dir(src)
+        .map_err(|e| format!("Failed to read directory {}: {}", src.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to iterate {}: {}", src.display(), e))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "__pycache__"
+            || name_str == "tests"
+            || name_str == ".pytest_cache"
+            || name_str.ends_with(".egg-info")
+        {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("Failed to inspect {}: {}", src_path.display(), e))?;
+        if file_type.is_dir() {
+            copy_dir_recursive_writable(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&src_path, &dst_path).map_err(|e| {
+                format!(
+                    "Failed to copy {} to {}: {}",
+                    src_path.display(),
+                    dst_path.display(),
+                    e
+                )
+            })?;
+            make_path_writable(&dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Install `py-bridge` into `venv_python` by first staging a writable copy under `staging_root`.
+/// This prevents `setuptools` from attempting to create `*.egg-info` inside a read-only
+/// macOS AppTranslocation bundle or `/Applications` directory.
+pub(crate) fn install_py_bridge_from_source(
+    uv: &Path,
+    venv_python: &Path,
+    bridge_src: &Path,
+    staging_root: &Path,
+    target_venv: &Path,
+    progress_tx: &mpsc::Sender<BootstrapProgress>,
+) -> Result<(), String> {
+    fs::create_dir_all(staging_root)
+        .map_err(|e| format!("Failed to create staging root {}: {}", staging_root.display(), e))?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staged_dir = staging_root.join(format!("py-bridge-{}-{}", std::process::id(), stamp));
+    if staged_dir.exists() {
+        let _ = fs::remove_dir_all(&staged_dir);
+    }
+
+    copy_dir_recursive_writable(bridge_src, &staged_dir)?;
+
+    let mut cmd_bridge = Command::new(uv);
+    cmd_bridge
+        .arg("pip")
+        .arg("install")
+        .arg("--python")
+        .arg(venv_python)
+        .arg("--no-deps")
+        .arg(&staged_dir);
+    let install_res = run_streaming_command(
+        cmd_bridge,
+        4,
+        0.90,
+        0.99,
+        BOOTSTRAP_STEPS[4].0,
+        target_venv,
+        progress_tx,
+    );
+    let _ = fs::remove_dir_all(&staged_dir);
+    install_res
+}
+
 /// Run the full zero-CLI bootstrap flow synchronously on a worker thread,
 /// streaming progress updates to the GPUI view.
 pub fn run_auto_bootstrap(
@@ -477,7 +592,10 @@ pub fn run_auto_bootstrap(
         return Err("No dependencies resolved for ndlocr-lite.".to_string());
     }
 
-    let tmp_req = env::temp_dir().join(format!("ndlocr_req_{}.txt", std::process::id()));
+    let tmp_dir = user_app_support_dir().join("tmp");
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("Failed to create temporary dir {}: {}", tmp_dir.display(), e))?;
+    let tmp_req = tmp_dir.join(format!("ndlocr_req_{}.txt", std::process::id()));
     fs::write(&tmp_req, filtered.join("\n"))
         .map_err(|e| format!("Failed to write temporary requirements file: {}", e))?;
 
@@ -501,31 +619,22 @@ pub fn run_auto_bootstrap(
     let _ = fs::remove_file(&tmp_req);
     deps_res?;
 
-    // Step 5: Install py-bridge from bundled Resources or sibling directory
+    // Step 5: Install py-bridge from bundled Resources or sibling directory via writable staging copy
     send_step(
         4,
         0.90,
         BOOTSTRAP_STEPS[4].0,
-        Some("Installing ndlocr-gpui-bridge…".to_string()),
+        Some("Installing ndlocr-gpui-bridge (writable staging copy)…".to_string()),
     );
     let bridge_src = find_py_bridge_source(&exe_path).ok_or_else(|| {
         "Bundled `py-bridge` directory was not found inside the application bundle or sibling folder."
             .to_string()
     })?;
-    let mut cmd_bridge = Command::new(&uv);
-    cmd_bridge
-        .arg("pip")
-        .arg("install")
-        .arg("--python")
-        .arg(&venv_python)
-        .arg("--no-deps")
-        .arg(&bridge_src);
-    run_streaming_command(
-        cmd_bridge,
-        4,
-        0.90,
-        0.99,
-        BOOTSTRAP_STEPS[4].0,
+    install_py_bridge_from_source(
+        &uv,
+        &venv_python,
+        &bridge_src,
+        &tmp_dir,
         &target_venv,
         &progress_tx,
     )?;
@@ -579,5 +688,144 @@ mod tests {
         assert!(!is_translocated_or_readonly_mount(Path::new(
             "/Users/test/Apps"
         )));
+    }
+
+    #[test]
+    fn translocated_app_falls_back_to_dot_ndlocr_lite_alt_venv() {
+        let exe = Path::new(
+            "/private/var/folders/qn/test/T/AppTranslocation/ABC/d/ndlocr-lite-alt.app/Contents/MacOS/ndlocr-lite-alt",
+        );
+        let target = determine_target_venv_dir(exe);
+        assert_eq!(target, user_app_support_dir().join("venv"));
+        assert!(
+            target.to_string_lossy().contains(".ndlocr-lite-alt"),
+            "Fallback venv should live under ~/.ndlocr-lite-alt: {}",
+            target.display()
+        );
+    }
+
+    fn set_tree_readonly(path: &Path, readonly: bool) {
+        if path.is_dir() {
+            if !readonly {
+                let _ = make_path_writable(path);
+            }
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    set_tree_readonly(&entry.path(), readonly);
+                }
+            }
+        }
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if readonly {
+                    perms.set_mode(if meta.is_dir() { 0o555 } else { 0o444 });
+                } else {
+                    perms.set_mode(if meta.is_dir() { 0o755 } else { 0o644 });
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                perms.set_readonly(readonly);
+            }
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+
+    #[test]
+    fn installs_py_bridge_from_readonly_source_directory() {
+        // Simulate macOS AppTranslocation / /Applications where Contents/Resources/py-bridge is strictly read-only.
+        let Some(uv) = find_existing_uv() else {
+            return;
+        };
+        let repo_bridge = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root")
+            .join("py-bridge");
+        assert!(repo_bridge.join("pyproject.toml").is_file());
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = env::temp_dir().join(format!(
+            "ndlocr_ro_bridge_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let ro_bridge = root.join("readonly_app_resources").join("py-bridge");
+        let venv_dir = root.join("dot_ndlocr_lite_alt").join("venv");
+        let staging_root = root.join("dot_ndlocr_lite_alt").join("tmp");
+
+        copy_dir_recursive_writable(&repo_bridge, &ro_bridge)
+            .expect("copy py-bridge into test fixture");
+        // Mark the entire source tree read-only (0o555 dirs / 0o444 files on macOS/Unix)
+        set_tree_readonly(&ro_bridge, true);
+
+        let result = (|| -> Result<(), String> {
+            // Create a real lightweight temp venv with uv
+            let status = Command::new(&uv)
+                .args(["venv", "--python", "3.12", "--clear"])
+                .arg(&venv_dir)
+                .status()
+                .map_err(|e| format!("failed to run uv venv: {}", e))?;
+            if !status.success() {
+                return Err(format!("uv venv failed with {:?}", status.code()));
+            }
+            let venv_python = candidate_venv_pythons(&venv_dir)
+                .into_iter()
+                .find(|p| p.is_file())
+                .ok_or_else(|| "venv python not found".to_string())?;
+
+            let (tx, _rx) = mpsc::channel();
+            install_py_bridge_from_source(
+                &uv,
+                &venv_python,
+                &ro_bridge,
+                &staging_root,
+                &venv_dir,
+                &tx,
+            )?;
+
+            // 1. Read-only source directory must remain untouched (no *.egg-info written inside)
+            let has_egg_info = fs::read_dir(&ro_bridge)
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().ends_with(".egg-info"));
+            if has_egg_info {
+                return Err("egg-info was unexpectedly written inside read-only py-bridge".into());
+            }
+
+            // 2. Installed package must be importable from the new venv
+            let check = Command::new(&venv_python)
+                .args(["-c", "import ndlocr_gpui_bridge; print(ndlocr_gpui_bridge.__version__)"])
+                .output()
+                .map_err(|e| format!("failed to import ndlocr_gpui_bridge: {}", e))?;
+            if !check.status.success() {
+                return Err(format!(
+                    "ndlocr_gpui_bridge import failed: {}",
+                    String::from_utf8_lossy(&check.stderr)
+                ));
+            }
+
+            // 3. Staging directory must be cleaned up after install
+            let remaining: Vec<_> = fs::read_dir(&staging_root)
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            if !remaining.is_empty() {
+                return Err(format!("staging root not cleaned up: {:?}", remaining));
+            }
+
+            Ok(())
+        })();
+
+        // Restore write permissions before cleanup so remove_dir_all succeeds
+        set_tree_readonly(&ro_bridge, false);
+        let _ = fs::remove_dir_all(&root);
+
+        result.expect("py-bridge install from read-only source must succeed");
     }
 }

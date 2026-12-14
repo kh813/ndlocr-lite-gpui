@@ -19,32 +19,56 @@ pub fn candidate_venv_pythons(venv_dir: &Path) -> Vec<PathBuf> {
     }
 }
 
+/// Primary writable user directory for fallback venv, uv runtime, and build staging:
+/// `~/.ndlocr-lite-alt` (or `NDLOCR_HOME` when explicitly overridden).
 pub fn user_app_support_dir() -> PathBuf {
+    if let Ok(custom) = env::var("NDLOCR_HOME") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".ndlocr-lite-alt")
+}
+
+/// Legacy app-support directories from v0.1.x so existing user venvs continue to work.
+pub fn legacy_user_app_support_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        home.join("Library")
-            .join("Application Support")
-            .join("ndlocr-lite-gpui")
+        if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+            dirs.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("ndlocr-lite-gpui"),
+            );
+        }
     }
     #[cfg(windows)]
     {
-        let root = env::var_os("LOCALAPPDATA")
+        if let Some(root) = env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .or_else(|| env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData").join("Local")))
-            .unwrap_or_else(|| PathBuf::from("."));
-        root.join("ndlocr-lite-gpui")
+            .or_else(|| {
+                env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData").join("Local"))
+            })
+        {
+            dirs.push(root.join("ndlocr-lite-gpui"));
+        }
     }
     #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
-        let root = env::var_os("XDG_DATA_HOME")
+        if let Some(root) = env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
-            .unwrap_or_else(|| PathBuf::from("."));
-        root.join("ndlocr-lite-gpui")
+        {
+            dirs.push(root.join("ndlocr-lite-gpui"));
+        }
     }
+    dirs
 }
 
 /// Resolve the base directory alongside the executable (or alongside the `.app` bundle on macOS).
@@ -110,7 +134,7 @@ pub fn is_python_environment_ready(python_path: &Path) -> bool {
 /// 1. `NDLOCR_PYTHON` environment variable
 /// 2. Sibling `venv/` next to executable or `.app` bundle
 /// 3. macOS `.app/Contents/Resources/venv` fallback
-/// 4. User app-support fallback (`~/Library/Application Support/ndlocr-lite-gpui/venv` etc.)
+/// 4. User data fallback (`~/.ndlocr-lite-alt/venv`, plus legacy v0.1.x paths)
 /// 5. Dev fallback: walking up from `target/{debug,release}` or current working directory
 pub fn resolve_python() -> Result<ResolvedPython, String> {
     let mut searched: Vec<PathBuf> = Vec::new();
@@ -159,16 +183,20 @@ pub fn resolve_python() -> Result<ResolvedPython, String> {
         }
     }
 
-    // 4. User app-support fallback venv
-    let support_venv = user_app_support_dir().join("venv");
-    for candidate in candidate_venv_pythons(&support_venv) {
-        if is_python_environment_ready(&candidate) {
-            return Ok(ResolvedPython {
-                python_path: candidate,
-                base_dir: user_app_support_dir(),
-            });
+    // 4. User fallback venv (`~/.ndlocr-lite-alt/venv`, then legacy paths)
+    let mut fallback_roots = vec![user_app_support_dir()];
+    fallback_roots.extend(legacy_user_app_support_dirs());
+    for root in fallback_roots {
+        let support_venv = root.join("venv");
+        for candidate in candidate_venv_pythons(&support_venv) {
+            if is_python_environment_ready(&candidate) {
+                return Ok(ResolvedPython {
+                    python_path: candidate,
+                    base_dir: root,
+                });
+            }
+            searched.push(candidate);
         }
-        searched.push(candidate);
     }
 
     // 5. Dev fallback: only when running from cargo target/{debug,release}
