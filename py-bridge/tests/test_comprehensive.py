@@ -219,6 +219,104 @@ class TestBridgeComprehensive(unittest.TestCase):
             finally:
                 self.assertEqual(client.close(), 0)
 
+    def test_runtime_modules_loaded_strictly_on_main_thread_before_worker_dispatch(self) -> None:
+        """Regression guard for Windows OpenBLAS/NumPy DllMain Loader Lock deadlock.
+
+        Importing NumPy/OpenBLAS for the first time inside a ThreadPoolExecutor worker
+        thread deadlocks on Windows while the main thread reads piped stdin. This test
+        verifies locally (on every OS) that __main__.main() always calls
+        ensure_runtime_modules_loaded() on threading.main_thread() before dispatching
+        any runtime RPC to the worker pool.
+        """
+        from unittest import mock
+        from ndlocr_gpui_bridge import __main__ as bridge_main
+
+        observed: list[tuple[str, bool]] = []
+
+        class _FakeChannel:
+            def __init__(self) -> None:
+                self.sent: list[dict] = []
+
+            def send_event(self, event_type: str, payload: dict) -> None:
+                self.sent.append({"event": event_type, "payload": payload})
+
+            def send_result(self, req_id, result) -> None:
+                self.sent.append({"id": req_id, "result": result})
+
+            def send_error(self, req_id, code: int, message: str, detail: str = "") -> None:
+                self.sent.append({"id": req_id, "error": {"code": code, "message": message}})
+
+        prep_done = threading.Event()
+
+        class _FakeService:
+            def __init__(self, emit_event) -> None:
+                self._emit = emit_event
+                self._loaded = False
+
+            def ensure_runtime_modules_loaded(self) -> None:
+                observed.append(
+                    ("ensure_runtime_modules_loaded", threading.current_thread() is threading.main_thread())
+                )
+                self._loaded = True
+
+            def initialize(self, cli_args=None) -> dict:
+                observed.append(("initialize", threading.current_thread() is threading.main_thread()))
+                return {"ok": True}
+
+            def prepare_input_file(self, path: str) -> dict:
+                try:
+                    observed.append(("prepare_input_file", threading.current_thread() is threading.main_thread()))
+                    if not self._loaded:
+                        raise AssertionError("Runtime modules were not preloaded on main thread!")
+                    return {"path": path}
+                finally:
+                    prep_done.set()
+
+            def cancel_ocr(self) -> dict:
+                return {"cancel_requested": True}
+
+            def cleanup(self) -> None:
+                pass
+
+        class _SequencedStdin:
+            def __init__(self) -> None:
+                self._lines = [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n",
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "prepare_input_file", "params": {"path": "a.pdf"}}) + "\n",
+                    json.dumps({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}}) + "\n",
+                ]
+                self._idx = 0
+
+            def readline(self) -> str:
+                if self._idx == 2:
+                    prep_done.wait(timeout=5.0)
+                if self._idx >= len(self._lines):
+                    return ""
+                line = self._lines[self._idx]
+                self._idx += 1
+                return line
+
+        fake_stdin = _SequencedStdin()
+        fake_channel = _FakeChannel()
+
+        with (
+            mock.patch.object(bridge_main, "_ProtocolChannel", return_value=fake_channel),
+            mock.patch.object(bridge_main, "NdlOcrBackendService", _FakeService),
+            mock.patch.object(sys, "stdin", fake_stdin),
+        ):
+            rc = bridge_main.main()
+
+        self.assertEqual(rc, 0)
+        load_calls = [on_main for name, on_main in observed if name == "ensure_runtime_modules_loaded"]
+        self.assertTrue(load_calls, f"ensure_runtime_modules_loaded was never called: {observed}")
+        self.assertTrue(
+            all(load_calls),
+            f"Native runtime modules MUST be loaded on main thread, got: {observed}",
+        )
+        # Ensure prepare_input_file itself ran asynchronously off the main thread
+        prep_calls = [on_main for name, on_main in observed if name == "prepare_input_file"]
+        self.assertEqual(prep_calls, [False], f"Heavy RPC should still execute on worker thread: {observed}")
+
     @unittest.skipUnless(
         os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
         "Set NDLOCR_RUN_MODEL_TESTS=1 to run full model comprehensive tests",

@@ -51,6 +51,10 @@ class _ProtocolChannel:
 
 
 def main() -> int:
+    if sys.platform == "win32":
+        # Guard against OpenBLAS/NumPy DllMain thread-pool deadlocks on Windows.
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
     for stream in (sys.stdin, sys.stderr):
         reconf = getattr(stream, "reconfigure", None)
         if callable(reconf):
@@ -147,6 +151,21 @@ def main() -> int:
             if method in ("initialize", "set_locale", "update_config"):
                 dispatch(req_id, method, params)
             else:
+                # Always import native C/DLL modules (numpy, cv2, onnxruntime, pypdfium2)
+                # on the main thread before spawning/dispatching to worker threads.
+                if method in (
+                    "load_models",
+                    "prepare_input_file",
+                    "prepare_input_directory",
+                    "run_ocr",
+                    "run_crop_ocr",
+                    "run_capture_ocr",
+                ):
+                    try:
+                        service.ensure_runtime_modules_loaded()
+                    except Exception as exc:
+                        channel.send_error(req_id, -32000, str(exc), traceback.format_exc())
+                        continue
                 executor.submit(dispatch, req_id, method, params)
     finally:
         service.cancel_ocr()

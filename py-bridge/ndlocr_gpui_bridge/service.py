@@ -77,6 +77,7 @@ class NdlOcrBackendService:
         self._crop_tmp_dir = self._temp_root / "crop_preview"
 
         self._runtime_loaded = False
+        self._runtime_loaded_on_main_thread: Optional[bool] = None
         self._runtime_lock = threading.Lock()
         self._model_lock = threading.Lock()
         self._cancel_event = threading.Event()
@@ -130,12 +131,25 @@ class NdlOcrBackendService:
             else None
         )
 
+    def ensure_runtime_modules_loaded(self) -> None:
+        """Load native C/DLL runtime modules (ideally on the main thread).
+
+        On Windows, importing NumPy/OpenBLAS or native DLLs for the first time inside
+        a background worker thread while the main thread is blocked on piped stdin can
+        deadlock in the Windows DLL loader lock (`DllMain`). Call this on the main
+        thread before submitting heavy jobs to a worker pool.
+        """
+        self._load_runtime_modules()
+
     def _load_runtime_modules(self) -> None:
         if self._runtime_loaded:
             return
         with self._runtime_lock:
             if self._runtime_loaded:
                 return
+            if sys.platform == "win32":
+                os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+                os.environ.setdefault("OMP_NUM_THREADS", "1")
             import numpy as np_mod
             from PIL import Image as pil_image_mod
             from PIL import ImageFile as pil_image_file_mod
@@ -151,6 +165,9 @@ class NdlOcrBackendService:
             self._pypdfium2 = pypdfium2_mod
             self._convert_tei = convert_tei_fn
             self._categories_org_name_index = cat_map
+            self._runtime_loaded_on_main_thread = (
+                threading.current_thread() is threading.main_thread()
+            )
             self._runtime_loaded = True
 
     def _build_default_config(self) -> Dict[str, Any]:
