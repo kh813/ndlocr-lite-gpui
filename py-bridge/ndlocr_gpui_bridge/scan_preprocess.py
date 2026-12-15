@@ -615,6 +615,71 @@ def _is_horizontal_separator_crop(
     return True
 
 
+def _rebuild_page_result_from_xml(
+    page_result: Dict[str, Any],
+    page_elem: ET.Element,
+    *,
+    markdown_builder: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Rebuild synchronized `page_xml`, `text`, `json_lines`, `text_layer_lines`, and `markdown_text`."""
+    remaining_lines = list(page_elem.findall(".//LINE"))
+    new_texts: List[str] = []
+    new_json_lines: List[Dict[str, Any]] = []
+    new_text_layer: List[Dict[str, Any]] = []
+    for idx, el in enumerate(remaining_lines):
+        el.set("ORDER", str(idx))
+        txt = str(el.get("STRING") or "")
+        x = int(round(float(el.get("X") or 0)))
+        y = int(round(float(el.get("Y") or 0)))
+        w = int(round(float(el.get("WIDTH") or 0)))
+        h = int(round(float(el.get("HEIGHT") or 0)))
+        conf = float(el.get("CONF") or 1.0)
+        is_vert = str(el.get("IS_VERTICAL") or "").lower() == "true" or h > w
+        if txt.strip():
+            new_texts.append(txt)
+        new_json_lines.append(
+            {
+                "id": idx + 1,
+                "boundingBox": [[x, y], [x, y + h], [x + w, y], [x + w, y + h]],
+                "text": txt,
+                "isVertical": "true" if is_vert else "false",
+                "isTextline": "true",
+                "confidence": conf,
+            }
+        )
+        new_text_layer.append(
+            {
+                "x": x,
+                "y": y,
+                "width": w,
+                "height": h,
+                "text": txt,
+                "is_vertical": is_vert,
+            }
+        )
+
+    updated = dict(page_result)
+    updated["page_xml"] = ET.tostring(page_elem, encoding="unicode")
+    updated["text"] = "\n".join(new_texts)
+    updated["json_lines"] = new_json_lines
+    updated["text_layer_lines"] = new_text_layer
+    if markdown_builder is not None:
+        try:
+            from .ruby_processor import unescape_ruby_markdown
+
+            updated["markdown_text"] = unescape_ruby_markdown(
+                markdown_builder(
+                    page_elem,
+                    markdown_styles=updated.get("markdown_styles"),
+                )
+            )
+        except Exception:
+            updated["markdown_text"] = updated["text"]
+    else:
+        updated["markdown_text"] = updated["text"]
+    return updated
+
+
 def filter_pseudo_separator_lines(
     page_result: Dict[str, Any],
     img_rgb: Optional[np.ndarray],
@@ -680,63 +745,364 @@ def filter_pseudo_separator_lines(
     if not removed_coords:
         return page_result
 
-    # Rebuild synchronized page_xml, text, json_lines, text_layer_lines, markdown_text
-    remaining_lines = list(page_elem.findall(".//LINE"))
-    new_texts: List[str] = []
-    new_json_lines: List[Dict[str, Any]] = []
-    new_text_layer: List[Dict[str, Any]] = []
-    for idx, el in enumerate(remaining_lines):
-        el.set("ORDER", str(idx))
-        txt = str(el.get("STRING") or "")
-        x = int(round(float(el.get("X") or 0)))
-        y = int(round(float(el.get("Y") or 0)))
-        w = int(round(float(el.get("WIDTH") or 0)))
-        h = int(round(float(el.get("HEIGHT") or 0)))
-        conf = float(el.get("CONF") or 1.0)
-        is_vert = str(el.get("IS_VERTICAL") or "").lower() == "true" or h > w
-        if txt.strip():
-            new_texts.append(txt)
-        new_json_lines.append(
-            {
-                "id": idx + 1,
-                "boundingBox": [[x, y], [x, y + h], [x + w, y], [x + w, y + h]],
-                "text": txt,
-                "isVertical": "true" if is_vert else "false",
-                "isTextline": "true",
-                "confidence": conf,
-            }
-        )
-        new_text_layer.append(
-            {
-                "x": x,
-                "y": y,
-                "w": w,
-                "h": h,
-                "text": txt,
-                "is_vertical": is_vert,
-            }
-        )
+    return _rebuild_page_result_from_xml(
+        page_result, page_elem, markdown_builder=markdown_builder
+    )
 
-    updated = dict(page_result)
-    updated["page_xml"] = ET.tostring(page_elem, encoding="unicode")
-    updated["text"] = "\n".join(new_texts)
-    updated["json_lines"] = new_json_lines
-    updated["text_layer_lines"] = new_text_layer
-    if markdown_builder is not None:
-        try:
-            from .ruby_processor import unescape_ruby_markdown
 
-            updated["markdown_text"] = unescape_ruby_markdown(
-                markdown_builder(
-                    page_elem,
-                    markdown_styles=updated.get("markdown_styles"),
-                )
-            )
-        except Exception:
-            updated["markdown_text"] = updated["text"]
+# ---------------------------------------------------------------------------
+# 1.6. Wide-spaced / multi-column footer & full-width-tracked line re-OCR
+# ---------------------------------------------------------------------------
+
+
+def _extract_x_runs(col_has_ink: np.ndarray) -> List[Tuple[int, int]]:
+    """Return inclusive `(x_start, x_end)` horizontal ink runs from a 1-D boolean array."""
+    idx = np.where(col_has_ink)[0]
+    if idx.size == 0:
+        return []
+    splits = np.where(np.diff(idx) > 1)[0]
+    starts = np.concatenate(([idx[0]], idx[splits + 1]))
+    ends = np.concatenate((idx[splits], [idx[-1]]))
+    return [(int(s), int(e)) for s, e in zip(starts, ends)]
+
+
+def _merge_x_runs(runs: Sequence[Tuple[int, int]], max_gap: int) -> List[Tuple[int, int]]:
+    if not runs:
+        return []
+    merged: List[Tuple[int, int]] = [runs[0]]
+    for s, e in runs[1:]:
+        ps, pe = merged[-1]
+        if (s - pe - 1) <= max_gap:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _ensure_horizontal_parseq_aspect(sub_crop: np.ndarray) -> np.ndarray:
+    """Pad left/right with background color when a short horizontal segment (e.g. `1/3`, `商号`)
+    has `h > w * 0.72` so upstream `PARSEQ.preprocess` (`h > w * 0.8`) never misclassifies it
+    as vertical text and rotates it 90 degrees CCW."""
+    sh, sw = sub_crop.shape[:2]
+    min_w = int(math.ceil(sh * 1.45)) + 4
+    if sw >= min_w:
+        return sub_crop
+    pad_total = min_w - sw
+    pad_left = pad_total // 2
+    pad_right = pad_total - pad_left
+    bg_vals = np.percentile(sub_crop, 90, axis=(0, 1)).astype(np.uint8)
+    padded = np.empty((sh, sw + pad_total, sub_crop.shape[2]), dtype=np.uint8)
+    padded[:, :] = bg_vals
+    padded[:, pad_left : pad_left + sw] = sub_crop
+    return padded
+
+
+def _select_best_recognizer(
+    est_chars: float,
+    recognizer30: Any,
+    recognizer50: Any,
+    recognizer100: Any,
+) -> Any:
+    """Pick the PARSeq model whose sequence length best matches the crop's estimated character count."""
+    if est_chars <= 22.0:
+        return recognizer30 or recognizer50 or recognizer100
+    if est_chars <= 42.0:
+        return recognizer50 or recognizer100 or recognizer30
+    return recognizer100 or recognizer50 or recognizer30
+
+
+def _compact_wide_tracked_cjk_crop(
+    seg_rgb: np.ndarray,
+    seg_ink: np.ndarray,
+    ink_h: float,
+) -> Optional[np.ndarray]:
+    """If a horizontal crop contains CJK text with unusually wide inter-character tracking
+    (e.g. `御　請　求　書`, `商　号`, or widely tracked footer notes), build a compacted RGB
+    crop with natural Japanese kerning (`~0.14 * ink_h`) so PARSeq reads it accurately.
+
+    Returns `None` for normal kerning or Latin/European prose (where words merge into wide
+    multi-letter clusters so word spaces are never disturbed).
+    """
+    runs = _extract_x_runs(seg_ink.any(axis=0))
+    if len(runs) < 2:
+        return None
+
+    # Merge kanji radicals / Latin word letters within normal intra-glyph / intra-word kerning
+    merge_tol = max(2, int(round(ink_h * 0.20)))
+    glyphs = _merge_x_runs(runs, merge_tol)
+    if len(glyphs) < 2:
+        return None
+
+    g_widths = [float(gx1 - gx0 + 1) for gx0, gx1 in glyphs]
+    gaps = [float(glyphs[i + 1][0] - glyphs[i][1] - 1) for i in range(len(glyphs) - 1)]
+    if not gaps:
+        return None
+
+    med_gw = float(np.median(g_widths))
+    med_gap = float(np.median(gaps))
+
+    if len(glyphs) == 2:
+        # Conservative 2-character CJK label check (e.g. `商　号`, `本　店`, `合　計`):
+        # both glyphs must be near-square CJK characters and the gap must be clearly wide
+        # yet below the multi-column split threshold.
+        if not all(0.72 * ink_h <= gw <= 1.42 * ink_h for gw in g_widths):
+            return None
+        if not (max(ink_h * 0.52, 9.0) <= gaps[0] < max(ink_h * 1.80, 26.0)):
+            return None
     else:
-        updated["markdown_text"] = updated["text"]
-    return updated
+        # 3+ glyphs: ensure clusters are single-character CJK-sized (Latin words are 2..6x ink_h)
+        if not (0.55 <= (med_gw / max(ink_h, 1.0)) <= 1.55):
+            return None
+        wide_cluster_ratio = sum(1 for gw in g_widths if gw > ink_h * 1.85) / len(g_widths)
+        if wide_cluster_ratio > 0.25:
+            return None
+        if med_gap < max(ink_h * 0.34, 6.0):
+            return None
+        wide_gap_count = sum(1 for g in gaps if g >= max(ink_h * 0.28, 5.0))
+        if wide_gap_count < max(2, int(math.ceil(len(gaps) * 0.60))):
+            return None
+
+    target_gap = max(3, int(round(ink_h * 0.14)))
+    word_gap = max(target_gap + 4, int(round(ink_h * 0.42)))
+    word_gap_threshold = max(med_gap * 1.75, ink_h * 0.58)
+    margin = max(6, int(round(ink_h * 0.25)))
+
+    out_gaps: List[int] = []
+    for g in gaps:
+        if len(glyphs) >= 3 and g >= word_gap_threshold:
+            out_gaps.append(word_gap)
+        else:
+            out_gaps.append(min(int(round(g)), target_gap))
+
+    total_w = margin * 2 + sum(gx1 - gx0 + 1 for gx0, gx1 in glyphs) + sum(out_gaps)
+    if total_w <= 4 or total_w >= seg_rgb.shape[1] - 2:
+        return None
+
+    bg_vals = np.percentile(seg_rgb, 90, axis=(0, 1)).astype(np.uint8)
+    canvas = np.empty((seg_rgb.shape[0], total_w, seg_rgb.shape[2]), dtype=np.uint8)
+    canvas[:, :] = bg_vals
+
+    cur_x = margin
+    for idx, (gx0, gx1) in enumerate(glyphs):
+        gw_int = gx1 - gx0 + 1
+        canvas[:, cur_x : cur_x + gw_int] = seg_rgb[:, gx0 : gx1 + 1]
+        cur_x += gw_int
+        if idx < len(out_gaps):
+            cur_x += out_gaps[idx]
+    return canvas
+
+
+def _prepare_wide_spaced_line_crops(
+    crop_rgb: np.ndarray,
+    crop_gray: np.ndarray,
+) -> Optional[List[Tuple[np.ndarray, float]]]:
+    """Analyze a single horizontal line crop and return `(sub_crop_rgb, est_chars)` items
+    ONLY when wide multi-column gaps or wide CJK inter-character tracking are detected.
+
+    Returns `None` for normal lines so they incur zero extra OCR work.
+    """
+    ch, cw = crop_gray.shape[:2]
+    if cw < 40 or ch < 10 or cw < ch * 1.4:
+        return None
+
+    bg = float(np.percentile(crop_gray, 90))
+    if bg < 80.0:
+        return None
+    thresh = min(bg - 26.0, 210.0)
+    if bg >= 220.0:
+        thresh = max(thresh, 175.0)
+    ink = crop_gray < thresh
+    if int(ink.sum()) < 24:
+        return None
+
+    # Exclude 1-2px horizontal table borders that occasionally graze the top/bottom crop edge
+    row_cov = ink.mean(axis=1)
+    y_top = 0
+    while y_top < min(3, ch // 4) and row_cov[y_top] >= 0.80:
+        y_top += 1
+    y_bot = ch
+    while y_bot > max(ch - 3, (ch * 3) // 4) and row_cov[y_bot - 1] >= 0.80:
+        y_bot -= 1
+    if (y_bot - y_top) < 8:
+        return None
+
+    body_ink = ink[y_top:y_bot, :]
+    row_counts = body_ink.sum(axis=1)
+    active_rows = np.where(row_counts >= 2)[0]
+    if active_rows.size < 6:
+        active_rows = np.where(row_counts >= 1)[0]
+    if active_rows.size < 6:
+        return None
+    ink_h = float(min(int(active_rows[-1] - active_rows[0] + 1), ch))
+    if ink_h < 8.0:
+        return None
+
+    runs = _extract_x_runs(body_ink.any(axis=0))
+    if len(runs) < 2:
+        return None
+
+    # Case A: Check if the ENTIRE line is a single uniformly wide-tracked CJK heading
+    # (e.g. `御　　請　　求　　書` where every inter-character gap might even exceed 1.8 * ink_h).
+    merge_tol = max(2, int(round(ink_h * 0.20)))
+    all_glyphs = _merge_x_runs(runs, merge_tol)
+    if len(all_glyphs) >= 3:
+        all_gw = [float(gx1 - gx0 + 1) for gx0, gx1 in all_glyphs]
+        all_gaps = [
+            float(all_glyphs[i + 1][0] - all_glyphs[i][1] - 1)
+            for i in range(len(all_glyphs) - 1)
+        ]
+        med_gw = float(np.median(all_gw))
+        med_gap = float(np.median(all_gaps))
+        max_gap = max(all_gaps)
+        if (
+            0.55 <= (med_gw / ink_h) <= 1.55
+            and (sum(1 for gw in all_gw if gw > ink_h * 1.85) / len(all_gw)) <= 0.25
+            and med_gap >= max(ink_h * 0.34, 6.0)
+            and max_gap <= max(med_gap * 1.90, ink_h * 2.40)
+        ):
+            compacted = _compact_wide_tracked_cjk_crop(crop_rgb, body_ink, ink_h)
+            if compacted is not None:
+                est_chars = float(compacted.shape[1]) / max(ink_h * 0.85, 1.0)
+                return [(compacted, est_chars)]
+
+    # Case B: Split on wide multi-column gaps (e.g. registry footer:
+    # `整理番号 今12345       *下線のあるものは抹消事項であることを示す          1/3`)
+    split_gap = max(26, int(round(ink_h * 1.80)))
+    raw_segments = _merge_x_runs(runs, split_gap - 1)
+
+    # Filter out tiny stray specks
+    segments: List[Tuple[int, int]] = []
+    min_seg_w = max(4, int(round(ink_h * 0.18)))
+    min_seg_ink = max(8, int(round(ink_h * 0.40)))
+    for sx0, sx1 in raw_segments:
+        sw = sx1 - sx0 + 1
+        if sw < min_seg_w and int(body_ink[:, sx0 : sx1 + 1].sum()) < min_seg_ink:
+            continue
+        segments.append((sx0, sx1))
+
+    if len(segments) >= 2:
+        pad = max(3, int(round(ink_h * 0.16)))
+        prepared: List[Tuple[np.ndarray, float]] = []
+        for sx0, sx1 in segments:
+            cx0 = max(0, sx0 - pad)
+            cx1 = min(cw, sx1 + 1 + pad)
+            seg_rgb = np.ascontiguousarray(crop_rgb[:, cx0:cx1])
+            seg_ink = body_ink[:, cx0:cx1]
+            compacted = _compact_wide_tracked_cjk_crop(seg_rgb, seg_ink, ink_h)
+            final_crop = compacted if compacted is not None else seg_rgb
+            est_chars = float(final_crop.shape[1]) / max(ink_h * 0.85, 1.0)
+            prepared.append((final_crop, est_chars))
+        return prepared
+
+    # Case C: Single segment with wide CJK tracking (including 2-char labels like `商　号`
+    # or single lines with both wide tracking and a wider intentional word break).
+    compacted = _compact_wide_tracked_cjk_crop(crop_rgb, body_ink, ink_h)
+    if compacted is not None:
+        est_chars = float(compacted.shape[1]) / max(ink_h * 0.85, 1.0)
+        return [(compacted, est_chars)]
+
+    return None
+
+
+def re_recognize_wide_spaced_lines(
+    page_result: Dict[str, Any],
+    img_rgb: Optional[np.ndarray],
+    *,
+    recognizer30: Any = None,
+    recognizer50: Any = None,
+    recognizer100: Any = None,
+    text_transform: Optional[Any] = None,
+    markdown_builder: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Re-recognize horizontal OCR lines that suffer from wide multi-column gaps
+    (e.g. corporate registry footers `整理番号 今xxxxx   *下線のあるものは...   1/3`)
+    or wide Japanese inter-character tracking (`御　請　求　書`, `商　号`).
+
+    Normal lines and Western/Latin prose are skipped untouched with zero extra inference cost.
+    """
+    if img_rgb is None or img_rgb.ndim < 2:
+        return page_result
+    if recognizer30 is None and recognizer50 is None and recognizer100 is None:
+        return page_result
+    page_xml = str(page_result.get("page_xml") or "")
+    if not page_xml:
+        return page_result
+
+    import cv2
+
+    if img_rgb.ndim == 3:
+        rgb = img_rgb[:, :, :3]
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    else:
+        gray = img_rgb
+        rgb = np.stack([gray, gray, gray], axis=-1)
+
+    try:
+        page_elem = ET.fromstring(page_xml)
+    except ET.ParseError:
+        return page_result
+
+    img_h, img_w = gray.shape[:2]
+    changed = False
+
+    for el in page_elem.findall(".//LINE"):
+        if str(el.get("IS_VERTICAL") or "").lower() == "true":
+            continue
+        try:
+            x = float(el.get("X") or 0)
+            y = float(el.get("Y") or 0)
+            w = float(el.get("WIDTH") or 0)
+            h = float(el.get("HEIGHT") or 0)
+        except ValueError:
+            continue
+        if w < 40.0 or h < 10.0 or w < h * 1.4:
+            continue
+
+        x0 = max(0, int(math.floor(x)))
+        y0 = max(0, int(math.floor(y)))
+        x1 = min(img_w, int(math.ceil(x + w)))
+        y1 = min(img_h, int(math.ceil(y + h)))
+        if (x1 - x0) < 40 or (y1 - y0) < 10:
+            continue
+
+        crop_rgb = rgb[y0:y1, x0:x1]
+        crop_gray = gray[y0:y1, x0:x1]
+        prepared = _prepare_wide_spaced_line_crops(crop_rgb, crop_gray)
+        if not prepared:
+            continue
+
+        parts: List[str] = []
+        for sub_crop, est_chars in prepared:
+            rec = _select_best_recognizer(
+                est_chars, recognizer30, recognizer50, recognizer100
+            )
+            if rec is None:
+                continue
+            safe_crop = _ensure_horizontal_parseq_aspect(sub_crop)
+            try:
+                seg_txt = str(rec.read(np.ascontiguousarray(safe_crop)) or "").strip()
+            except Exception:
+                seg_txt = ""
+            if seg_txt:
+                if text_transform is not None:
+                    seg_txt = text_transform(seg_txt)
+                parts.append(seg_txt)
+
+        if not parts:
+            continue
+
+        new_text = "  ".join(parts)
+        old_text = str(el.get("STRING") or "")
+        if new_text and new_text != old_text:
+            el.set("STRING", new_text)
+            changed = True
+
+    if not changed:
+        return page_result
+
+    return _rebuild_page_result_from_xml(
+        page_result, page_elem, markdown_builder=markdown_builder
+    )
 
 
 # ---------------------------------------------------------------------------

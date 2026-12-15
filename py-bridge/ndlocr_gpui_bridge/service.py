@@ -29,6 +29,7 @@ from .scan_preprocess import (
     build_scanned_ruled_table_layout,
     filter_pseudo_separator_lines,
     preprocess_scan_image,
+    re_recognize_wide_spaced_lines,
 )
 from .ruby_processor import (
     apply_ruby_to_page_result,
@@ -1357,6 +1358,15 @@ class NdlOcrBackendService:
                                 crop_arr,
                                 markdown_builder=self._ocr.build_markdown_text_from_page,
                             )
+                            crop_res = re_recognize_wide_spaced_lines(
+                                crop_res,
+                                crop_arr,
+                                recognizer30=self._recognizer30,
+                                recognizer50=self._recognizer50,
+                                recognizer100=self._recognizer100,
+                                text_transform=text_transform,
+                                markdown_builder=self._ocr.build_markdown_text_from_page,
+                            )
                             if self._should_run_table_structure(cfg=cfg):
                                 crop_res, crop_tables = self._table_feature.infer(
                                     crop_arr,
@@ -1447,6 +1457,15 @@ class NdlOcrBackendService:
                         page_result = filter_pseudo_separator_lines(
                             page_result,
                             rendered_img,
+                            markdown_builder=self._ocr.build_markdown_text_from_page,
+                        )
+                        page_result = re_recognize_wide_spaced_lines(
+                            page_result,
+                            rendered_img,
+                            recognizer30=self._recognizer30,
+                            recognizer50=self._recognizer50,
+                            recognizer100=self._recognizer100,
+                            text_transform=text_transform,
                             markdown_builder=self._ocr.build_markdown_text_from_page,
                         )
                         page_result = self._apply_writing_direction_to_ocr_page(
@@ -1756,6 +1775,15 @@ class NdlOcrBackendService:
                 page_result = filter_pseudo_separator_lines(
                     page_result,
                     img,
+                    markdown_builder=self._ocr.build_markdown_text_from_page,
+                )
+                page_result = re_recognize_wide_spaced_lines(
+                    page_result,
+                    img,
+                    recognizer30=self._recognizer30,
+                    recognizer50=self._recognizer50,
+                    recognizer100=self._recognizer100,
+                    text_transform=text_transform,
                     markdown_builder=self._ocr.build_markdown_text_from_page,
                 )
                 page_result = self._apply_writing_direction_to_ocr_page(
@@ -2117,6 +2145,15 @@ class NdlOcrBackendService:
             npimg,
             markdown_builder=self._ocr.build_markdown_text_from_page,
         )
+        page_result = re_recognize_wide_spaced_lines(
+            page_result,
+            npimg,
+            recognizer30=self._recognizer30,
+            recognizer50=self._recognizer50,
+            recognizer100=self._recognizer100,
+            text_transform=self._get_text_transform(cfg),
+            markdown_builder=self._ocr.build_markdown_text_from_page,
+        )
         page_tables: List[Dict[str, Any]] = []
         if self._should_run_table_structure(cfg=cfg):
             page_result, page_tables = self._table_feature.infer(
@@ -2177,6 +2214,15 @@ class NdlOcrBackendService:
         page_result = filter_pseudo_separator_lines(
             page_result,
             npimg,
+            markdown_builder=self._ocr.build_markdown_text_from_page,
+        )
+        page_result = re_recognize_wide_spaced_lines(
+            page_result,
+            npimg,
+            recognizer30=self._recognizer30,
+            recognizer50=self._recognizer50,
+            recognizer100=self._recognizer100,
+            text_transform=self._get_text_transform(),
             markdown_builder=self._ocr.build_markdown_text_from_page,
         )
         page_tables: List[Dict[str, Any]] = []

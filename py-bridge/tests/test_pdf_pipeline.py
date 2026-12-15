@@ -2024,6 +2024,241 @@ class TestPdfPipeline(unittest.TestCase):
         self.assertGreater(float(np.mean(cleaned[qy : qy + 21 * mod, qx : qx + 21 * mod])), 250.0)
         self.assertLess(int(cleaned[1040, 740, 0]), 90)
 
+    def test_wide_spaced_footer_and_cjk_tracking_re_recognition_unit(self) -> None:
+        """Verify wide-gap splitting (corporate registry footer) and CJK wide-tracking
+        compaction (`御　請　求　書`, `商　号`) while strictly leaving normal CJK kerning
+        and English/Latin prose untouched."""
+        import numpy as np
+        from PIL import Image, ImageDraw, ImageFont
+        from ndlocr_gpui_bridge.scan_preprocess import (
+            _prepare_wide_spaced_line_crops,
+            re_recognize_wide_spaced_lines,
+        )
+
+        h, w = 520, 1400
+        img = np.full((h, w, 3), 255, dtype=np.uint8)
+
+        def _draw_cjk_glyph(x: int, y: int, gw: int = 24, gh: int = 26) -> None:
+            # Draw a kanji-like hollow square with cross strokes
+            img[y : y + gh, x : x + 3] = 20
+            img[y : y + gh, x + gw - 3 : x + gw] = 20
+            img[y : y + 3, x : x + gw] = 20
+            img[y + gh - 3 : y + gh, x : x + gw] = 20
+            img[y + gh // 2 - 1 : y + gh // 2 + 2, x : x + gw] = 20
+
+        # Line 1 (Y=30..76): 3-column registry footer:
+        #   seg1 (X=40..250): normal kerning (6 glyphs)
+        #   wide gap (~130px)
+        #   seg2 (X=380..910): 12 wide-tracked CJK glyphs (gap=18px)
+        #   wide gap (~150px)
+        #   seg3 (X=1060..1150): 3 glyphs (page num 1/3)
+        for i in range(6):
+            _draw_cjk_glyph(40 + i * 28, 40, gw=24, gh=26)
+        for i in range(12):
+            _draw_cjk_glyph(380 + i * 42, 40, gw=24, gh=26)
+        for i in range(3):
+            _draw_cjk_glyph(1060 + i * 28, 40, gw=20, gh=26)
+
+        # Line 2 (Y=120..166): Uniformly wide-tracked 4-char CJK title (`御　請　求　書`, gap=34px)
+        for i in range(4):
+            _draw_cjk_glyph(80 + i * 58, 130, gw=24, gh=26)
+
+        # Line 3 (Y=210..256): 2-char wide-spaced CJK label (`商　号`, gap=32px)
+        _draw_cjk_glyph(80, 220, gw=24, gh=26)
+        _draw_cjk_glyph(80 + 24 + 32, 220, gw=24, gh=26)
+
+        # Line 4 (Y=300..346): Normal CJK kerning (6 glyphs, 4px gap) — MUST NOT re-OCR!
+        for i in range(6):
+            _draw_cjk_glyph(80 + i * 28, 310, gw=24, gh=26)
+
+        # Line 5 (Y=390..440): Normal English prose — MUST NOT re-OCR!
+        pil = Image.fromarray(img)
+        draw = ImageDraw.Draw(pil)
+        font = ImageFont.load_default(size=26)
+        draw.text((80, 400), "Hello world this is a normal English sentence", fill=(15, 15, 15), font=font)
+        img = np.array(pil)
+
+        # Direct helper checks on English & normal CJK crops
+        import cv2
+
+        gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+        self.assertIsNone(
+            _prepare_wide_spaced_line_crops(img[300:346, 70:270], gray[300:346, 70:270])
+        )
+        self.assertIsNone(
+            _prepare_wide_spaced_line_crops(img[390:440, 70:780], gray[390:440, 70:780])
+        )
+
+        # Check Line 1 splits into 3 segments and compacts seg2
+        prep_footer = _prepare_wide_spaced_line_crops(
+            img[30:76, 30:1170], gray[30:76, 30:1170]
+        )
+        self.assertIsNotNone(prep_footer)
+        assert prep_footer is not None
+        self.assertEqual(len(prep_footer), 3)
+        # Middle segment originally ~500px wide; compacted must be significantly narrower
+        self.assertLess(prep_footer[1][0].shape[1], 390)
+
+        # Check Line 2 compacts into 1 narrow crop
+        prep_title = _prepare_wide_spaced_line_crops(
+            img[120:166, 70:320], gray[120:166, 70:320]
+        )
+        self.assertIsNotNone(prep_title)
+        assert prep_title is not None
+        self.assertEqual(len(prep_title), 1)
+        self.assertLess(prep_title[0][0].shape[1], 160)
+
+        # Full page_result synchronization test with mock recognizers
+        page_xml = (
+            f'<PAGE IMAGENAME="wide.png" WIDTH="{w}" HEIGHT="{h}">'
+            '<LINE TYPE="本文" ORDER="0" X="30" Y="30" WIDTH="1140" HEIGHT="46" CONF="0.80" STRING="機能率率 誤読"/>'
+            '<LINE TYPE="本文" ORDER="1" X="70" Y="120" WIDTH="250" HEIGHT="46" CONF="0.70" STRING="(12) (19)"/>'
+            '<LINE TYPE="本文" ORDER="2" X="70" Y="210" WIDTH="110" HEIGHT="46" CONF="0.75" STRING="商 号"/>'
+            '<LINE TYPE="本文" ORDER="3" X="70" Y="300" WIDTH="200" HEIGHT="46" CONF="0.99" STRING="通常文字列"/>'
+            '<LINE TYPE="本文" ORDER="4" X="70" Y="390" WIDTH="710" HEIGHT="50" CONF="0.99" STRING="Hello world this is a normal English sentence"/>'
+            "</PAGE>"
+        )
+        page_result = {
+            "page_xml": page_xml,
+            "text": "",
+            "json_lines": [],
+            "text_layer_lines": [],
+        }
+
+        calls: List[Tuple[int, int]] = []
+        outputs = iter(
+            [
+                "整理番号 今12345",
+                "*下線のあるものは抹消事項であることを示す",
+                "1/3",
+                "御請求書",
+                "商号",
+            ]
+        )
+
+        class _MockRec:
+            def read(self, crop):
+                calls.append((crop.shape[0], crop.shape[1]))
+                return next(outputs)
+
+        mock_rec = _MockRec()
+        updated = re_recognize_wide_spaced_lines(
+            page_result,
+            img,
+            recognizer30=mock_rec,
+            recognizer50=mock_rec,
+            recognizer100=mock_rec,
+        )
+        # Exactly 5 sub-crop calls (3 for footer + 1 for title + 1 for 2-char label; 0 for normal CJK & English!)
+        self.assertEqual(len(calls), 5)
+        # Every sub-crop passed to PARSeq must stay wide enough (w >= h * 1.45) to prevent
+        # upstream PARSEQ.preprocess (`h > w * 0.8`) from rotating short horizontal segments like `1/3`!
+        for ch_h, ch_w in calls:
+            self.assertGreaterEqual(ch_w, int(ch_h * 1.45))
+        lines = updated["text"].splitlines()
+        self.assertEqual(
+            lines,
+            [
+                "整理番号 今12345  *下線のあるものは抹消事項であることを示す  1/3",
+                "御請求書",
+                "商号",
+                "通常文字列",
+                "Hello world this is a normal English sentence",
+            ],
+        )
+        self.assertEqual(len(updated["text_layer_lines"]), 5)
+        self.assertIn("width", updated["text_layer_lines"][0])
+        self.assertIn("height", updated["text_layer_lines"][0])
+
+    @unittest.skipUnless(
+        os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
+        "Set NDLOCR_RUN_MODEL_TESTS=1 to run full real-ONNX wide-spaced re-recognition test",
+    )
+    def test_real_onnx_wide_spaced_registry_footer_and_invoice_title(self) -> None:
+        """End-to-end real PARSeq ONNX verification on wide corporate registry footer and
+        full-width-spaced invoice title (`御　請　求　書`)."""
+        import numpy as np
+        import pypdfium2 as pdfium
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+        from ndlocr_gpui_bridge.scan_preprocess import re_recognize_wide_spaced_lines
+
+        pdfmetrics.registerFont(UnicodeCIDFont("HeiseiKakuGo-W5"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_path = Path(tmpdir) / "wide_real.pdf"
+            c = canvas.Canvas(str(pdf_path), pagesize=(640, 260))
+            # 1. Corporate registry footer (wide multi-column line with wide tracking on middle note)
+            c.setFont("HeiseiKakuGo-W5", 10.5)
+            c.drawString(24, 210, "整理番号 今12345")
+            note = "*下線のあるものは抹消事項であることを示す"
+            x_cur = 185.0
+            for ch in note:
+                c.drawString(x_cur, 210, ch)
+                x_cur += 14.5  # noticeably wide inter-character tracking
+            c.drawString(565, 210, "1/3")
+
+            # 2. Full-width-spaced invoice title (`御　請　求　書`)
+            c.setFont("HeiseiKakuGo-W5", 15.0)
+            for idx, ch in enumerate("御請求書"):
+                c.drawString(40 + idx * 34, 140, ch)
+
+            # 3. 2-char wide-spaced registry label (`商　号`)
+            c.setFont("HeiseiKakuGo-W5", 13.0)
+            c.drawString(40, 80, "商")
+            c.drawString(72, 80, "号")
+            c.showPage()
+            c.save()
+
+            doc = pdfium.PdfDocument(pdf_path.read_bytes())
+            try:
+                page = doc[0]
+                try:
+                    img = np.asarray(page.render(scale=3.0).to_pil().convert("RGB"))
+                finally:
+                    page.close()
+            finally:
+                doc.close()
+
+            img_h, img_w = img.shape[:2]
+            # PDF Y=210 (from bottom, page H=260) -> top pixel Y ~ (260-222)*3 = 114
+            # PDF Y=140 -> top pixel Y ~ (260-158)*3 = 306
+            # PDF Y=80  -> top pixel Y ~ (260-96)*3  = 492
+            page_xml = (
+                f'<PAGE IMAGENAME="wide_real.png" WIDTH="{img_w}" HEIGHT="{img_h}">'
+                f'<LINE TYPE="本文" ORDER="0" X="55" Y="100" WIDTH="{img_w - 110}" HEIGHT="54" CONF="0.80" STRING="garbled_footer"/>'
+                '<LINE TYPE="本文" ORDER="1" X="100" Y="295" WIDTH="430" HEIGHT="66" CONF="0.80" STRING="garbled_title"/>'
+                '<LINE TYPE="本文" ORDER="2" X="100" Y="480" WIDTH="175" HEIGHT="60" CONF="0.80" STRING="garbled_label"/>'
+                "</PAGE>"
+            )
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                svc.load_models()
+                updated = re_recognize_wide_spaced_lines(
+                    {
+                        "page_xml": page_xml,
+                        "text": "garbled_footer\ngarbled_title\ngarbled_label",
+                        "json_lines": [],
+                        "text_layer_lines": [],
+                    },
+                    img,
+                    recognizer30=svc._recognizer30,
+                    recognizer50=svc._recognizer50,
+                    recognizer100=svc._recognizer100,
+                )
+                lines = updated["text"].splitlines()
+                self.assertEqual(len(lines), 3)
+                self.assertIn("整理番号", lines[0])
+                self.assertIn("12345", lines[0])
+                self.assertIn("下線のあるものは抹消事項であることを示す", lines[0])
+                self.assertIn("1/3", lines[0])
+                self.assertEqual(lines[1], "御請求書")
+                self.assertEqual(lines[2], "商号")
+            finally:
+                svc.cleanup()
+
     @unittest.skipUnless(
         os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
         "Set NDLOCR_RUN_MODEL_TESTS=1 to run full real-ONNX mixed PDF test",
