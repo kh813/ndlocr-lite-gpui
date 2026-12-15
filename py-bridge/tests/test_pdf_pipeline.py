@@ -276,6 +276,8 @@ class TestPdfPipeline(unittest.TestCase):
                     text = "MIDDLE_FIGURE_OCR_TEXT"
                 else:
                     text = "SCANNED_PAGE_2_OCR_TEXT"
+                y_box = max(10, int(h * 0.30))
+                h_box = max(30, int(h * 0.28))
                 return {
                     "img_name": inputname,
                     "img_width": w,
@@ -287,16 +289,16 @@ class TestPdfPipeline(unittest.TestCase):
                     "text_layer_lines": [
                         {
                             "x": 10,
-                            "y": 10,
+                            "y": y_box,
                             "width": max(1, w - 20),
-                            "height": 30,
+                            "height": h_box,
                             "text": text,
                             "is_vertical": False,
                         }
                     ],
                     "json_lines": [
                         {
-                            "boundingBox": [[10, 10], [10, 40], [w - 10, 10], [w - 10, 40]],
+                            "boundingBox": [[10, y_box], [10, y_box + h_box], [w - 10, y_box], [w - 10, y_box + h_box]],
                             "id": 0,
                             "isVertical": "false",
                             "text": text,
@@ -306,7 +308,7 @@ class TestPdfPipeline(unittest.TestCase):
                     ],
                     "page_xml": (
                         f'<PAGE IMAGENAME="{inputname}" WIDTH="{w}" HEIGHT="{h}">'
-                        f'<LINE TYPE="本文" X="10" Y="10" WIDTH="{max(1, w - 20)}" HEIGHT="30" '
+                        f'<LINE TYPE="本文" X="10" Y="{y_box}" WIDTH="{max(1, w - 20)}" HEIGHT="{h_box}" '
                         f'CONF="0.99" STRING="{text}"/></PAGE>'
                     ),
                 }
@@ -1854,6 +1856,66 @@ class TestPdfPipeline(unittest.TestCase):
             self.assertIn("<w:vMerge/>", doc_xml)
             self.assertIn("株式会社新サンプル", doc_xml)
             self.assertIn("代表取締役 佐藤花子", doc_xml)
+
+    def test_filter_pseudo_separator_lines_drops_dashed_and_tilted_rules_keeps_real_text(
+        self,
+    ) -> None:
+        """Verify pixel-based separator filter drops `ーーーーーーーー` / tilted underline
+        hallucinations (e.g. 'TO TO TO...') while strictly preserving genuine text lines
+        (dates, real 'TO TO TO', and short kanji '一')."""
+        import cv2
+        import numpy as np
+        from PIL import Image, ImageDraw, ImageFont
+        from ndlocr_gpui_bridge.scan_preprocess import filter_pseudo_separator_lines
+
+        pil_img = Image.new("RGB", (900, 560), (255, 255, 255))
+        draw = ImageDraw.Draw(pil_img)
+        font = ImageFont.load_default(size=28)
+
+        # 1. Real text line 1 (top)
+        draw.text((60, 40), "Heisei 10-10-01", fill=(15, 15, 15), font=font)
+        # 2. Pseudo-separator made of horizontal dashes `ーーーーーーーー` (3px thick, 340px wide)
+        for sx in range(60, 390, 28):
+            draw.rectangle((sx, 118, sx + 20, 121), fill=(15, 15, 15))
+        # 3. Real text line 2
+        draw.text((60, 165), "Reiwa 01-10-01", fill=(15, 15, 15), font=font)
+        # 4. Slightly tilted (2-deg) solid underline rule (360px wide, 2px thick)
+        img_np = np.array(pil_img)
+        cv2.line(img_np, (60, 248), (420, 260), (15, 15, 15), 2)
+        pil_img = Image.fromarray(img_np)
+        draw = ImageDraw.Draw(pil_img)
+        # 5. Real printed "TO TO TO TO" (must NOT be removed!)
+        draw.text((60, 305), "TO TO TO TO", fill=(15, 15, 15), font=font)
+        # 6. Short horizontal stroke simulating single kanji `一` (24px wide — must NOT be removed!)
+        draw.rectangle((60, 395, 84, 399), fill=(15, 15, 15))
+
+        img_arr = np.array(pil_img)
+        page_xml = (
+            '<PAGE IMAGENAME="sep.png" WIDTH="900" HEIGHT="560">'
+            '<LINE TYPE="本文" ORDER="0" X="55" Y="35" WIDTH="320" HEIGHT="36" CONF="0.99" STRING="平成10年10月1日"/>'
+            '<LINE TYPE="本文" ORDER="1" X="55" Y="106" WIDTH="350" HEIGHT="26" CONF="0.62" STRING="TO TO TO TO TO"/>'
+            '<LINE TYPE="本文" ORDER="2" X="55" Y="160" WIDTH="320" HEIGHT="36" CONF="0.99" STRING="令和1年10月1日"/>'
+            '<LINE TYPE="本文" ORDER="3" X="55" Y="240" WIDTH="370" HEIGHT="28" CONF="0.55" STRING="LLLLLL"/>'
+            '<LINE TYPE="本文" ORDER="4" X="55" Y="300" WIDTH="280" HEIGHT="36" CONF="0.98" STRING="TO TO TO TO"/>'
+            '<LINE TYPE="本文" ORDER="5" X="55" Y="385" WIDTH="34" HEIGHT="24" CONF="0.95" STRING="一"/>'
+            "</PAGE>"
+        )
+        page_result = {
+            "page_xml": page_xml,
+            "text": "平成10年10月1日\nTO TO TO TO TO\n令和1年10月1日\nLLLLLL\nTO TO TO TO\n一",
+            "json_lines": [],
+            "text_layer_lines": [],
+        }
+
+        filtered = filter_pseudo_separator_lines(page_result, img_arr)
+        kept_lines = [ln for ln in filtered["text"].splitlines() if ln.strip()]
+        self.assertEqual(
+            kept_lines,
+            ["平成10年10月1日", "令和1年10月1日", "TO TO TO TO", "一"],
+        )
+        self.assertNotIn("TO TO TO TO TO", filtered["page_xml"])
+        self.assertNotIn("LLLLLL", filtered["page_xml"])
+        self.assertEqual(len(filtered["json_lines"]), 4)
 
     @unittest.skipUnless(
         os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",

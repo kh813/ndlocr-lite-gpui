@@ -124,6 +124,228 @@ def clean_scan_watermark(img_rgb: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# 1.5. Pseudo-separator / dashed-line / underline hallucination filter
+# ---------------------------------------------------------------------------
+
+
+def _is_horizontal_separator_crop(
+    gray: np.ndarray,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    page_median_h: float,
+) -> bool:
+    """Return True when an OCR `<LINE>` box actually contains only a thin horizontal
+    line, dashed/dotted pseudo-separator (e.g. `ーーーーーーーー`, `--------`, `…………`),
+    or cancellation underline rather than genuine characters.
+
+    Uses per-column vertical stroke thickness and collinearity along the fitted line so
+    it stays accurate even on slightly skewed scans (up to ~4.5 degrees) while strictly
+    protecting all real text (including short kanji like `一`, `二`, and actual `TO TO`).
+    """
+    img_h, img_w = gray.shape[:2]
+    # Must be clearly horizontal and long enough never to match single-character `一`/`-`
+    if w < max(56.0, page_median_h * 2.6) or h <= 0 or w < h * 2.2:
+        return False
+
+    x0 = max(0, int(math.floor(x)))
+    y0 = max(0, int(math.floor(y)))
+    x1 = min(img_w, int(math.ceil(x + w)))
+    y1 = min(img_h, int(math.ceil(y + h)))
+    if (x1 - x0) < 40 or (y1 - y0) < 2:
+        return False
+
+    crop = gray[y0:y1, x0:x1]
+    bg = float(np.percentile(crop, 90))
+    if bg < 80.0:
+        return False
+
+    thresh = min(bg - 28.0, 210.0)
+    if bg >= 220.0:
+        thresh = max(thresh, 175.0)
+    ink = crop < thresh
+    total_ink = int(ink.sum())
+    if total_ink < 12:
+        return False
+
+    ys, xs = np.where(ink)
+    ink_w = int(xs.max() - xs.min()) + 1
+    if ink_w < max(54, int(round(page_median_h * 2.5))):
+        return False
+
+    col_has_ink = ink.any(axis=0)
+    active_cols = np.where(col_has_ink)[0]
+    if active_cols.size < 14:
+        return False
+
+    # Measure vertical stroke thickness, run count, and vertical center per active column
+    col_spans = np.empty(active_cols.size, dtype=np.float32)
+    col_runs = np.empty(active_cols.size, dtype=np.float32)
+    col_cys = np.empty(active_cols.size, dtype=np.float32)
+    for i, cx in enumerate(active_cols):
+        cys = np.where(ink[:, cx])[0]
+        col_spans[i] = float(cys[-1] - cys[0] + 1)
+        col_runs[i] = float(1 + np.sum(np.diff(cys) > 1)) if cys.size > 1 else 1.0
+        col_cys[i] = 0.5 * float(cys[0] + cys[-1])
+
+    p90_span = float(np.percentile(col_spans, 90))
+    max_allowed_span = max(7.0, page_median_h * 0.30)
+    if p90_span > max_allowed_span:
+        return False
+
+    mean_runs = float(np.mean(col_runs))
+    if mean_runs > 1.18:
+        return False
+
+    if (ink_w / max(p90_span, 1.0)) < 8.0:
+        return False
+
+    # Fit straight line y = slope * x + intercept across active columns to allow slight skew
+    ax = active_cols.astype(np.float64)
+    ay = col_cys.astype(np.float64)
+    ax_mean = float(np.mean(ax))
+    ay_mean = float(np.mean(ay))
+    denom = float(np.sum((ax - ax_mean) ** 2))
+    if denom <= 1e-6:
+        return False
+    slope = float(np.sum((ax - ax_mean) * (ay - ay_mean)) / denom)
+    if abs(slope) > 0.08:
+        return False
+    intercept = ay_mean - slope * ax_mean
+    residuals = np.abs(ay - (slope * ax + intercept))
+    p90_resid = float(np.percentile(residuals, 90))
+    if p90_resid > max(3.0, page_median_h * 0.14):
+        return False
+
+    return True
+
+
+def filter_pseudo_separator_lines(
+    page_result: Dict[str, Any],
+    img_rgb: Optional[np.ndarray],
+    *,
+    markdown_builder: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Remove OCR `<LINE>` hallucinations caused by horizontal/dashed separator lines or underlines.
+
+    When DEIMv2 mistakenly boxes a horizontal rule, dashed pseudo-separator (`ーーーーーーーー`),
+    or cancellation underline, PARSeq hallucinates arbitrary characters (e.g. `TO TO TO...`).
+    Inspecting the cropped image pixels reliably identifies and drops these non-text lines
+    across `page_xml`, `text`, `json_lines`, `text_layer_lines`, and `markdown_text`.
+    """
+    if img_rgb is None or img_rgb.ndim < 2:
+        return page_result
+    page_xml = str(page_result.get("page_xml") or "")
+    if not page_xml:
+        return page_result
+
+    import cv2
+
+    if img_rgb.ndim == 3:
+        gray = cv2.cvtColor(img_rgb[:, :, :3], cv2.COLOR_RGB2GRAY)
+    else:
+        gray = img_rgb
+
+    try:
+        page_elem = ET.fromstring(page_xml)
+    except ET.ParseError:
+        return page_result
+
+    # Build parent map so we can remove offending <LINE> elements even inside <TEXTBLOCK>/<BLOCK>
+    parent_map: Dict[ET.Element, ET.Element] = {}
+    for parent in page_elem.iter():
+        for child in parent:
+            parent_map[child] = parent
+
+    line_elems = list(page_elem.findall(".//LINE"))
+    if not line_elems:
+        return page_result
+
+    heights = sorted(
+        float(el.get("HEIGHT") or 0)
+        for el in line_elems
+        if float(el.get("HEIGHT") or 0) > 4.0
+    )
+    if not heights:
+        return page_result
+    page_median_h = heights[len(heights) // 2]
+
+    removed_coords: List[Tuple[float, float, float, float]] = []
+    for el in line_elems:
+        x = float(el.get("X") or 0)
+        y = float(el.get("Y") or 0)
+        w = float(el.get("WIDTH") or 0)
+        h = float(el.get("HEIGHT") or 0)
+        if _is_horizontal_separator_crop(gray, x, y, w, h, page_median_h):
+            parent = parent_map.get(el)
+            if parent is not None:
+                parent.remove(el)
+                removed_coords.append((x, y, x + w, y + h))
+
+    if not removed_coords:
+        return page_result
+
+    # Rebuild synchronized page_xml, text, json_lines, text_layer_lines, markdown_text
+    remaining_lines = list(page_elem.findall(".//LINE"))
+    new_texts: List[str] = []
+    new_json_lines: List[Dict[str, Any]] = []
+    new_text_layer: List[Dict[str, Any]] = []
+    for idx, el in enumerate(remaining_lines):
+        el.set("ORDER", str(idx))
+        txt = str(el.get("STRING") or "")
+        x = int(round(float(el.get("X") or 0)))
+        y = int(round(float(el.get("Y") or 0)))
+        w = int(round(float(el.get("WIDTH") or 0)))
+        h = int(round(float(el.get("HEIGHT") or 0)))
+        conf = float(el.get("CONF") or 1.0)
+        is_vert = str(el.get("IS_VERTICAL") or "").lower() == "true" or h > w
+        if txt.strip():
+            new_texts.append(txt)
+        new_json_lines.append(
+            {
+                "id": idx + 1,
+                "boundingBox": [[x, y], [x, y + h], [x + w, y], [x + w, y + h]],
+                "text": txt,
+                "isVertical": "true" if is_vert else "false",
+                "isTextline": "true",
+                "confidence": conf,
+            }
+        )
+        new_text_layer.append(
+            {
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
+                "text": txt,
+                "is_vertical": is_vert,
+            }
+        )
+
+    updated = dict(page_result)
+    updated["page_xml"] = ET.tostring(page_elem, encoding="unicode")
+    updated["text"] = "\n".join(new_texts)
+    updated["json_lines"] = new_json_lines
+    updated["text_layer_lines"] = new_text_layer
+    if markdown_builder is not None:
+        try:
+            from .ruby_processor import unescape_ruby_markdown
+
+            updated["markdown_text"] = unescape_ruby_markdown(
+                markdown_builder(
+                    page_elem,
+                    markdown_styles=updated.get("markdown_styles"),
+                )
+            )
+        except Exception:
+            updated["markdown_text"] = updated["text"]
+    else:
+        updated["markdown_text"] = updated["text"]
+    return updated
+
+
+# ---------------------------------------------------------------------------
 # 2. Scanned image ruled-table detection (OpenCV morphological grid analysis)
 # ---------------------------------------------------------------------------
 
