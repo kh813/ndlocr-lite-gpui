@@ -3489,10 +3489,10 @@ impl Render for AppView {
             .size_full()
             .bg(theme.bg)
             .text_color(theme.text)
-            .p_4()
+            .p_3()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             // Section 1: App Settings Bar
             .child(
                 div()
@@ -3627,7 +3627,7 @@ impl Render for AppView {
                         ),
                 )
             })
-            // Section 2: Quick Actions & Capture
+            // Section 2: Input Selection (File / Folder / Target Path / Screen Capture)
             .child(
                 div()
                     .px_3()
@@ -3638,40 +3638,7 @@ impl Render for AppView {
                     .border_color(theme.border)
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.text)
-                            .child(self.tr(
-                                "main_explain",
-                                "Please select target images and output folder, then press OCR",
-                            )),
-                    )
-                    .child(Self::button(
-                        "capture-mode-btn",
-                        self.tr("main_cap_btn", "ScreenCapture Mode"),
-                        self.can_capture_ocr(),
-                        false,
-                        false,
-                        theme,
-                        |this, _, cx| this.start_capture_mode(cx),
-                        cx,
-                    )),
-            )
-            // Section 3: Step 1 Input Selection
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(theme.surface)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .gap_3()
+                    .gap_2()
                     .child(Self::button(
                         "select-file-btn",
                         self.tr("main_file_upload_btn", "Select Image or PDF"),
@@ -3694,6 +3661,7 @@ impl Render for AppView {
                     ))
                     .child(
                         div()
+                            .pl_1()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_muted)
@@ -3702,11 +3670,28 @@ impl Render for AppView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .text_sm()
                             .text_color(theme.text)
                             .truncate()
                             .child(input_display),
-                    ),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h_5()
+                            .bg(theme.border),
+                    )
+                    .child(Self::button(
+                        "capture-mode-btn",
+                        self.tr("main_cap_btn", "ScreenCapture Mode"),
+                        self.can_capture_ocr(),
+                        false,
+                        false,
+                        theme,
+                        |this, _, cx| this.start_capture_mode(cx),
+                        cx,
+                    )),
             )
             // Section 3.5: Pre-OCR Document Scan & Quick Parameter Bar (visible once input is loaded)
             .when(self.has_input(), |d| {
@@ -3766,78 +3751,7 @@ impl Render for AppView {
                                     .child(summary),
                             )
                         })
-                        // Row 1: Writing direction (dedicated single line)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.text_muted)
-                                        .child(if is_ja { "書字方向:" } else { "Direction:" }),
-                                )
-                                .child(Self::button(
-                                    "quick-dir-auto",
-                                    auto_label,
-                                    !locked,
-                                    cur_dir == "auto",
-                                    false,
-                                    theme,
-                                    |this, _, cx| {
-                                        this.set_quick_config(
-                                            "writing_direction",
-                                            Value::String("auto".into()),
-                                            cx,
-                                        );
-                                    },
-                                    cx,
-                                ))
-                                .child(Self::button(
-                                    "quick-dir-vertical",
-                                    if is_ja {
-                                        "縦書き (右→左)"
-                                    } else {
-                                        "Vertical (R→L)"
-                                    },
-                                    !locked,
-                                    cur_dir == "vertical",
-                                    false,
-                                    theme,
-                                    |this, _, cx| {
-                                        this.set_quick_config(
-                                            "writing_direction",
-                                            Value::String("vertical".into()),
-                                            cx,
-                                        );
-                                    },
-                                    cx,
-                                ))
-                                .child(Self::button(
-                                    "quick-dir-horizontal",
-                                    if is_ja {
-                                        "横書き (左→右)"
-                                    } else {
-                                        "Horizontal (L→R)"
-                                    },
-                                    !locked,
-                                    cur_dir == "horizontal",
-                                    false,
-                                    theme,
-                                    |this, _, cx| {
-                                        this.set_quick_config(
-                                            "writing_direction",
-                                            Value::String("horizontal".into()),
-                                            cx,
-                                        );
-                                    },
-                                    cx,
-                                )),
-                        )
-                        // Row 2: PDF mode, Ruby mode, and structure toggles on a separate line
+                        // Row 1: PDF mode (first) + Writing direction (same line)
                         .child(
                             div()
                                 .flex()
@@ -3907,6 +3821,77 @@ impl Render for AppView {
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.text_muted)
+                                        .child(if is_ja { "書字方向:" } else { "Direction:" }),
+                                )
+                                .child(Self::button(
+                                    "quick-dir-auto",
+                                    auto_label,
+                                    !locked,
+                                    cur_dir == "auto",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        this.set_quick_config(
+                                            "writing_direction",
+                                            Value::String("auto".into()),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::button(
+                                    "quick-dir-vertical",
+                                    if is_ja {
+                                        "縦書き (右→左)"
+                                    } else {
+                                        "Vertical (R→L)"
+                                    },
+                                    !locked,
+                                    cur_dir == "vertical",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        this.set_quick_config(
+                                            "writing_direction",
+                                            Value::String("vertical".into()),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::button(
+                                    "quick-dir-horizontal",
+                                    if is_ja {
+                                        "横書き (左→右)"
+                                    } else {
+                                        "Horizontal (L→R)"
+                                    },
+                                    !locked,
+                                    cur_dir == "horizontal",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        this.set_quick_config(
+                                            "writing_direction",
+                                            Value::String("horizontal".into()),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                )),
+                        )
+                        // Row 2: Ruby mode and structure toggles on a separate line
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_muted)
                                         .child(if is_ja { "ルビ:" } else { "Ruby:" }),
                                 )
                                 .child(Self::button(
@@ -3957,6 +3942,14 @@ impl Render for AppView {
                                     },
                                     cx,
                                 ))
+                                .child(
+                                    div()
+                                        .pl_2()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_muted)
+                                        .child(if is_ja { "その他:" } else { "Other:" }),
+                                )
                                 .when(self.has_pdf_jobs, |row| {
                                     row.child(Self::button(
                                         "quick-toggle-layout",
@@ -4042,8 +4035,27 @@ impl Render for AppView {
                         ),
                 )
             })
-            // Section 4: Step 2 Output Selection
-            .child(
+            // Section 4: Output Selection + OCR Execution & Status (compact single panel)
+            .child({
+                let is_ja = self.locale == "ja";
+                let show_output_hint =
+                    needs_output_dir && !self.ocr_running && !self.model_loading;
+                let status_line_text = if show_output_hint {
+                    if is_ja {
+                        if self.has_input() {
+                            "出力先が未選択です。左のボタンで指定するか、OCR を押すと保存先を選択してそのまま実行できます。".to_string()
+                        } else {
+                            "出力先フォルダを選択してください（未選択のまま OCR を押しても選択できます）。".to_string()
+                        }
+                    } else if self.has_input() {
+                        "Output folder not set. Pick one on the left, or press OCR to choose and run immediately.".to_string()
+                    } else {
+                        "Select an output folder (pressing OCR without one will also prompt you).".to_string()
+                    }
+                } else {
+                    self.status_message.clone()
+                };
+
                 div()
                     .px_3()
                     .py_2()
@@ -4058,11 +4070,12 @@ impl Render for AppView {
                     .flex()
                     .flex_col()
                     .gap_1p5()
+                    // Action row: Output selection + Output Settings | OCR / Stop / Crop&OCR
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
                             .child(Self::button(
                                 "select-output-btn",
                                 self.tr("main_directory_output_btn", "Select Output Directory"),
@@ -4075,6 +4088,7 @@ impl Render for AppView {
                             ))
                             .child(
                                 div()
+                                    .pl_1()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_muted)
@@ -4083,6 +4097,7 @@ impl Render for AppView {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .text_sm()
                                     .text_color(if needs_output_dir {
                                         theme.accent
@@ -4095,7 +4110,7 @@ impl Render for AppView {
                             .when_some(open_out_dir, |d, dir_to_open| {
                                 d.child(Self::button(
                                     "open-output-folder",
-                                    if self.locale == "ja" {
+                                    if is_ja {
                                         "フォルダを開く"
                                     } else {
                                         "Open Folder"
@@ -4109,46 +4124,23 @@ impl Render for AppView {
                                     },
                                     cx,
                                 ))
-                            }),
-                    )
-                    .when(needs_output_dir, |d| {
-                        let is_ja = self.locale == "ja";
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.accent)
-                                .child(if is_ja {
-                                    if self.has_input() {
-                                        "出力先フォルダが未選択です。上のボタンで出力先を指定するか、OCR ボタンを押すと保存先を選択してそのまま実行できます。"
-                                    } else {
-                                        "出力先フォルダを選択してください（未選択のまま OCR を押した場合も保存先ダイアログが開きます）。"
-                                    }
-                                } else if self.has_input() {
-                                    "Output folder is not selected yet. Choose an output folder above, or press OCR to pick one and start immediately."
-                                } else {
-                                    "Please select an output folder (pressing OCR without one will also prompt you to choose it)."
-                                }),
-                        )
-                    }),
-            )
-            // Section 5: Step 3 Execution Controls & Status
-            .child(
-                div()
-                    .px_3()
-                    .py_3()
-                    .rounded_lg()
-                    .bg(theme.surface)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
+                            })
+                            .child(Self::button(
+                                "customize-output-btn",
+                                self.tr("main_customize_btn", "Output settings"),
+                                !locked,
+                                false,
+                                false,
+                                theme,
+                                |this, _, cx| this.open_settings(cx),
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .w(px(1.0))
+                                    .h_5()
+                                    .bg(theme.border),
+                            )
                             .child(Self::button(
                                 "run-ocr-btn",
                                 self.tr("ocr_btn_label", "OCR"),
@@ -4180,43 +4172,17 @@ impl Render for AppView {
                                 cx,
                             )),
                     )
+                    // Slim status strip: Progress bar + Status/Hint + Save Visualization checkbox
                     .child(
                         div()
-                            .flex_1()
                             .flex()
-                            .flex_col()
-                            .gap_1p5()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(Self::checkbox(
-                                        "visualize-checkbox",
-                                        self.tr(
-                                            "main_visualize_label",
-                                            "Save Visualization Results",
-                                        ),
-                                        self.config_bool("visualize", true),
-                                        !locked,
-                                        theme,
-                                        |this, _, cx| this.toggle_visualize(cx),
-                                        cx,
-                                    ))
-                                    .child(Self::button(
-                                        "customize-output-btn",
-                                        self.tr("main_customize_btn", "Output settings"),
-                                        !locked,
-                                        false,
-                                        false,
-                                        theme,
-                                        |this, _, cx| this.open_settings(cx),
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap_3()
@@ -4224,14 +4190,31 @@ impl Render for AppView {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
                                             .text_xs()
-                                            .text_color(theme.text_muted)
+                                            .text_color(if show_output_hint {
+                                                theme.accent
+                                            } else {
+                                                theme.text_muted
+                                            })
                                             .truncate()
-                                            .child(self.status_message.clone()),
+                                            .child(status_line_text),
                                     ),
-                            ),
-                    ),
-            )
+                            )
+                            .child(Self::checkbox(
+                                "visualize-checkbox",
+                                self.tr(
+                                    "main_visualize_label",
+                                    "Save Visualization Results",
+                                ),
+                                self.config_bool("visualize", true),
+                                !locked,
+                                theme,
+                                |this, _, cx| this.toggle_visualize(cx),
+                                cx,
+                            )),
+                    )
+            })
             // Section 6: Step 4 Preview Area
             .child(
                 div()
@@ -4369,27 +4352,38 @@ impl Render for AppView {
                             .min_h_0()
                             .flex()
                             .gap_3()
-                            .child(
+                            .child({
+                                let is_fit_zoom = (self.preview_zoom - 1.0).abs() <= 0.01;
+                                let is_zoomed_in = self.preview_zoom > 1.01;
                                 div()
                                     .id("preview-image-scroll")
-                                    .w(px(440.0))
+                                    .w(px(460.0))
                                     .h_full()
+                                    .p_1()
                                     .rounded_md()
                                     .border_1()
                                     .border_color(theme.border)
                                     .bg(theme.surface_alt)
-                                    .overflow_scroll()
+                                    .when(is_zoomed_in, |d| d.overflow_scroll())
+                                    .when(!is_zoomed_in, |d| d.overflow_hidden())
                                     .flex()
-                                    .items_center()
-                                    .justify_center()
+                                    .when(!is_zoomed_in, |d| d.items_center().justify_center())
+                                    .when(is_zoomed_in, |d| d.items_start().justify_start())
                                     .child(if let Some(path) = preview_img_path {
-                                        let base_w = 420.0 * self.preview_zoom;
-                                        let base_h = 420.0 * self.preview_zoom;
-                                        img(PathBuf::from(path))
-                                            .w(px(base_w))
-                                            .h(px(base_h))
-                                            .object_fit(ObjectFit::Contain)
-                                            .into_any_element()
+                                        if is_fit_zoom {
+                                            img(PathBuf::from(path))
+                                                .size_full()
+                                                .object_fit(ObjectFit::Contain)
+                                                .into_any_element()
+                                        } else {
+                                            let base_w = 440.0 * self.preview_zoom;
+                                            let base_h = 580.0 * self.preview_zoom;
+                                            img(PathBuf::from(path))
+                                                .w(px(base_w))
+                                                .h(px(base_h))
+                                                .object_fit(ObjectFit::Contain)
+                                                .into_any_element()
+                                        }
                                     } else {
                                         div()
                                             .text_xs()
@@ -4399,8 +4393,8 @@ impl Render for AppView {
                                                 "OCR input or visualization result image",
                                             ))
                                             .into_any_element()
-                                    }),
-                            )
+                                    })
+                            })
                             .child(
                                 div()
                                     .flex_1()
