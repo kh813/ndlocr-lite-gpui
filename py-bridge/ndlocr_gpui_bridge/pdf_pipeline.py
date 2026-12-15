@@ -524,7 +524,7 @@ def _merge_vertical_column_fragments(
     if short_count < 2:
         return column
 
-    max_gap = max(median_w * 1.45, 6.0)
+    max_gap = max(median_w * 1.95, 8.0)
     merged: List[TextBlock] = [column[0]]
     for blk in column[1:]:
         prev = merged[-1]
@@ -572,7 +572,7 @@ def sort_blocks_reading_order(
         # Group into vertical columns right-to-left, and order top-to-bottom within each column.
         widths = sorted(max(b.x1 - b.x0, 4.0) for b in blocks)
         median_w = widths[len(widths) // 2]
-        col_tol = max(4.0, median_w * 0.55)
+        col_tol = max(4.0, median_w * 0.65)
 
         ordered = sorted(blocks, key=lambda b: (-((b.x0 + b.x1) * 0.5), b.y0))
         columns: List[Tuple[float, List[TextBlock]]] = []
