@@ -116,6 +116,12 @@ impl McpServer {
                 );
             }
         }
+        if let Some(rm) = args.get("ruby_mode").and_then(Value::as_str) {
+            let trimmed = rm.trim();
+            if !trimmed.is_empty() {
+                cfg.insert("ruby_mode".into(), Value::String(trimmed.to_string()));
+            }
+        }
         if let Some(save_obj) = args.get("save_outputs").and_then(Value::as_object) {
             for (k, v) in save_obj {
                 cfg.insert(k.clone(), v.clone());
@@ -235,6 +241,12 @@ impl McpServer {
                             "default": "auto",
                             "description": "Document writing direction: 'auto' (document-wide scan), 'vertical' (right-to-left Japanese vertical text), or 'horizontal' (left-to-right)."
                         },
+                        "ruby_mode": {
+                            "type": "string",
+                            "enum": ["ruby", "strip", "off"],
+                            "default": "ruby",
+                            "description": "Ruby (furigana) handling: 'ruby' attaches furigana (Word native <w:ruby> / Markdown {base|ruby} / TXT base《ruby》), 'strip' removes furigana, 'off' leaves as-is."
+                        },
                         "pages": {
                             "type": "string",
                             "description": "Optional 1-based PDF page selection (e.g. '1-3,5')."
@@ -268,6 +280,12 @@ impl McpServer {
                             "enum": ["auto", "vertical", "horizontal"],
                             "default": "auto",
                             "description": "Document writing direction: 'auto' (document-wide scan), 'vertical' (right-to-left Japanese vertical text), or 'horizontal' (left-to-right)."
+                        },
+                        "ruby_mode": {
+                            "type": "string",
+                            "enum": ["ruby", "strip", "off"],
+                            "default": "ruby",
+                            "description": "Ruby (furigana) handling: 'ruby' attaches furigana (Word native <w:ruby> / Markdown {base|ruby} / TXT base《ruby》), 'strip' removes furigana, 'off' leaves as-is."
                         },
                         "pages": {
                             "type": "string",
@@ -338,6 +356,12 @@ impl McpServer {
                             "enum": ["auto", "vertical", "horizontal"],
                             "default": "auto",
                             "description": "Document writing direction: 'auto' (document-wide scan), 'vertical' (right-to-left), or 'horizontal' (left-to-right)."
+                        },
+                        "ruby_mode": {
+                            "type": "string",
+                            "enum": ["ruby", "strip", "off"],
+                            "default": "ruby",
+                            "description": "Ruby (furigana) handling: 'ruby', 'strip', or 'off'."
                         },
                         "save_outputs": {
                             "type": "object",

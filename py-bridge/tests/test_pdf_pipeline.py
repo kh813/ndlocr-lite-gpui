@@ -1272,6 +1272,123 @@ class TestPdfPipeline(unittest.TestCase):
             finally:
                 svc.cleanup()
 
+    def test_ruby_attachment_vertical_and_horizontal_word_markdown_txt_and_strip(self) -> None:
+        """Verify vertical & horizontal ruby (both <BLOCK TYPE='ルビ'> and small adjacent <LINE>) renders to Word <w:ruby>, Markdown {base|ruby}, and TXT base《ruby》."""
+        import numpy as np
+        from ndlocr_gpui_bridge.docx_writer import write_docx_document
+        from ndlocr_gpui_bridge.ruby_processor import apply_ruby_to_page_result
+
+        # 1. Vertical page: right-side small kana <LINE> AND explicit DEIMv2 <BLOCK TYPE="ルビ">
+        vert_xml = (
+            '<PAGE IMAGENAME="v.png" WIDTH="1000" HEIGHT="1400">'
+            '<TEXTBLOCK CONF="0.99">'
+            '<LINE TYPE="本文" X="600" Y="100" WIDTH="36" HEIGHT="320" CONF="0.98" ORDER="0" STRING="吾輩は猫である。"/>'
+            '<LINE TYPE="本文" X="640" Y="100" WIDTH="16" HEIGHT="85" CONF="0.95" ORDER="1" STRING="わがはい"/>'
+            "</TEXTBLOCK>"
+            '<BLOCK TYPE="ルビ" X="640" Y="220" WIDTH="16" HEIGHT="45" CONF="0.92"/>'
+            "</PAGE>"
+        )
+
+        class _FakeRubyRec:
+            def read(self, _crop):
+                return "ねこ"
+
+        fake_img = np.full((1400, 1000, 3), 255, dtype=np.uint8)
+        vert_res = apply_ruby_to_page_result(
+            {
+                "page_xml": vert_xml,
+                "text": "吾輩は猫である。\nわがはい",
+                "json_lines": [],
+                "text_layer_lines": [],
+                "markdown_styles": {},
+            },
+            ruby_mode="ruby",
+            writing_direction="vertical",
+            img=fake_img,
+            recognizer=_FakeRubyRec(),
+            np_mod=np,
+        )
+        self.assertEqual(vert_res["markdown_text"], "{吾輩|わがはい}は{猫|ねこ}である。")
+        self.assertEqual(vert_res["text"], "吾輩《わがはい》は猫《ねこ》である。")
+        self.assertEqual(vert_res["text_layer_lines"][0]["text"], "吾輩は猫である。")
+        self.assertEqual(vert_res["ruby_count"], 2)
+
+        # Strip mode removes both rubies cleanly without polluting body text
+        vert_stripped = apply_ruby_to_page_result(
+            {
+                "page_xml": vert_xml,
+                "text": "吾輩は猫である。\nわがはい",
+                "json_lines": [],
+                "text_layer_lines": [],
+                "markdown_styles": {},
+            },
+            ruby_mode="strip",
+            writing_direction="vertical",
+        )
+        self.assertEqual(vert_stripped["markdown_text"], "吾輩は猫である。")
+        self.assertEqual(vert_stripped["text"], "吾輩は猫である。")
+
+        # 2. Horizontal page: top-adjacent small kana <LINE> above kanji + table protection
+        horiz_xml = (
+            '<PAGE IMAGENAME="h.png" WIDTH="1000" HEIGHT="1400">'
+            '<TEXTBLOCK CONF="0.99">'
+            '<LINE TYPE="本文" X="100" Y="220" WIDTH="400" HEIGHT="36" CONF="0.98" ORDER="0" STRING="吾輩は猫である。"/>'
+            '<LINE TYPE="本文" X="100" Y="196" WIDTH="100" HEIGHT="16" CONF="0.95" ORDER="1" STRING="わがはい"/>'
+            '<LINE TYPE="本文" X="245" Y="196" WIDTH="55" HEIGHT="16" CONF="0.95" ORDER="2" STRING="ねこ"/>'
+            "</TEXTBLOCK>"
+            '<BLOCK TYPE="表組" X="100" Y="500" WIDTH="400" HEIGHT="200">'
+            '<LINE TYPE="本文" X="120" Y="520" WIDTH="80" HEIGHT="14" CONF="0.95" ORDER="3" STRING="かな"/>'
+            '<LINE TYPE="本文" X="120" Y="540" WIDTH="200" HEIGHT="30" CONF="0.95" ORDER="4" STRING="漢字項目"/>'
+            "</BLOCK>"
+            "</PAGE>"
+        )
+        horiz_res = apply_ruby_to_page_result(
+            {
+                "page_xml": horiz_xml,
+                "text": "",
+                "json_lines": [],
+                "text_layer_lines": [],
+                "markdown_styles": {},
+            },
+            ruby_mode="ruby",
+            writing_direction="horizontal",
+        )
+        self.assertIn("{吾輩|わがはい}は{猫|ねこ}である。", horiz_res["markdown_text"])
+        self.assertIn("吾輩《わがはい》は猫《ねこ》である。", horiz_res["text"])
+        # Table cell text must NOT be consumed as ruby
+        self.assertIn("かな", horiz_res["markdown_text"])
+        self.assertIn("漢字項目", horiz_res["markdown_text"])
+
+        # 3. Verify Word (.docx) emits valid native OOXML <w:ruby> for {base|ruby} & [base]{ruby}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docx_path = Path(tmpdir) / "ruby_novel.docx"
+            write_docx_document(
+                docx_path,
+                [
+                    {
+                        "label": "Page 1",
+                        "text": "{吾輩|わがはい}は{猫|ねこ}である。\n[薔薇]{ばら}が咲いた。",
+                        "markdown_source": True,
+                    }
+                ],
+                include_page_headers=False,
+            )
+            with zipfile.ZipFile(docx_path, "r") as zf:
+                doc_xml = zf.read("word/document.xml").decode("utf-8")
+            root = ET.fromstring(doc_xml)
+            ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+            rubies = root.findall(".//w:ruby", ns)
+            self.assertEqual(len(rubies), 3)
+            pairs = []
+            for rb in rubies:
+                rt = "".join(t.text or "" for t in rb.findall(".//w:rt//w:t", ns))
+                base = "".join(t.text or "" for t in rb.findall(".//w:rubyBase//w:t", ns))
+                pairs.append((base, rt))
+            self.assertEqual(pairs, [("吾輩", "わがはい"), ("猫", "ねこ"), ("薔薇", "ばら")])
+            # Raw markup braces must not leak into Word XML text
+            self.assertNotIn("{吾輩|わがはい}", doc_xml)
+            self.assertNotIn("[薔薇]{ばら}", doc_xml)
+
     @unittest.skipUnless(
         os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
         "Set NDLOCR_RUN_MODEL_TESTS=1 to run full real-ONNX mixed PDF test",

@@ -3717,6 +3717,9 @@ impl Render for AppView {
                 let cur_pdf_mode = self
                     .config_string("pdf_input_mode")
                     .unwrap_or_else(|| "smart".to_string());
+                let cur_ruby_mode = self
+                    .config_string("ruby_mode")
+                    .unwrap_or_else(|| "ruby".to_string());
                 let strip_hf = self.config_bool("strip_headers_footers", true);
                 let tbl_on = self.config_bool("table_structure", true);
                 let tbl_avail = self.capabilities.table_structure_ready;
@@ -3762,6 +3765,7 @@ impl Render for AppView {
                                     .child(summary),
                             )
                         })
+                        // Row 1: Writing direction (dedicated single line)
                         .child(
                             div()
                                 .flex()
@@ -3830,15 +3834,22 @@ impl Render for AppView {
                                         );
                                     },
                                     cx,
-                                ))
+                                )),
+                        )
+                        // Row 2: PDF mode, Ruby mode, and structure toggles on a separate line
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
                                 .when(self.has_pdf_jobs, |row| {
                                     row.child(
                                         div()
-                                            .pl_2()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.text_muted)
-                                            .child(if is_ja { "PDF:" } else { "PDF:" }),
+                                            .child("PDF:"),
                                     )
                                     .child(Self::button(
                                         "quick-pdf-smart",
@@ -3889,6 +3900,62 @@ impl Render for AppView {
                                         cx,
                                     ))
                                 })
+                                .child(
+                                    div()
+                                        .when(self.has_pdf_jobs, |el| el.pl_2())
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_muted)
+                                        .child(if is_ja { "ルビ:" } else { "Ruby:" }),
+                                )
+                                .child(Self::button(
+                                    "quick-ruby-attach",
+                                    if is_ja { "付与" } else { "Attach" },
+                                    !locked,
+                                    cur_ruby_mode == "ruby",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        this.set_quick_config(
+                                            "ruby_mode",
+                                            Value::String("ruby".into()),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::button(
+                                    "quick-ruby-strip",
+                                    if is_ja { "除去" } else { "Strip" },
+                                    !locked,
+                                    cur_ruby_mode == "strip",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        this.set_quick_config(
+                                            "ruby_mode",
+                                            Value::String("strip".into()),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::button(
+                                    "quick-ruby-off",
+                                    if is_ja { "そのまま" } else { "Off" },
+                                    !locked,
+                                    cur_ruby_mode == "off",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        this.set_quick_config(
+                                            "ruby_mode",
+                                            Value::String("off".into()),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                ))
                                 .child(Self::button(
                                     "quick-toggle-hf",
                                     if is_ja {

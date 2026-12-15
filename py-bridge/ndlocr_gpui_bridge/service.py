@@ -24,6 +24,7 @@ from .document_analyzer import analyze_document, normalize_writing_direction
 from .docx_writer import write_docx_document
 from .flet_stub import ensure_flet_stub
 from .header_footer import build_markdown_frontmatter, extract_headers_footers
+from .ruby_processor import apply_ruby_to_page_result, normalize_ruby_mode
 from .pdf_pipeline import (
     StreamingPdfOutputWriter,
     analyze_pdf_page,
@@ -220,6 +221,7 @@ class NdlOcrBackendService:
         cfg["pdf_page_output"] = False
         cfg["strip_headers_footers"] = True
         cfg.setdefault("writing_direction", "auto")
+        cfg.setdefault("ruby_mode", "ruby")
         if self._table_feature is not None:
             cfg.update(self._table_feature.default_config())
         return cfg
@@ -328,6 +330,8 @@ class NdlOcrBackendService:
                 patch["pdf_input_mode"] = normalize_pdf_mode(patch["pdf_input_mode"])
             if "writing_direction" in patch:
                 patch["writing_direction"] = normalize_writing_direction(patch["writing_direction"])
+            if "ruby_mode" in patch:
+                patch["ruby_mode"] = normalize_ruby_mode(patch["ruby_mode"])
             self._config.update(patch)
             self._save_user_config()
         return {"config": dict(self._config)}
@@ -719,11 +723,12 @@ class NdlOcrBackendService:
                 "markdown_source": True,
             }
 
+        docx_text = str(page_result.get("markdown_text") or page_result.get("text") or "")
         return {
             "label": label,
-            "text": str(page_result.get("text") or ""),
+            "text": docx_text,
             "table_htmls": [tbl_html for _, tbl_html in valid_tables],
-            "markdown_source": False,
+            "markdown_source": "{" in docx_text and "|" in docx_text,
         }
 
     def _build_output_html(
@@ -1192,6 +1197,7 @@ class NdlOcrBackendService:
         table_crop_padding = getattr(self._args, "table_crop_padding", 8)
         text_transform = self._get_text_transform(cfg)
         effective_direction = self._resolve_effective_writing_direction(cfg)
+        ruby_mode = normalize_ruby_mode(cfg.get("ruby_mode", "ruby"))
 
         # 1. Process PDF documents sequentially from page 1 -> end using streaming temp files
         for pdf_path, selected_indices in pdf_page_plans:
@@ -1247,6 +1253,12 @@ class NdlOcrBackendService:
                             render_scale=render_scale,
                             text_transform=text_transform,
                             writing_direction=effective_direction,
+                        )
+                        page_result = apply_ruby_to_page_result(
+                            page_result,
+                            ruby_mode=ruby_mode,
+                            writing_direction=effective_direction,
+                            text_transform=text_transform,
                         )
                     elif analysis.strategy == "hybrid":
                         self._ensure_models_for_ocr(auto_load_models=auto_load_models)
@@ -1319,6 +1331,15 @@ class NdlOcrBackendService:
                             text_transform=text_transform,
                             writing_direction=effective_direction,
                         )
+                        page_result = apply_ruby_to_page_result(
+                            page_result,
+                            ruby_mode=ruby_mode,
+                            writing_direction=effective_direction,
+                            img=rendered_img,
+                            recognizer=self._recognizer30,
+                            np_mod=self._np,
+                            text_transform=text_transform,
+                        )
                     else:
                         self._ensure_models_for_ocr(auto_load_models=auto_load_models)
                         rendered_img = self._render_pdf_page_from_doc(
@@ -1340,6 +1361,16 @@ class NdlOcrBackendService:
                             rendered_img,
                             effective_direction,
                             text_transform=text_transform,
+                        )
+                        page_result = apply_ruby_to_page_result(
+                            page_result,
+                            ruby_mode=ruby_mode,
+                            writing_direction=effective_direction,
+                            img=rendered_img,
+                            recognizer=self._recognizer30,
+                            np_mod=self._np,
+                            text_transform=text_transform,
+                            markdown_builder=self._ocr.build_markdown_text_from_page,
                         )
                         page_result["strategy"] = "full_ocr"
                         page_result["embedded_char_count"] = analysis.embedded_char_count
@@ -1617,6 +1648,16 @@ class NdlOcrBackendService:
                     img,
                     effective_direction,
                     text_transform=text_transform,
+                )
+                page_result = apply_ruby_to_page_result(
+                    page_result,
+                    ruby_mode=ruby_mode,
+                    writing_direction=effective_direction,
+                    img=img,
+                    recognizer=self._recognizer30,
+                    np_mod=self._np,
+                    text_transform=text_transform,
+                    markdown_builder=self._ocr.build_markdown_text_from_page,
                 )
                 page_tables = []
                 if self._should_run_table_structure(cfg=cfg):

@@ -54,6 +54,12 @@ class TestSchema(unittest.TestCase):
             [opt["value"] for opt in fields["writing_direction"]["options"]],
             ["auto", "vertical", "horizontal"],
         )
+        self.assertIn("ruby_mode", fields)
+        self.assertEqual(fields["ruby_mode"]["type"], "select")
+        self.assertEqual(
+            [opt["value"] for opt in fields["ruby_mode"]["options"]],
+            ["ruby", "strip", "off"],
+        )
         self.assertEqual(fields["pdf_input_mode"]["type"], "select")
         self.assertEqual(
             [opt["value"] for opt in fields["pdf_input_mode"]["options"]],

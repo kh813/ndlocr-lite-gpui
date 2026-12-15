@@ -65,7 +65,7 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1080.0), px(900.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1180.0), px(900.0)), cx);
         let open_slot = Arc::clone(&backend_slot);
         cx.open_window(
             WindowOptions {

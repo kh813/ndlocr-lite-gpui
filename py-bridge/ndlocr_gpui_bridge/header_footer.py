@@ -20,6 +20,8 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import xml.etree.ElementTree as ET
 
+from .ruby_processor import ruby_markdown_to_plain_text, strip_ruby_markup
+
 
 _TOP_MARGIN_RATIO = 0.12
 _BOTTOM_MARGIN_RATIO = 0.88
@@ -244,14 +246,14 @@ def extract_headers_footers(
                 pos = "header" if y_ratio <= 0.5 else "footer"
                 page_num_positions[pos] += 1
             elif role == "header":
-                base_hdr, had_num = _strip_embedded_page_number(txt)
+                base_hdr, had_num = _strip_embedded_page_number(strip_ruby_markup(txt))
                 if base_hdr:
                     header_candidates[base_hdr] += 1
                 if had_num:
                     has_page_numbers = True
                     page_num_positions["header"] += 1
             elif role == "footer":
-                base_ftr, had_num = _strip_embedded_page_number(txt)
+                base_ftr, had_num = _strip_embedded_page_number(strip_ruby_markup(txt))
                 if base_ftr:
                     footer_candidates[base_ftr] += 1
                 if had_num:
@@ -268,7 +270,10 @@ def extract_headers_footers(
                     for el in root.findall(".//LINE")
                     if str(el.get("STRING") or "").strip()
                 ]
-                new_pr["text"] = "\n".join(remaining_lines)
+                new_pr["markdown_text"] = "\n".join(remaining_lines)
+                new_pr["text"] = "\n".join(
+                    ruby_markdown_to_plain_text(ln) for ln in remaining_lines
+                )
             else:
                 # Filter removed lines from plain text in order
                 to_drop = Counter(removed_texts_order)

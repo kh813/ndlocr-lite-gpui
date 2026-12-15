@@ -106,6 +106,22 @@ _EXTRA_TRANSLATIONS = {
         "ja": "横書き（左→右）",
         "en": "Horizontal (left-to-right)",
     },
+    "ruby_mode_label": {
+        "ja": "ルビ（フリガナ）の処理",
+        "en": "Ruby (furigana) handling",
+    },
+    "ruby_mode_ruby": {
+        "ja": "ルビとして付与（Wordネイティブ / Markdown {親|ルビ}）",
+        "en": "Attach ruby (Word native / Markdown {base|ruby})",
+    },
+    "ruby_mode_strip": {
+        "ja": "ルビを除去（本文のみ）",
+        "en": "Strip ruby (body text only)",
+    },
+    "ruby_mode_off": {
+        "ja": "変換しない（そのまま）",
+        "en": "Keep as-is (off)",
+    },
     "loading_models": {
         "ja": "OCRモデルを読み込み中…",
         "en": "Loading OCR models…",
@@ -162,6 +178,16 @@ def build_settings_schema(
                 {"value": "auto", "label": t["writing_direction_auto"]},
                 {"value": "vertical", "label": t["writing_direction_vertical"]},
                 {"value": "horizontal", "label": t["writing_direction_horizontal"]},
+            ],
+        },
+        {
+            "key": "ruby_mode",
+            "type": "select",
+            "label": t["ruby_mode_label"],
+            "options": [
+                {"value": "ruby", "label": t["ruby_mode_ruby"]},
+                {"value": "strip", "label": t["ruby_mode_strip"]},
+                {"value": "off", "label": t["ruby_mode_off"]},
             ],
         },
         {

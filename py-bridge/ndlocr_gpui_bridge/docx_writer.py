@@ -154,6 +154,12 @@ _STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 """
 
 _MD_ESCAPED_PUNCT_RE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|>~])")
+# Supports `{base|ruby}` (EPUB/Pandoc), `[base]{ruby}` (VS Code), and `<ruby>base<rt>ruby</rt></ruby>`
+_INLINE_RUBY_RE = re.compile(
+    r"\{([^{}|]+)\|([^{}|]+)\}"
+    r"|\[([^\[\]{}]+)\]\{([^{}]+)\}"
+    r"|<ruby>([^<>]+)<rt>([^<>]+)</rt></ruby>"
+)
 
 
 def _sanitize_xml_text(text: str) -> str:
@@ -175,6 +181,61 @@ def _unescape_markdown_inline(text: str) -> str:
     return _MD_ESCAPED_PUNCT_RE.sub(r"\1", text)
 
 
+def _w_ruby_xml(
+    base_text: str,
+    ruby_text: str,
+    *,
+    base_hps: int = 20,
+    bold: bool = False,
+) -> str:
+    """Build native Microsoft Word OOXML `<w:ruby>` element."""
+    ruby_hps = max(8, base_hps // 2)
+    b_tag = "<w:b/>" if bold else ""
+    rt_rpr = f"<w:rPr>{b_tag}<w:sz w:val=\"{ruby_hps}\"/><w:szCs w:val=\"{ruby_hps}\"/></w:rPr>"
+    base_rpr = f"<w:rPr>{b_tag}</w:rPr>" if bold else ""
+    safe_base = xml_escape(_sanitize_xml_text(base_text))
+    safe_ruby = xml_escape(_sanitize_xml_text(ruby_text))
+    return (
+        "<w:ruby>"
+        "<w:rubyPr>"
+        '<w:rubyAlign w:val="distributeSpace"/>'
+        f'<w:hps w:val="{ruby_hps}"/>'
+        f'<w:hpsRaise w:val="{base_hps}"/>'
+        f'<w:hpsBaseText w:val="{base_hps}"/>'
+        '<w:lid w:val="ja-JP"/>'
+        "</w:rubyPr>"
+        f'<w:rt><w:r>{rt_rpr}<w:t xml:space="preserve">{safe_ruby}</w:t></w:r></w:rt>'
+        f'<w:rubyBase><w:r>{base_rpr}<w:t xml:space="preserve">{safe_base}</w:t></w:r></w:rubyBase>'
+        "</w:ruby>"
+    )
+
+
+def _w_runs_xml(text: str, *, style: Optional[str] = None, bold: bool = False) -> str:
+    """Emit `<w:r>` and native `<w:ruby>` XML fragments for a paragraph string."""
+    cleaned = _sanitize_xml_text(text)
+    if not cleaned:
+        return ""
+    rpr = "<w:rPr><w:b/></w:rPr>" if bold else ""
+    if "{" not in cleaned and "<ruby>" not in cleaned:
+        return f'<w:r>{rpr}<w:t xml:space="preserve">{xml_escape(cleaned)}</w:t></w:r>'
+
+    base_hps = 24 if style == "SectionHeading" else (18 if style == "PageHeading" else 20)
+    parts: List[str] = []
+    pos = 0
+    for m in _INLINE_RUBY_RE.finditer(cleaned):
+        if m.start() > pos:
+            seg = cleaned[pos : m.start()]
+            parts.append(f'<w:r>{rpr}<w:t xml:space="preserve">{xml_escape(seg)}</w:t></w:r>')
+        base_txt = m.group(1) or m.group(3) or m.group(5) or ""
+        ruby_txt = m.group(2) or m.group(4) or m.group(6) or ""
+        parts.append(_w_ruby_xml(base_txt, ruby_txt, base_hps=base_hps, bold=bold))
+        pos = m.end()
+    if pos < len(cleaned):
+        seg = cleaned[pos:]
+        parts.append(f'<w:r>{rpr}<w:t xml:space="preserve">{xml_escape(seg)}</w:t></w:r>')
+    return "".join(parts)
+
+
 def _w_paragraph(
     text: str,
     *,
@@ -182,17 +243,16 @@ def _w_paragraph(
     bold: bool = False,
     compact: bool = False,
 ) -> str:
-    safe = xml_escape(_sanitize_xml_text(text))
     ppr_inner = ""
     if style:
         ppr_inner += f'<w:pStyle w:val="{style}"/>'
     if compact:
         ppr_inner += '<w:spacing w:before="0" w:after="20" w:line="240" w:lineRule="auto"/>'
     ppr = f"<w:pPr>{ppr_inner}</w:pPr>" if ppr_inner else ""
-    if not safe:
+    runs_xml = _w_runs_xml(text, style=style, bold=bold)
+    if not runs_xml:
         return f"<w:p>{ppr}</w:p>"
-    rpr = "<w:rPr><w:b/></w:rPr>" if bold else ""
-    return f'<w:p>{ppr}<w:r>{rpr}<w:t xml:space="preserve">{safe}</w:t></w:r></w:p>'
+    return f"<w:p>{ppr}{runs_xml}</w:p>"
 
 
 def _w_page_break() -> str:
