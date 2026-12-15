@@ -1648,6 +1648,86 @@ class TestPdfPipeline(unittest.TestCase):
             finally:
                 svc.cleanup()
 
+    def test_tight_leading_french_pdf_no_line_interleaving_and_clean_markdown_punctuation(self) -> None:
+        """Regression test for French/Latin novels (like Monte-Cristo):
+        1. Tightly-leaded lines with descenders ('p','q') above accented capitals ('É','À')
+           must never merge and interleave characters.
+        2. Markdown output must not leak over-escaped `\\!` or mid-line `\\-` from upstream
+           `_escape_markdown_paragraph`, while preserving genuine Markdown syntax escapes.
+        """
+        from reportlab.pdfgen import canvas as rl_canvas
+        from ndlocr_gpui_bridge.ruby_processor import unescape_ruby_markdown
+
+        # Direct unit check of Markdown unescaping edge cases
+        self.assertEqual(
+            unescape_ruby_markdown(
+                "« Ah \\! c’est vous, Dantès \\! » dit\\-il\\.\n"
+                "\\- bullet\\-safe\n"
+                "\\![alt](img.png)\n"
+                "| col1 | a \\| b |\n"
+                "{吾輩|わがはい}は猫である \\!"
+            ),
+            "« Ah ! c’est vous, Dantès ! » dit-il\\.\n"
+            "\\- bullet-safe\n"
+            "\\![alt](img.png)\n"
+            "| col1 | a \\| b |\n"
+            "{吾輩|わがはい}は猫である !",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            pdf_path = tmp_dir / "monte_cristo_sample.pdf"
+            out_dir = tmp_dir / "out"
+            out_dir.mkdir()
+
+            c = rl_canvas.Canvas(str(pdf_path), pagesize=(520, 504))
+            # Tight leading (~1.12x font size) with descenders 'p'/'q' directly above 'É'
+            c.setFont("Helvetica", 18)
+            c.drawString(28, 408, "Le Comte de Monte-Cristo est presente ici en")
+            c.drawString(28, 387, "six volumes. Edition de reference : Monte-Cristo")
+            c.drawString(28, 366, "« Ah ! c'est vous, Dantes ! » dit-il, est-il vrai ?")
+            c.showPage()
+            c.save()
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                svc.prepare_input_file(str(pdf_path))
+                res = svc.run_ocr(
+                    output_dir=str(out_dir),
+                    config_override={
+                        "pdf_input_mode": "smart",
+                        "preserve_layout": True,
+                        "strip_headers_footers": False,
+                        "txt": True,
+                        "markdown": True,
+                        "docx": True,
+                        "json": False,
+                        "xml": False,
+                        "tei": False,
+                        "pdf": False,
+                        "visualize": False,
+                    },
+                    auto_load_models=True,
+                )
+                eff = Path(res["effective_output_dir"])
+                md = (eff / "monte_cristo_sample.md").read_text(encoding="utf-8")
+                txt = (eff / "monte_cristo_sample.txt").read_text(encoding="utf-8")
+
+                # Each line must stay completely separated (no interleaving)
+                self.assertIn("Le Comte de Monte-Cristo est presente ici en", txt)
+                self.assertIn("six volumes. Edition de reference : Monte-Cristo", txt)
+                self.assertIn("Ah ! c'est vous, Dantes !", txt)
+                # Markdown must not contain over-escaped \! or mid-line \-
+                self.assertNotIn("\\!", md)
+                self.assertNotIn("Monte\\-Cristo", md)
+                self.assertNotIn("dit\\-il", md)
+                self.assertIn("Ah ! c'est vous, Dantes !", md)
+                self.assertIn("Monte-Cristo", md)
+                self.assertIn("dit-il", md)
+            finally:
+                svc.cleanup()
+
     @unittest.skipUnless(
         os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
         "Set NDLOCR_RUN_MODEL_TESTS=1 to run full real-ONNX mixed PDF test",

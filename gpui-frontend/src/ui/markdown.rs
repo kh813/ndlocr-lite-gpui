@@ -1,6 +1,29 @@
 use crate::ui::theme::Theme;
 use gpui::{AnyElement, FontWeight, SharedString, div, prelude::*, px};
 
+/// Unescape CommonMark backslash-escaped ASCII punctuation (e.g. `\!`, `\-`, `\*`, `\_`)
+/// so the formatted Markdown preview displays natural prose without stray backslashes.
+fn unescape_markdown_inline(text: &str) -> String {
+    if !text.contains('\\') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(&next) = chars.peek() {
+                if next.is_ascii_punctuation() {
+                    out.push(next);
+                    chars.next();
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Parse a markdown link of the form `[label](url)` if it makes up or appears in a line.
 fn extract_markdown_link(line: &str) -> Option<(String, String)> {
     let trimmed = line.trim();
@@ -92,7 +115,7 @@ pub fn render_result_text(
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.text)
                     .mt_1()
-                    .child(SharedString::from(rest.to_string())),
+                    .child(SharedString::from(unescape_markdown_inline(rest))),
             );
         } else if let Some(rest) = trimmed.strip_prefix("## ") {
             container = container.child(
@@ -101,7 +124,7 @@ pub fn render_result_text(
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.text)
                     .mt_1()
-                    .child(SharedString::from(rest.to_string())),
+                    .child(SharedString::from(unescape_markdown_inline(rest))),
             );
         } else if let Some(rest) = trimmed.strip_prefix("### ") {
             container = container.child(
@@ -110,7 +133,7 @@ pub fn render_result_text(
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.text)
                     .mt_1()
-                    .child(SharedString::from(rest.to_string())),
+                    .child(SharedString::from(unescape_markdown_inline(rest))),
             );
         } else if let Some(rest) = trimmed
             .strip_prefix("#### ")
@@ -122,7 +145,7 @@ pub fn render_result_text(
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .child(SharedString::from(rest.to_string())),
+                    .child(SharedString::from(unescape_markdown_inline(rest))),
             );
         } else if let Some(rest) = trimmed.strip_prefix("> ") {
             container = container.child(
@@ -132,7 +155,7 @@ pub fn render_result_text(
                     .border_color(theme.border)
                     .text_sm()
                     .text_color(theme.text_muted)
-                    .child(SharedString::from(rest.to_string())),
+                    .child(SharedString::from(unescape_markdown_inline(rest))),
             );
         } else if let Some(rest) = trimmed
             .strip_prefix("- ")
@@ -143,14 +166,17 @@ pub fn render_result_text(
                     .pl_3()
                     .text_sm()
                     .text_color(theme.text)
-                    .child(SharedString::from(format!("• {}", rest))),
+                    .child(SharedString::from(format!(
+                        "• {}",
+                        unescape_markdown_inline(rest)
+                    ))),
             );
         } else {
             container = container.child(
                 div()
                     .text_sm()
                     .text_color(theme.text)
-                    .child(SharedString::from(raw_line.to_string())),
+                    .child(SharedString::from(unescape_markdown_inline(raw_line))),
             );
         }
     }
@@ -178,5 +204,18 @@ mod tests {
         assert_eq!(extract_markdown_link("plain text"), None);
         assert_eq!(extract_markdown_link("[](https://example.com)"), None);
         assert_eq!(extract_markdown_link("[label]()"), None);
+    }
+
+    #[test]
+    fn unescapes_commonmark_punctuation_escapes_for_preview() {
+        assert_eq!(
+            unescape_markdown_inline(r"« Ah \! c’est vous, Dantès \! » est\-il"),
+            "« Ah ! c’est vous, Dantès ! » est-il"
+        );
+        assert_eq!(
+            unescape_markdown_inline(r"a \* b \_ c \[1\] \\ path"),
+            r"a * b _ c [1] \ path"
+        );
+        assert_eq!(unescape_markdown_inline("普通の日本語テキスト"), "普通の日本語テキスト");
     }
 }

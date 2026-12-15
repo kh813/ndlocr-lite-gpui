@@ -598,24 +598,52 @@ def _extract_char_level_text_blocks(
         tier_is_vertical = v_links > h_links
 
         if tier_is_vertical:
-            tol_x = max(fs * 0.65, 3.0)
-            desc_pad = max(fs * 0.28, 2.0)
+            tol_x = max(fs * 0.48, 2.8)
+            punct_tol_x = max(fs * 0.72, 3.5)
+            desc_pad = max(fs * 0.22, 1.5)
+            primary_chars = [c for c in group if (c[4] - c[2]) >= fs * 0.32]
+            small_punct = [c for c in group if (c[4] - c[2]) < fs * 0.32]
+
             cols: List[Tuple[float, float, float, List[Tuple[str, float, float, float, float, float, int, bool]]]] = []
-            for c in sorted(group, key=lambda it: (-((it[2] + it[4]) * 0.5), it[3])):
+            for c in sorted(primary_chars, key=lambda it: (-((it[2] + it[4]) * 0.5), it[3])):
                 cx = (c[2] + c[4]) * 0.5
-                placed = False
-                for idx, (col_cx, col_x0, col_x1, items) in enumerate(cols):
-                    if abs(cx - col_cx) <= tol_x or (
-                        c[2] <= col_x1 + desc_pad and c[4] >= col_x0 - desc_pad
-                    ):
-                        items.append(c)
-                        # Anchor column X center on full-width glyphs so narrow punctuation (。) does not drift
-                        wide = [it for it in items if (it[4] - it[2]) >= fs * 0.45] or items
-                        new_cx = sum((it[2] + it[4]) * 0.5 for it in wide) / len(wide)
-                        cols[idx] = (new_cx, min(col_x0, c[2]), max(col_x1, c[4]), items)
-                        placed = True
-                        break
-                if not placed:
+                best_idx = -1
+                best_dist = tol_x + 1.0
+                for idx, (col_cx, _col_x0, _col_x1, _items) in enumerate(cols):
+                    dist = abs(cx - col_cx)
+                    if dist <= tol_x and dist < best_dist:
+                        best_dist = dist
+                        best_idx = idx
+                if best_idx >= 0:
+                    _col_cx, col_x0, col_x1, items = cols[best_idx]
+                    items.append(c)
+                    wide = [it for it in items if (it[4] - it[2]) >= fs * 0.45] or items
+                    new_cx = sum((it[2] + it[4]) * 0.5 for it in wide) / len(wide)
+                    cols[best_idx] = (new_cx, min(col_x0, c[2]), max(col_x1, c[4]), items)
+                else:
+                    cols.append((cx, c[2], c[4], [c]))
+
+            for c in sorted(small_punct, key=lambda it: (-((it[2] + it[4]) * 0.5), it[3])):
+                cx = (c[2] + c[4]) * 0.5
+                best_idx = -1
+                best_dist = float("inf")
+                for idx, (col_cx, col_x0, col_x1, _items) in enumerate(cols):
+                    dist = abs(cx - col_cx)
+                    if (
+                        dist <= punct_tol_x
+                        or (
+                            c[2] <= col_x1 + desc_pad
+                            and c[4] >= col_x0 - desc_pad
+                            and dist <= max(fs * 0.85, 4.0)
+                        )
+                    ) and dist < best_dist:
+                        best_dist = dist
+                        best_idx = idx
+                if best_idx >= 0:
+                    col_cx, col_x0, col_x1, items = cols[best_idx]
+                    items.append(c)
+                    cols[best_idx] = (col_cx, min(col_x0, c[2]), max(col_x1, c[4]), items)
+                else:
                     cols.append((cx, c[2], c[4], [c]))
 
             # Split small ruby tiers at gaps > 1.45*fs so separate rubies on the same lane stay distinct
@@ -645,23 +673,56 @@ def _extract_char_level_text_blocks(
                         )
                     )
         else:
-            tol_y = max(fs * 0.65, 3.0)
-            desc_pad = max(fs * 0.28, 2.0)
+            # Two-pass row clustering: seed baselines strictly on full-height glyphs first
+            # using a tight vertical tolerance so adjacent tightly-leaded lines (e.g. French
+            # accented capitals 'É' below descenders 'p'/'q') never merge and interleave,
+            # then attach tiny punctuation ('.', ',', '_', ''', '-') to the nearest row.
+            tol_y = max(fs * 0.45, 2.5)
+            punct_tol_y = max(fs * 0.65, 3.5)
+            desc_pad = max(fs * 0.22, 1.5)
+            primary_chars = [c for c in group if (c[5] - c[3]) >= fs * 0.32]
+            small_punct = [c for c in group if (c[5] - c[3]) < fs * 0.32]
+
             rows: List[Tuple[float, float, float, List[Tuple[str, float, float, float, float, float, int, bool]]]] = []
-            for c in sorted(group, key=lambda it: ((it[3] + it[5]) * 0.5, it[2])):
+            for c in sorted(primary_chars, key=lambda it: ((it[3] + it[5]) * 0.5, it[2])):
                 cy = (c[3] + c[5]) * 0.5
-                placed = False
-                for idx, (row_cy, row_y0, row_y1, items) in enumerate(rows):
-                    if abs(cy - row_cy) <= tol_y or (
-                        c[3] <= row_y1 + desc_pad and c[5] >= row_y0 - desc_pad
-                    ):
-                        items.append(c)
-                        tall = [it for it in items if (it[5] - it[3]) >= fs * 0.45] or items
-                        new_cy = sum((it[3] + it[5]) * 0.5 for it in tall) / len(tall)
-                        rows[idx] = (new_cy, min(row_y0, c[3]), max(row_y1, c[5]), items)
-                        placed = True
-                        break
-                if not placed:
+                best_idx = -1
+                best_dist = tol_y + 1.0
+                for idx, (row_cy, _row_y0, _row_y1, _items) in enumerate(rows):
+                    dist = abs(cy - row_cy)
+                    if dist <= tol_y and dist < best_dist:
+                        best_dist = dist
+                        best_idx = idx
+                if best_idx >= 0:
+                    _row_cy, row_y0, row_y1, items = rows[best_idx]
+                    items.append(c)
+                    tall = [it for it in items if (it[5] - it[3]) >= fs * 0.45] or items
+                    new_cy = sum((it[3] + it[5]) * 0.5 for it in tall) / len(tall)
+                    rows[best_idx] = (new_cy, min(row_y0, c[3]), max(row_y1, c[5]), items)
+                else:
+                    rows.append((cy, c[3], c[5], [c]))
+
+            for c in sorted(small_punct, key=lambda it: ((it[3] + it[5]) * 0.5, it[2])):
+                cy = (c[3] + c[5]) * 0.5
+                best_idx = -1
+                best_dist = float("inf")
+                for idx, (row_cy, row_y0, row_y1, _items) in enumerate(rows):
+                    dist = abs(cy - row_cy)
+                    if (
+                        dist <= punct_tol_y
+                        or (
+                            c[3] <= row_y1 + desc_pad
+                            and c[5] >= row_y0 - desc_pad
+                            and dist <= max(fs * 0.85, 4.0)
+                        )
+                    ) and dist < best_dist:
+                        best_dist = dist
+                        best_idx = idx
+                if best_idx >= 0:
+                    row_cy, row_y0, row_y1, items = rows[best_idx]
+                    items.append(c)
+                    rows[best_idx] = (row_cy, min(row_y0, c[3]), max(row_y1, c[5]), items)
+                else:
                     rows.append((cy, c[3], c[5], [c]))
 
             max_gap = fs * (1.45 if is_small_tier else 3.2)

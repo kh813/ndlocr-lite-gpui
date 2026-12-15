@@ -1117,9 +1117,11 @@ class NdlOcrBackendService:
         updated["json_lines"] = new_json_lines
         updated["text_layer_lines"] = new_text_layer
         try:
-            updated["markdown_text"] = self._ocr.build_markdown_text_from_page(
-                page_elem,
-                markdown_styles=updated.get("markdown_styles"),
+            updated["markdown_text"] = unescape_ruby_markdown(
+                self._ocr.build_markdown_text_from_page(
+                    page_elem,
+                    markdown_styles=updated.get("markdown_styles"),
+                )
             )
         except Exception:
             updated["markdown_text"] = updated["text"]

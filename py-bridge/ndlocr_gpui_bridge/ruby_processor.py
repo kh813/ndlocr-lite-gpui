@@ -49,11 +49,58 @@ def is_ruby_text(text: str) -> bool:
     return bool(_RUBY_TEXT_RE.match(cleaned))
 
 
+_LEADING_BLOCK_SYNTAX_RE = re.compile(r"^(\s*)(?:\\(?=[#>\-+*])(?:\\-)+|\\(?=[#>\-+*])(?:\s|$))")
+
+
+def _clean_markdown_line_escapes(line: str) -> str:
+    """Remove unnecessary backslash escapes added by upstream `_escape_markdown_paragraph`.
+
+    Upstream `ocr.py` escapes every ASCII symbol (`!`, `-`, `+`, `#`, `{`, `}`, `|`, `<`, `>`, etc.)
+    in ordinary prose, which turns French/English/Japanese text like `« Ah ! »` or `Monte-Cristo`
+    into `« Ah \\! »` and `Monte\\-Cristo`. This keeps only escapes that could actually trigger
+    Markdown block/inline syntax (such as `\\![` image syntax, start-of-line `\\#`/`\\-`/`\\+`/`\\>`,
+    or `\\|` inside pipe-table rows).
+    """
+    if "\\" not in line:
+        return line
+
+    # Restore `{base|ruby}` inline markup everywhere
+    if "\\{" in line:
+        line = _ESCAPED_RUBY_MARKUP_RE.sub(r"{\1|\2}", line)
+
+    stripped = line.lstrip()
+    # Inside Markdown pipe-table rows, preserve escaped pipes `\\|` so cells do not split
+    is_table_row = stripped.startswith("|")
+
+    # Preserve leading block-syntax escape (`\#`, `\>`, `\- `, `\+ `, `\* `, `\---`) if present
+    prefix = ""
+    body = line
+    m_lead = re.match(r"^(\s*)(\\[#>\-+*](?:\\-)*(?=\s|$|#))(.*)$", line)
+    if m_lead:
+        prefix = m_lead.group(1) + m_lead.group(2)
+        body = m_lead.group(3)
+
+    # Unescape punctuation that cannot trigger Markdown syntax in normal prose
+    body = re.sub(r"\\!(?!\[)", "!", body)
+    body = body.replace("\\-", "-")
+    body = body.replace("\\+", "+")
+    body = body.replace("\\#", "#")
+    body = body.replace("\\{", "{").replace("\\}", "}")
+    body = body.replace("\\>", ">")
+    body = re.sub(r"\\<(?![A-Za-z/!])", "<", body)
+    if not is_table_row:
+        body = body.replace("\\|", "|")
+    # Unescape `[` / `]` when the line does not contain a Markdown link/image `](`
+    if "](" not in body:
+        body = body.replace("\\[", "[").replace("\\]", "]")
+    return prefix + body
+
+
 def unescape_ruby_markdown(text: str) -> str:
-    """Restore `{base|ruby}` after upstream Markdown builders escape `{`, `|`, `}`."""
-    if "\\{" not in text:
+    """Restore `{base|ruby}` and clean unnecessary punctuation backslashes from upstream Markdown."""
+    if "\\" not in text:
         return text
-    return _ESCAPED_RUBY_MARKUP_RE.sub(r"{\1|\2}", text)
+    return "\n".join(_clean_markdown_line_escapes(ln) for ln in text.split("\n"))
 
 
 def ruby_markdown_to_plain_text(text: str) -> str:
