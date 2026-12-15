@@ -35,6 +35,9 @@ if [ "$(uname -s)" = "Darwin" ]; then
   if [ -f "${REPO_ROOT}/LICENSE" ]; then
     cp "${REPO_ROOT}/LICENSE" "${RES_DIR}/LICENSE"
   fi
+  if [ -f "${REPO_ROOT}/THIRD_PARTY_LICENSES.md" ]; then
+    cp "${REPO_ROOT}/THIRD_PARTY_LICENSES.md" "${RES_DIR}/THIRD_PARTY_LICENSES.md"
+  fi
 
   # Bundle py-bridge inside Resources so double-clicking .app can self-bootstrap venv without CLI.
   cp -R "${REPO_ROOT}/py-bridge" "${RES_DIR}/py-bridge"
@@ -65,9 +68,9 @@ if [ "$(uname -s)" = "Darwin" ]; then
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.7</string>
+    <string>0.3.8</string>
     <key>CFBundleVersion</key>
-    <string>27</string>
+    <string>28</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>

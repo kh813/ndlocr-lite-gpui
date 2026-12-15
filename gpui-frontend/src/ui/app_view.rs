@@ -31,11 +31,14 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+const THIRD_PARTY_LICENSES_TEXT: &str = include_str!("../../../THIRD_PARTY_LICENSES.md");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveModal {
     None,
     Settings,
     Update,
+    Licenses,
     CropSelect,
     CropZoom,
     CropResult,
@@ -2068,6 +2071,184 @@ impl AppView {
         }
     }
 
+    fn render_licenses_modal(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let is_ja = self.locale == "ja";
+        let mut body = div().flex().flex_col().gap_1().w_full();
+        for line in THIRD_PARTY_LICENSES_TEXT.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                body = body.child(div().h(px(4.0)));
+                continue;
+            }
+            if trimmed == "---" {
+                body = body.child(div().w_full().h(px(1.0)).my_1().bg(theme.border));
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("# ") {
+                body = body.child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.text)
+                        .child(SharedString::from(rest.to_string())),
+                );
+            } else if let Some(rest) = trimmed.strip_prefix("## ") {
+                body = body.child(
+                    div()
+                        .pt_1()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.accent)
+                        .child(SharedString::from(rest.to_string())),
+                );
+            } else if let Some(rest) = trimmed.strip_prefix("### ") {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(SharedString::from(rest.to_string())),
+                );
+            } else {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(line.to_string())),
+                );
+            }
+        }
+
+        div()
+            .id("licenses-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(theme.overlay_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(760.0))
+                    .max_h(px(720.0))
+                    .p_5()
+                    .rounded_xl()
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.text)
+                                    .child(if is_ja {
+                                        "ライセンス・クレジット表示"
+                                    } else {
+                                        "Licenses & Third-Party Credits"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(format!(
+                                        "NDLOCR-Lite Alt v{} (Apache-2.0) / Engine v{}",
+                                        CURRENT_GUI_VERSION, self.app_version
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(theme.surface_alt)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .text_color(theme.text)
+                            .child(if is_ja {
+                                "本アプリは独立した非公式 OSS（Apache-2.0）です。実行時に無改変利用する本家 ndlocr-lite（CC BY 4.0・国立国会図書館）、DEIMv2（Apache-2.0）、DINOv3 蒸留モデル（Meta DINOv3 License）、PARSeq（Apache-2.0）および各依存ライブラリのライセンス・商用利用条件を以下に表示します。"
+                            } else {
+                                "Independent unofficial OSS (Apache-2.0). Below are the attributions and commercial-use terms for upstream ndl-lab/ndlocr-lite (CC BY 4.0, NDL), DEIMv2 (Apache-2.0), DINOv3 backbone (Meta DINOv3 License), PARSeq (Apache-2.0), and all Rust/Python dependencies."
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("licenses-scroll")
+                            .h(px(430.0))
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme.surface_alt)
+                            .border_1()
+                            .border_color(theme.border)
+                            .overflow_y_scroll()
+                            .child(body),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Self::button(
+                                        "open-upstream-ndl-btn",
+                                        "ndl-lab/ndlocr-lite (CC BY 4.0)",
+                                        true,
+                                        false,
+                                        false,
+                                        theme,
+                                        |_, _, _| {
+                                            let _ = open::that("https://github.com/ndl-lab/ndlocr-lite");
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::button(
+                                        "open-dinov3-license-btn",
+                                        "Meta DINOv3 License",
+                                        true,
+                                        false,
+                                        false,
+                                        theme,
+                                        |_, _, _| {
+                                            let _ = open::that(
+                                                "https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md",
+                                            );
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .child(Self::button(
+                                "close-licenses-modal-btn",
+                                if is_ja { "閉じる" } else { "Close" },
+                                true,
+                                true,
+                                false,
+                                theme,
+                                |this, _, cx| {
+                                    this.active_modal = ActiveModal::None;
+                                    cx.notify();
+                                },
+                                cx,
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_settings_modal(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut sections_col = div().flex().flex_col().gap_3().w_full();
         for section in &self.settings_schema.sections {
@@ -3546,6 +3727,23 @@ impl Render for AppView {
                                     cx.notify();
                                 },
                                 cx,
+                            ))
+                            .child(Self::button(
+                                "open-licenses-modal-btn",
+                                if self.locale == "ja" {
+                                    "ライセンス"
+                                } else {
+                                    "Licenses"
+                                },
+                                true,
+                                false,
+                                false,
+                                theme,
+                                |this, _, cx| {
+                                    this.active_modal = ActiveModal::Licenses;
+                                    cx.notify();
+                                },
+                                cx,
                             )),
                     )
                     .child(
@@ -4544,6 +4742,9 @@ impl Render for AppView {
             ActiveModal::Update => {
                 root = root.child(self.render_update_modal(theme, cx));
             }
+            ActiveModal::Licenses => {
+                root = root.child(self.render_licenses_modal(theme, cx));
+            }
             ActiveModal::CropSelect => {
                 root = root.child(self.render_crop_modal(theme, cx));
             }
@@ -4672,5 +4873,28 @@ mod regression_tests {
         caps.table_structure_ready = true;
         assert!(AppView::is_settings_field_enabled(&pdf_dep_field, &cfg, &caps));
         assert!(AppView::is_settings_field_enabled(&table_field, &cfg, &caps));
+    }
+
+    #[test]
+    fn embedded_third_party_licenses_contains_required_attributions() {
+        for needle in [
+            "Apache License, Version 2.0",
+            "CC BY 4.0",
+            "https://github.com/ndl-lab/ndlocr-lite",
+            "https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md",
+            "DEIMv2",
+            "PARSeq",
+            "TableCenterNet",
+            "gpui",
+            "pypdfium2",
+            "opencv-python-headless",
+            "onnxruntime",
+        ] {
+            assert!(
+                THIRD_PARTY_LICENSES_TEXT.contains(needle),
+                "THIRD_PARTY_LICENSES.md missing required attribution: {}",
+                needle
+            );
+        }
     }
 }

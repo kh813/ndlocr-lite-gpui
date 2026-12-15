@@ -27,6 +27,7 @@ New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 Copy-Item $BinSrc (Join-Path $OutputDir "ndlocr-lite-alt.exe")
 Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $OutputDir "README.md")
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $OutputDir "LICENSE")
+Copy-Item (Join-Path $RepoRoot "THIRD_PARTY_LICENSES.md") (Join-Path $OutputDir "THIRD_PARTY_LICENSES.md")
 
 $BridgeDst = Join-Path $OutputDir "py-bridge"
 Copy-Item -Recurse (Join-Path $RepoRoot "py-bridge") $BridgeDst

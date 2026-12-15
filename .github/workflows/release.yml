@@ -62,7 +62,7 @@ jobs:
           PKG="${STAGE}/ndlocr-lite-alt-${TAG}-macos-arm64"
           mkdir -p "$PKG"
           cp -R ndlocr-lite-alt.app "$PKG/"
-          cp README.md LICENSE "$PKG/"
+          cp README.md LICENSE THIRD_PARTY_LICENSES.md "$PKG/"
           mkdir -p dist
           tar -czf "dist/ndlocr-lite-alt-${TAG}-macos-arm64.tar.gz" -C "$STAGE" "ndlocr-lite-alt-${TAG}-macos-arm64"
           rm -rf "$STAGE"

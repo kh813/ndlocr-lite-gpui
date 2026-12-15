@@ -73,7 +73,7 @@
 
 ```text
 +------------------------------------------------------------------------------+
-| [日本語/English]  [NDLOCR-Lite Alt v0.3.x / Engine v2.x]  [更新を確認]  Python |
+| [日本語/English]  [NDLOCR-Lite Alt v0.3.x / Engine v2.x]  [更新を確認] [ライセンス]  Python |
 +------------------------------------------------------------------------------+
 | ① 入力行                                                                     |
 |   [画像またはPDFを選択する] [フォルダを選択する]  対象パス: ...   | [キャプチャーモード] |
@@ -398,8 +398,9 @@ Claude Code や Gemini CLI にそのまま日本語で指示するだけで、�
    # 旧バージョン（v0.1.x）を使用していた場合のみ存在するフォルダ
    rm -rf ~/Library/Application\ Support/ndlocr-lite-gpui
 
-   # 設定ファイル（本家 ndlocr-lite と共有。本家を併用している場合は削除しないでください）
+   # 設定ファイル・モデルキャッシュ（本家 ndlocr-lite と共有。本家を併用している場合は削除しないでください）
    rm -rf ~/Library/Application\ Support/ndlocr-lite
+   rm -rf ~/Library/Caches/ndlocr-lite
    rm -rf ~/.cache/ndlocr-lite
    ```
    - ※ アプリと同じフォルダに `venv` がある場合は、その `venv` フォルダもあわせて削除してください。
@@ -415,8 +416,9 @@ Claude Code や Gemini CLI にそのまま日本語で指示するだけで、�
    # 旧バージョン（v0.1.x）を使用していた場合のみ存在するフォルダ
    Remove-Item -Recurse -Force "$env:LOCALAPPDATA\ndlocr-lite-gpui" -ErrorAction SilentlyContinue
 
-   # 設定ファイル（本家 ndlocr-lite と共有。本家を併用している場合は削除しないでください）
+   # 設定ファイル・モデルキャッシュ（本家 ndlocr-lite と共有。本家を併用している場合は削除しないでください）
    Remove-Item -Recurse -Force "$env:APPDATA\ndlocr-lite" -ErrorAction SilentlyContinue
+   Remove-Item -Recurse -Force "$env:LOCALAPPDATA\ndlocr-lite" -ErrorAction SilentlyContinue
    ```
 
 ### MCP サーバーの登録を解除する場合（登録していた方のみ）
@@ -496,7 +498,7 @@ gemini mcp remove ndlocr-lite-alt
 |---|---|---|
 | **Python 仮想環境（`venv`）** | `~/.ndlocr-lite-alt/venv`（またはアプリ同列の `venv`） | `<展開フォルダ>\venv`（書き込み不可時は `%USERPROFILE%\.ndlocr-lite-alt\venv`） |
 | **ユーザー設定（`userconf.yaml`）** | `~/Library/Application Support/ndlocr-lite/userconf.yaml` | `%APPDATA%\ndlocr-lite\userconf.yaml` |
-| **ONNX モデルキャッシュ** | 本家 `ndlocr-lite` 既定キャッシュ（`~/.cache/ndlocr-lite` 等） | 本家 `ndlocr-lite` 既定キャッシュ |
+| **ONNX モデルキャッシュ** | `~/Library/Caches/ndlocr-lite/models/v2`（本家 `ndlocr-lite` 既定） | `%LOCALAPPDATA%\ndlocr-lite\models\v2`（本家 `ndlocr-lite` 既定） |
 
 ### トラブルシューティング
 
@@ -534,10 +536,16 @@ NDLOCR_RUN_MODEL_TESTS=1 ./scripts/run_tests.sh
 
 ---
 
-## ライセンス
+## ライセンス・クレジット表示（商用利用について）
 
-- 本リポジトリ（Rust + GPUI フロントエンド、MCP サーバー、Python ブリッジ、および専用オリジナルアイコン）は GPUI のライセンスを継承し、**Apache License, Version 2.0** の下で公開します。詳細は [LICENSE](./LICENSE) を参照してください。
-- 実行時に利用する本家 [ndl-lab/ndlocr-lite](https://github.com/ndl-lab/ndlocr-lite) および学習済みモデルには本家のライセンス（CC BY 4.0、DINOv3 ライセンス、DEIMv2 Apache-2.0 等）が適用されます。
+- **NDLOCR-Lite Alt 本体**（Rust + GPUI フロントエンド、MCP サーバー、Python ブリッジ、および専用オリジナルアイコン）は GPUI のライセンスを継承し、**Apache License, Version 2.0** の下で公開します（商用利用可）。詳細は [LICENSE](./LICENSE) を参照してください。
+- **依存ライブラリ監査結果**: Rust 依存全 683 クレートおよび Python ランタイム全 29 パッケージを監査し、GPL-only / AGPL / 商用不可ライセンスが含まれないことを確認済みです。
+- **本家 `ndl-lab/ndlocr-lite` および学習済みモデル**（初回起動時にユーザー環境へ PyPI / NDL サーバーから取得・本アプリ配布物には非同梱）:
+  - 本家コード: **CC BY 4.0**（国立国会図書館 NDL Lab — 無改変利用・商用利用可）
+  - レイアウト認識 DEIMv2: **Apache-2.0**（2025年10月フォーク）
+  - レイアウト認識バックボーン（DINOv3 蒸留 ViT-Tiny）: **[Meta DINOv3 License](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md)**（**商用利用可**。輸出管理・制裁法規の遵守、軍事・核・諜報・武器用途の禁止、リバースエンジニアリング禁止、モデル再配布時のライセンス添付等の条項を遵守してください）
+  - 文字列認識 PARSeq: **Apache-2.0** ／ 表構造認識 TableCenterNet: 本家配布（**CC BY 4.0**）
+- **完全なクレジット一覧**: [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md) に全詳細をまとめており、アプリ画面上部の **「ライセンス」** ボタンからもいつでも閲覧できます（配布アーカイブにも同梱）。
 
 ## 設計仕様書
 
