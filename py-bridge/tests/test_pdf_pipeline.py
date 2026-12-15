@@ -1532,6 +1532,122 @@ class TestPdfPipeline(unittest.TestCase):
             finally:
                 svc.cleanup()
 
+    def test_digital_invoice_pdf_reproduces_alignment_two_column_and_vector_table(self) -> None:
+        """Verify Word/DocuSign-style invoice PDF reproduces center/right alignment, 2-column header, colspan & right-aligned amounts in Word & Markdown."""
+        from reportlab.lib import colors
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+        from reportlab.platypus import Table, TableStyle
+
+        pdfmetrics.registerFont(UnicodeCIDFont("HeiseiKakuGo-W5"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pdf_path = root / "invoice_docusign.pdf"
+            out_dir = root / "out"
+
+            c = canvas.Canvas(str(pdf_path), pagesize=(595, 842))
+            # Centered large title
+            c.setFont("HeiseiKakuGo-W5", 20)
+            c.drawCentredString(297.5, 780, "御請求書")
+
+            # Two-column header: recipient (left) vs date & issuer (right)
+            c.setFont("HeiseiKakuGo-W5", 10)
+            c.drawString(50, 725, "株式会社サンプル 御中")
+            c.drawRightString(545, 725, "発行日: 2026年12月15日")
+            c.drawString(50, 708, "経理部 ご担当者様")
+            c.drawRightString(545, 708, "請求番号: INV-2026-001")
+            c.drawRightString(545, 691, "株式会社テスト商事")
+
+            # Vector-ruled invoice detail table with shaded header, colspan=3 on total, right-aligned prices
+            data = [
+                ["品目", "数量", "単価", "金額"],
+                ["OCRソフトウェア利用料", "2", "50,000", "100,000"],
+                ["保守サポート費", "1", "20,000", "20,000"],
+                ["合計金額", "", "", "120,000"],
+            ]
+            tbl = Table(data, colWidths=[240, 60, 95, 100], rowHeights=[24, 22, 22, 24])
+            tbl.setStyle(
+                TableStyle(
+                    [
+                        ("FONTNAME", (0, 0), (-1, -1), "HeiseiKakuGo-W5"),
+                        ("FONTSIZE", (0, 0), (-1, -1), 10),
+                        ("GRID", (0, 0), (-1, -1), 0.7, colors.black),
+                        ("SPAN", (0, 3), (2, 3)),
+                        ("ALIGN", (1, 1), (-1, -1), "RIGHT"),
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+                    ]
+                )
+            )
+            tbl.wrapOn(c, 500, 400)
+            tbl.drawOn(c, 50, 520)
+
+            # Right-aligned closing note
+            c.setFont("HeiseiKakuGo-W5", 10)
+            c.drawRightString(545, 480, "以上")
+            c.showPage()
+            c.save()
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                svc.prepare_input_file(str(pdf_path))
+                res = svc.run_ocr(
+                    output_dir=str(out_dir),
+                    config_override={
+                        "pdf_input_mode": "smart",
+                        "preserve_layout": True,
+                        "strip_headers_footers": False,
+                        "txt": True,
+                        "markdown": True,
+                        "docx": True,
+                        "json": False,
+                        "xml": False,
+                        "tei": False,
+                        "pdf": False,
+                        "visualize": False,
+                    },
+                    auto_load_models=True,
+                )
+                self.assertFalse(svc._models_ready)
+                eff = Path(res["effective_output_dir"])
+                md = (eff / "invoice_docusign.md").read_text(encoding="utf-8")
+                docx_path = eff / "invoice_docusign.docx"
+                self.assertTrue(docx_path.is_file())
+
+                # Markdown preview fidelity checks
+                self.assertIn('<h1 align="center">御請求書</h1>', md)
+                self.assertIn("株式会社サンプル 御中", md)
+                self.assertIn("発行日: 2026年12月15日", md)
+                self.assertIn("| 品目 | 数量 | 単価 | 金額 |", md)
+                self.assertIn("---:", md)  # right-aligned numeric columns
+                self.assertIn("100,000", md)
+                self.assertIn("120,000", md)
+                self.assertIn('<div align="right">以上</div>', md)
+
+                # Word (.docx) OOXML fidelity checks
+                with zipfile.ZipFile(docx_path, "r") as zf:
+                    doc_xml = zf.read("word/document.xml").decode("utf-8")
+                root_el = ET.fromstring(doc_xml)
+                ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+
+                # Centered title + right-aligned closing note
+                self.assertIn('<w:jc w:val="center"/>', doc_xml)
+                self.assertIn('<w:jc w:val="right"/>', doc_xml)
+                # At least 2 tables: borderless 2-column header + ruled detail table
+                tables = root_el.findall(".//w:tbl", ns)
+                self.assertGreaterEqual(len(tables), 2)
+                # Detail table has colspan=3 on Total row (<w:gridSpan w:val="3"/>)
+                grid_spans = [
+                    gs.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val")
+                    for gs in root_el.findall(".//w:gridSpan", ns)
+                ]
+                self.assertIn("3", grid_spans)
+                # Right-aligned amount cell inside table
+                self.assertIn("120,000", doc_xml)
+            finally:
+                svc.cleanup()
+
     @unittest.skipUnless(
         os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
         "Set NDLOCR_RUN_MODEL_TESTS=1 to run full real-ONNX mixed PDF test",

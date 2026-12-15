@@ -122,6 +122,9 @@ impl McpServer {
                 cfg.insert("ruby_mode".into(), Value::String(trimmed.to_string()));
             }
         }
+        if let Some(pl) = args.get("preserve_layout").and_then(Value::as_bool) {
+            cfg.insert("preserve_layout".into(), Value::Bool(pl));
+        }
         if let Some(save_obj) = args.get("save_outputs").and_then(Value::as_object) {
             for (k, v) in save_obj {
                 cfg.insert(k.clone(), v.clone());
@@ -247,6 +250,11 @@ impl McpServer {
                             "default": "ruby",
                             "description": "Ruby (furigana) handling: 'ruby' attaches furigana (Word native <w:ruby> / Markdown {base|ruby} / TXT base（ruby）), 'strip' removes furigana, 'off' leaves as-is."
                         },
+                        "preserve_layout": {
+                            "type": "boolean",
+                            "default": true,
+                            "description": "For digital/hybrid PDFs (e.g. Word/Excel invoices), reconstruct vector tables, alignment (left/center/right), 2-column headers, and headings in Word/Markdown."
+                        },
                         "pages": {
                             "type": "string",
                             "description": "Optional 1-based PDF page selection (e.g. '1-3,5')."
@@ -286,6 +294,11 @@ impl McpServer {
                             "enum": ["ruby", "strip", "off"],
                             "default": "ruby",
                             "description": "Ruby (furigana) handling: 'ruby' attaches furigana (Word native <w:ruby> / Markdown {base|ruby} / TXT base（ruby）), 'strip' removes furigana, 'off' leaves as-is."
+                        },
+                        "preserve_layout": {
+                            "type": "boolean",
+                            "default": true,
+                            "description": "For digital/hybrid PDFs (e.g. Word/Excel invoices), reconstruct vector tables, alignment (left/center/right), 2-column headers, and headings in Word/Markdown."
                         },
                         "pages": {
                             "type": "string",

@@ -61,6 +61,8 @@ class TestSchema(unittest.TestCase):
             ["ruby", "strip", "off"],
         )
         self.assertEqual(fields["pdf_input_mode"]["type"], "select")
+        self.assertIn("preserve_layout", fields)
+        self.assertEqual(fields["preserve_layout"]["type"], "bool")
         self.assertEqual(
             [opt["value"] for opt in fields["pdf_input_mode"]["options"]],
             ["smart", "ocr_only", "text_only"],

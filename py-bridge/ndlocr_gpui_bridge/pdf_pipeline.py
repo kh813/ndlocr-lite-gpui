@@ -136,6 +136,7 @@ class TextBlock:
     source: str = "embedded"  # "embedded" | "ocr"
     is_vertical: bool = False
     confidence: float = 1.0
+    font_size: float = 0.0
 
     @property
     def rect(self) -> Tuple[float, float, float, float]:
@@ -432,8 +433,10 @@ _NO_SPACE_BEFORE = set(":;,.)]}!?_-・。、")
 _NO_SPACE_AFTER = set("([{-_")
 
 
-def _join_horizontal_chars(seg: Sequence[Tuple[str, float, float, float, float, float]], fs: float) -> str:
-    """Join horizontally sorted characters, preserving word spaces between non-CJK tokens."""
+def _join_horizontal_chars(
+    seg: Sequence[Tuple[str, float, float, float, float, float, int, bool]], fs: float
+) -> str:
+    """Join horizontally sorted characters, preserving explicit PDF spaces without splitting narrow glyphs."""
     if not seg:
         return ""
     parts: List[str] = [seg[0][0]]
@@ -441,10 +444,22 @@ def _join_horizontal_chars(seg: Sequence[Tuple[str, float, float, float, float, 
         gap = curr[2] - prev[4]
         prev_ch = prev[0]
         curr_ch = curr[0]
-        if gap >= max(fs * 0.50, 3.0):
+        prev_idx = prev[6]
+        curr_idx = curr[6]
+        curr_had_space = curr[7]
+        if curr_idx == prev_idx + 1:
+            # Consecutive characters in the PDF text stream with no space between them
+            # (e.g. "100,000", "2026年12月15日"): avoid inserting false spaces after narrow
+            # glyphs like '1' unless there is an unmistakable visual jump.
+            if gap >= max(fs * 0.65, 4.5):
+                parts.append(" ")
+        elif curr_had_space and 1 < (curr_idx - prev_idx) <= 4 and gap >= -fs * 0.15:
+            # Explicit space character in the PDF text stream (e.g. "株式会社サンプル 御中")
+            parts.append(" ")
+        elif gap >= max(fs * 0.50, 3.0):
             parts.append(" ")
         elif (
-            gap >= max(fs * 0.23, 1.8)
+            gap >= max(fs * 0.28, 2.2)
             and curr_ch not in _NO_SPACE_BEFORE
             and prev_ch not in _NO_SPACE_AFTER
             and (not _is_cjk_char(prev_ch) or not _is_cjk_char(curr_ch))
@@ -476,15 +491,21 @@ def _extract_char_level_text_blocks(
         return []
 
     x00, ax, bx, y00, ay, by = affine
-    chars: List[Tuple[str, float, float, float, float, float]] = []
+    chars: List[Tuple[str, float, float, float, float, float, int, bool]] = []
     l, r, b, t = c_double(), c_double(), c_double(), c_double()
+    pending_space = False
 
     for i in range(char_count):
         u = int(pdfium_c.FPDFText_GetUnicode(textpage, i))
-        if u <= 32 or (0x7F <= u <= 0x9F):
+        if u in (0x20, 0xA0, 0x3000, 0x09):
+            pending_space = True
+            continue
+        if u < 32 or (0x7F <= u <= 0x9F):
+            pending_space = False
             continue
         ch = chr(u)
         if ch.isspace():
+            pending_space = True
             continue
         if not pdfium_c.FPDFText_GetCharBox(textpage, i, l, r, b, t):
             continue
@@ -512,7 +533,8 @@ def _extract_char_level_text_blocks(
         cy1 = min(page_height_pt, cy1)
         if (cx1 - cx0) <= 0.05 and (cy1 - cy0) <= 0.05:
             continue
-        chars.append((ch, fs, cx0, cy0, cx1, cy1))
+        chars.append((ch, fs, cx0, cy0, cx1, cy1, i, pending_space))
+        pending_space = False
 
     if not chars:
         return []
@@ -532,7 +554,7 @@ def _extract_char_level_text_blocks(
         for fs in group_fs:
             fs_to_tier[fs] = ti
 
-    tier_chars: List[List[Tuple[str, float, float, float, float, float]]] = [
+    tier_chars: List[List[Tuple[str, float, float, float, float, float, int, bool]]] = [
         [] for _ in tier_scales
     ]
     for c in chars:
@@ -578,7 +600,7 @@ def _extract_char_level_text_blocks(
         if tier_is_vertical:
             tol_x = max(fs * 0.65, 3.0)
             desc_pad = max(fs * 0.28, 2.0)
-            cols: List[Tuple[float, float, float, List[Tuple[str, float, float, float, float, float]]]] = []
+            cols: List[Tuple[float, float, float, List[Tuple[str, float, float, float, float, float, int, bool]]]] = []
             for c in sorted(group, key=lambda it: (-((it[2] + it[4]) * 0.5), it[3])):
                 cx = (c[2] + c[4]) * 0.5
                 placed = False
@@ -600,7 +622,7 @@ def _extract_char_level_text_blocks(
             max_gap = fs * (1.45 if is_small_tier else 4.0)
             for _col_cx, _col_x0, _col_x1, items in cols:
                 items.sort(key=lambda it: (it[3] + it[5]) * 0.5)
-                segs: List[List[Tuple[str, float, float, float, float, float]]] = [[items[0]]]
+                segs: List[List[Tuple[str, float, float, float, float, float, int, bool]]] = [[items[0]]]
                 for it in items[1:]:
                     if (it[3] - segs[-1][-1][5]) > max_gap:
                         segs.append([it])
@@ -619,12 +641,13 @@ def _extract_char_level_text_blocks(
                             text=txt,
                             source="embedded",
                             is_vertical=(len(seg) >= 2 or is_small_tier),
+                            font_size=round(fs, 2),
                         )
                     )
         else:
             tol_y = max(fs * 0.65, 3.0)
             desc_pad = max(fs * 0.28, 2.0)
-            rows: List[Tuple[float, float, float, List[Tuple[str, float, float, float, float, float]]]] = []
+            rows: List[Tuple[float, float, float, List[Tuple[str, float, float, float, float, float, int, bool]]]] = []
             for c in sorted(group, key=lambda it: ((it[3] + it[5]) * 0.5, it[2])):
                 cy = (c[3] + c[5]) * 0.5
                 placed = False
@@ -663,6 +686,7 @@ def _extract_char_level_text_blocks(
                             text=txt,
                             source="embedded",
                             is_vertical=False,
+                            font_size=round(fs, 2),
                         )
                     )
 

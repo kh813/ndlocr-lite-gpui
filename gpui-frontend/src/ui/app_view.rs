@@ -3721,6 +3721,7 @@ impl Render for AppView {
                     .config_string("ruby_mode")
                     .unwrap_or_else(|| "ruby".to_string());
                 let strip_hf = self.config_bool("strip_headers_footers", true);
+                let preserve_layout = self.config_bool("preserve_layout", true);
                 let tbl_on = self.config_bool("table_structure", true);
                 let tbl_avail = self.capabilities.table_structure_ready;
 
@@ -3956,6 +3957,34 @@ impl Render for AppView {
                                     },
                                     cx,
                                 ))
+                                .when(self.has_pdf_jobs, |row| {
+                                    row.child(Self::button(
+                                        "quick-toggle-layout",
+                                        if is_ja {
+                                            if preserve_layout {
+                                                "レイアウト再現: ON"
+                                            } else {
+                                                "レイアウト再現: OFF"
+                                            }
+                                        } else if preserve_layout {
+                                            "Layout: ON"
+                                        } else {
+                                            "Layout: OFF"
+                                        },
+                                        !locked,
+                                        preserve_layout,
+                                        false,
+                                        theme,
+                                        move |this, _, cx| {
+                                            this.set_quick_config(
+                                                "preserve_layout",
+                                                Value::Bool(!preserve_layout),
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    ))
+                                })
                                 .child(Self::button(
                                     "quick-toggle-hf",
                                     if is_ja {

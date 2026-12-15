@@ -210,16 +210,31 @@ def _w_ruby_xml(
     )
 
 
-def _w_runs_xml(text: str, *, style: Optional[str] = None, bold: bool = False) -> str:
+def _w_runs_xml(
+    text: str,
+    *,
+    style: Optional[str] = None,
+    bold: bool = False,
+    font_size_hps: Optional[int] = None,
+) -> str:
     """Emit `<w:r>` and native `<w:ruby>` XML fragments for a paragraph string."""
     cleaned = _sanitize_xml_text(text)
     if not cleaned:
         return ""
-    rpr = "<w:rPr><w:b/></w:rPr>" if bold else ""
+    rpr_inner = ""
+    if bold:
+        rpr_inner += "<w:b/>"
+    if font_size_hps is not None and font_size_hps > 0:
+        rpr_inner += f'<w:sz w:val="{font_size_hps}"/><w:szCs w:val="{font_size_hps}"/>'
+    rpr = f"<w:rPr>{rpr_inner}</w:rPr>" if rpr_inner else ""
     if "{" not in cleaned and "<ruby>" not in cleaned:
         return f'<w:r>{rpr}<w:t xml:space="preserve">{xml_escape(cleaned)}</w:t></w:r>'
 
-    base_hps = 24 if style == "SectionHeading" else (18 if style == "PageHeading" else 20)
+    base_hps = (
+        font_size_hps
+        if font_size_hps is not None and font_size_hps > 0
+        else (24 if style == "SectionHeading" else (18 if style == "PageHeading" else 20))
+    )
     parts: List[str] = []
     pos = 0
     for m in _INLINE_RUBY_RE.finditer(cleaned):
@@ -242,17 +257,53 @@ def _w_paragraph(
     style: Optional[str] = None,
     bold: bool = False,
     compact: bool = False,
+    align: Optional[str] = None,
+    font_size_hps: Optional[int] = None,
 ) -> str:
     ppr_inner = ""
     if style:
         ppr_inner += f'<w:pStyle w:val="{style}"/>'
+    if align in ("left", "center", "right"):
+        ppr_inner += f'<w:jc w:val="{align}"/>'
     if compact:
         ppr_inner += '<w:spacing w:before="0" w:after="20" w:line="240" w:lineRule="auto"/>'
     ppr = f"<w:pPr>{ppr_inner}</w:pPr>" if ppr_inner else ""
-    runs_xml = _w_runs_xml(text, style=style, bold=bold)
+    runs_xml = _w_runs_xml(text, style=style, bold=bold, font_size_hps=font_size_hps)
     if not runs_xml:
         return f"<w:p>{ppr}</w:p>"
     return f"<w:p>{ppr}{runs_xml}</w:p>"
+
+
+def _w_two_column_xml(left_lines: Sequence[str], right_lines: Sequence[str]) -> str:
+    """Render a borderless 2-column layout table (left-aligned left cell, right-aligned right cell)."""
+    half_w = _A4_CONTENT_WIDTH_TWIPS // 2
+    left_xml = "".join(
+        _w_paragraph(ln, compact=True, align="left") for ln in (left_lines or [""])
+    )
+    right_xml = "".join(
+        _w_paragraph(ln, compact=True, align="right") for ln in (right_lines or [""])
+    )
+    return (
+        "<w:tbl>"
+        "<w:tblPr>"
+        f'<w:tblW w:w="{half_w * 2}" w:type="dxa"/>'
+        '<w:tblLayout w:type="fixed"/>'
+        "<w:tblBorders>"
+        '<w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        '<w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        '<w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        '<w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        '<w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        '<w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        "</w:tblBorders>"
+        "</w:tblPr>"
+        f'<w:tblGrid><w:gridCol w:w="{half_w}"/><w:gridCol w:w="{half_w}"/></w:tblGrid>'
+        "<w:tr>"
+        f'<w:tc><w:tcPr><w:tcW w:w="{half_w}" w:type="dxa"/><w:vAlign w:val="top"/></w:tcPr>{left_xml}</w:tc>'
+        f'<w:tc><w:tcPr><w:tcW w:w="{half_w}" w:type="dxa"/><w:vAlign w:val="top"/></w:tcPr>{right_xml}</w:tc>'
+        "</w:tr>"
+        "</w:tbl>"
+    )
 
 
 def _w_page_break() -> str:
@@ -265,10 +316,11 @@ class _ParsedCell:
     rowspan: int
     colspan: int
     is_header: bool
+    align: Optional[str] = None
 
 
 class _HtmlTableGridParser(HTMLParser):
-    """Parse HTML `<table>` preserving `rowspan`, `colspan`, `<th>`, and `<br>` lines."""
+    """Parse HTML `<table>` preserving `rowspan`, `colspan`, `<th>`, alignment, and `<br>` lines."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -278,9 +330,21 @@ class _HtmlTableGridParser(HTMLParser):
         self._cell_is_header = False
         self._cell_rowspan = 1
         self._cell_colspan = 1
+        self._cell_align: Optional[str] = None
         self._current_row: List[_ParsedCell] = []
         self._cell_lines: List[str] = []
         self._current_line_parts: List[str] = []
+
+    @staticmethod
+    def _parse_align(attr_map: Dict[str, Optional[str]]) -> Optional[str]:
+        raw = (attr_map.get("data-align") or attr_map.get("align") or "").strip().lower()
+        if raw in ("left", "center", "right"):
+            return raw
+        style = (attr_map.get("style") or "").lower()
+        m = re.search(r"text-align\s*:\s*(left|center|right)", style)
+        if m:
+            return m.group(1)
+        return None
 
     @staticmethod
     def _parse_span(raw: Optional[str]) -> int:
@@ -308,6 +372,7 @@ class _HtmlTableGridParser(HTMLParser):
             self._cell_is_header = t == "th"
             self._cell_rowspan = self._parse_span(attr_map.get("rowspan"))
             self._cell_colspan = self._parse_span(attr_map.get("colspan"))
+            self._cell_align = self._parse_align(attr_map)
             self._cell_lines = []
             self._current_line_parts = []
         elif t == "br" and self._in_cell:
@@ -326,6 +391,7 @@ class _HtmlTableGridParser(HTMLParser):
                     rowspan=self._cell_rowspan,
                     colspan=self._cell_colspan,
                     is_header=self._cell_is_header,
+                    align=self._cell_align,
                 )
             )
             self._in_cell = False
@@ -365,7 +431,7 @@ def html_table_to_ooxml(table_html: str) -> str:
     #   ("start", colspan, has_vmerge, lines, is_header)
     #   ("vmerge_cont", colspan, True, [], is_header)
     #   ("covered", 0, False, [], False)  -- horizontal continuation covered by gridSpan
-    slots: Dict[Tuple[int, int], Tuple[str, int, bool, List[str], bool]] = {}
+    slots: Dict[Tuple[int, int], Tuple[str, int, bool, List[str], bool, Optional[str]]] = {}
     num_rows = len(parser.rows)
     max_col = 0
 
@@ -383,11 +449,18 @@ def html_table_to_ooxml(table_html: str) -> str:
             for dr in range(rspan):
                 rr = r_idx + dr
                 if dr == 0:
-                    slots[(rr, c_idx)] = ("start", cspan, has_vmerge, cell.lines, cell.is_header)
+                    slots[(rr, c_idx)] = (
+                        "start",
+                        cspan,
+                        has_vmerge,
+                        cell.lines,
+                        cell.is_header,
+                        cell.align,
+                    )
                 else:
-                    slots[(rr, c_idx)] = ("vmerge_cont", cspan, True, [], cell.is_header)
+                    slots[(rr, c_idx)] = ("vmerge_cont", cspan, True, [], cell.is_header, None)
                 for dc in range(1, cspan):
-                    slots[(rr, c_idx + dc)] = ("covered", 0, False, [], False)
+                    slots[(rr, c_idx + dc)] = ("covered", 0, False, [], False, None)
 
             max_col = max(max_col, c_idx + cspan)
             c_idx += cspan
@@ -413,7 +486,7 @@ def html_table_to_ooxml(table_html: str) -> str:
                 c_idx += 1
                 continue
 
-            kind, cspan, has_vmerge, lines, is_header = slot
+            kind, cspan, has_vmerge, lines, is_header, cell_align = slot
             if kind == "covered":
                 c_idx += 1
                 continue
@@ -435,7 +508,7 @@ def html_table_to_ooxml(table_html: str) -> str:
                 content_xml = _w_paragraph("", compact=True)
             else:
                 content_xml = "".join(
-                    _w_paragraph(ln, bold=is_header, compact=True)
+                    _w_paragraph(ln, bold=is_header, compact=True, align=cell_align)
                     for ln in (lines or [""])
                 )
 
@@ -580,23 +653,66 @@ def write_docx_document(
             label = str(page.get("label") or f"Page {idx + 1}")
             body_parts.append(_w_paragraph(label, style="PageHeading"))
 
-        text = str(page.get("text") or "")
-        table_tokens = page.get("table_tokens")
-        markdown_source = bool(page.get("markdown_source", False))
+        layout_elements = page.get("layout_elements")
+        if isinstance(layout_elements, list) and layout_elements:
+            for elem in layout_elements:
+                if not isinstance(elem, dict):
+                    continue
+                etype = elem.get("type")
+                if etype == "table":
+                    tbl_xml = html_table_to_ooxml(str(elem.get("html") or ""))
+                    if tbl_xml:
+                        body_parts.append(tbl_xml)
+                        body_parts.append(_w_paragraph("", compact=True))
+                elif etype == "two_column":
+                    left_lns = [str(s) for s in (elem.get("left_lines") or [])]
+                    right_lns = [str(s) for s in (elem.get("right_lines") or [])]
+                    body_parts.append(_w_two_column_xml(left_lns, right_lns))
+                    body_parts.append(_w_paragraph("", compact=True))
+                else:
+                    txt = str(elem.get("text") or "")
+                    align = elem.get("align")
+                    hl = int(elem.get("heading_level") or 0)
+                    if hl == 1:
+                        body_parts.append(
+                            _w_paragraph(
+                                txt,
+                                style="SectionHeading",
+                                bold=True,
+                                align=align,
+                                font_size_hps=32,
+                            )
+                        )
+                    elif hl == 2:
+                        body_parts.append(
+                            _w_paragraph(
+                                txt,
+                                style="SectionHeading",
+                                bold=True,
+                                align=align,
+                                font_size_hps=26,
+                            )
+                        )
+                    else:
+                        body_parts.append(_w_paragraph(txt, align=align))
+        else:
+            text = str(page.get("text") or "")
+            table_tokens = page.get("table_tokens")
+            markdown_source = bool(page.get("markdown_source", False))
 
-        body_parts.extend(
-            _render_text_block_to_ooxml(
-                text,
-                table_tokens=table_tokens if isinstance(table_tokens, dict) else None,
-                markdown_source=markdown_source,
+            body_parts.extend(
+                _render_text_block_to_ooxml(
+                    text,
+                    table_tokens=table_tokens if isinstance(table_tokens, dict) else None,
+                    markdown_source=markdown_source,
+                )
             )
-        )
 
-        for table_html in page.get("table_htmls") or []:
-            tbl_xml = html_table_to_ooxml(str(table_html))
-            if tbl_xml:
-                body_parts.append(tbl_xml)
-                body_parts.append(_w_paragraph("", compact=True))
+            for table_html in page.get("table_htmls") or []:
+                tbl_xml = html_table_to_ooxml(str(table_html))
+                if tbl_xml:
+                    body_parts.append(tbl_xml)
+                    body_parts.append(_w_paragraph("", compact=True))
 
     if not body_parts:
         body_parts.append(_w_paragraph(""))

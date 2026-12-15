@@ -285,6 +285,29 @@ def extract_headers_footers(
                         continue
                     kept_lines.append(ln)
                 new_pr["text"] = "\n".join(kept_lines).strip()
+
+            # Keep structured digital-PDF layout_elements & layout_markdown in sync
+            if isinstance(new_pr.get("layout_elements"), list):
+                drop_set = Counter(t.strip() for t in removed_texts_order if t.strip())
+                filtered_elems: List[Dict[str, Any]] = []
+                for el in new_pr["layout_elements"]:
+                    if el.get("type") == "paragraph":
+                        et = str(el.get("text") or "").strip()
+                        if et and drop_set.get(et, 0) > 0:
+                            drop_set[et] -= 1
+                            continue
+                    filtered_elems.append(el)
+                new_pr["layout_elements"] = filtered_elems
+            if new_pr.get("layout_markdown"):
+                drop_md = Counter(t.strip() for t in removed_texts_order if t.strip())
+                kept_md_lines: List[str] = []
+                for ln in str(new_pr["layout_markdown"]).split("\n"):
+                    plain_ln = re.sub(r"<[^>]+>", "", ln).strip().lstrip("# ").strip()
+                    if plain_ln and drop_md.get(plain_ln, 0) > 0:
+                        drop_md[plain_ln] -= 1
+                        continue
+                    kept_md_lines.append(ln)
+                new_pr["layout_markdown"] = "\n".join(kept_md_lines).strip()
         cleaned_pages.append(new_pr)
 
     header_text = header_candidates.most_common(1)[0][0] if header_candidates else ""

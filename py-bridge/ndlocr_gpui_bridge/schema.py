@@ -78,6 +78,10 @@ _EXTRA_TRANSLATIONS = {
         "ja": "埋め込みテキスト抽出のみ（高速）",
         "en": "Embedded text only (fast)",
     },
+    "preserve_layout_label": {
+        "ja": "デジタルPDFのレイアウト・表を忠実に再現（右寄せ/中央寄せ/2カラム/罫線表）",
+        "en": "Preserve digital PDF layout & vector tables (alignment, 2-column, ruled tables)",
+    },
     "output_text_daisy_label": {
         "ja": "テキストDAISY（DAISY 3）",
         "en": "Text DAISY (DAISY 3)",
@@ -249,6 +253,7 @@ def build_settings_schema(
                             {"value": "text_only", "label": t["pdf_input_mode_text_only"]},
                         ],
                     },
+                    {"key": "preserve_layout", "type": "bool", "label": t["preserve_layout_label"]},
                     {"key": "pdf", "type": "bool", "label": t["output_pdf_label"]},
                     {
                         "key": "pdf_resolution",

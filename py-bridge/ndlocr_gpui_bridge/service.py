@@ -24,6 +24,7 @@ from .document_analyzer import analyze_document, normalize_writing_direction
 from .docx_writer import write_docx_document
 from .flet_stub import ensure_flet_stub
 from .header_footer import build_markdown_frontmatter, extract_headers_footers
+from .pdf_layout import build_digital_pdf_layout
 from .ruby_processor import (
     apply_ruby_to_page_result,
     normalize_ruby_mode,
@@ -226,6 +227,7 @@ class NdlOcrBackendService:
         cfg["strip_headers_footers"] = True
         cfg.setdefault("writing_direction", "auto")
         cfg.setdefault("ruby_mode", "ruby")
+        cfg.setdefault("preserve_layout", True)
         if self._table_feature is not None:
             cfg.update(self._table_feature.default_config())
         return cfg
@@ -655,6 +657,9 @@ class NdlOcrBackendService:
         return None
 
     def _build_result_markdown(self, page_result: Dict[str, Any], table_fragments: List[Dict[str, Any]]) -> str:
+        layout_md = page_result.get("layout_markdown")
+        if layout_md and not table_fragments:
+            return unescape_ruby_markdown(str(layout_md))
         rendered = self._ocr.build_markdown_text_from_xml(
             str(page_result.get("page_xml", "")),
             table_markdowns=table_fragments,
@@ -727,6 +732,15 @@ class NdlOcrBackendService:
                 "text": structured_text,
                 "table_tokens": table_tokens,
                 "markdown_source": True,
+            }
+
+        layout_elements = page_result.get("layout_elements")
+        if isinstance(layout_elements, list) and layout_elements and not valid_tables:
+            return {
+                "label": label,
+                "text": str(page_result.get("text") or ""),
+                "layout_elements": layout_elements,
+                "markdown_source": False,
             }
 
         docx_text = str(page_result.get("markdown_text") or page_result.get("text") or "")
@@ -1242,10 +1256,23 @@ class NdlOcrBackendService:
                     )
 
                     page_obj = pdf_doc[page_index]
+                    layout_info = None
                     try:
                         analysis = analyze_pdf_page(
                             page_obj, page_index, pdf_mode=pdf_mode
                         )
+                        if (
+                            cfg.get("preserve_layout", True)
+                            and analysis.strategy in ("embedded_text", "hybrid")
+                        ):
+                            try:
+                                layout_info = build_digital_pdf_layout(
+                                    page_obj,
+                                    analysis,
+                                    writing_direction=effective_direction,
+                                )
+                            except Exception:
+                                layout_info = None
                     finally:
                         page_obj.close()
 
@@ -1266,6 +1293,13 @@ class NdlOcrBackendService:
                             writing_direction=effective_direction,
                             text_transform=text_transform,
                         )
+                        if layout_info is not None:
+                            page_result["layout_elements"] = layout_info["elements"]
+                            page_result["layout_markdown"] = layout_info["markdown"]
+                            page_result["markdown_text"] = layout_info["markdown"]
+                            page_result["markdown"] = layout_info["markdown"]
+                            if layout_info.get("plain_text"):
+                                page_result["text"] = layout_info["plain_text"]
                     elif analysis.strategy == "hybrid":
                         self._ensure_models_for_ocr(auto_load_models=auto_load_models)
                         rendered_img = self._render_pdf_page_from_doc(
@@ -1346,6 +1380,30 @@ class NdlOcrBackendService:
                             np_mod=self._np,
                             text_transform=text_transform,
                         )
+                        if layout_info is not None:
+                            hyb_elems = list(layout_info["elements"])
+                            hyb_md = str(layout_info["markdown"])
+                            # Append any newly OCR'd image-region lines (e.g. DocuSign seal text)
+                            extra_ocr = [
+                                str(ln.get("text") or "").strip()
+                                for ln in (page_result.get("json_lines") or [])
+                                if ln.get("source") == "ocr" and str(ln.get("text") or "").strip()
+                            ]
+                            if extra_ocr:
+                                for ex in extra_ocr:
+                                    hyb_elems.append(
+                                        {
+                                            "type": "paragraph",
+                                            "text": ex,
+                                            "align": "left",
+                                            "heading_level": 0,
+                                        }
+                                    )
+                                hyb_md = (hyb_md + "\n\n" + "\n".join(extra_ocr)).strip()
+                            page_result["layout_elements"] = hyb_elems
+                            page_result["layout_markdown"] = hyb_md
+                            page_result["markdown_text"] = hyb_md
+                            page_result["markdown"] = hyb_md
                     else:
                         self._ensure_models_for_ocr(auto_load_models=auto_load_models)
                         rendered_img = self._render_pdf_page_from_doc(
