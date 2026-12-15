@@ -360,15 +360,18 @@ class TestBridgeComprehensive(unittest.TestCase):
                 )
                 self.assertNotIn("error", msg)
                 self.assertEqual(msg["result"]["completed"], 2)
-                # Multi-page PDF automatically writes into <out_dir>/<pdf_stem>/ with merged files
+                # Multi-page PDF automatically writes final merged files to <out_dir>/<pdf_stem>/
+                # and per-page intermediate outputs into <out_dir>/<pdf_stem>/pages/
                 sub_dir = out_dir / "multi"
+                pages_dir = sub_dir / "pages"
                 self.assertEqual(Path(msg["result"]["effective_output_dir"]), sub_dir)
                 self.assertTrue((sub_dir / "multi_text.pdf").is_file())
                 self.assertTrue((sub_dir / "multi.txt").is_file())
                 self.assertTrue((sub_dir / "multi.md").is_file())
                 self.assertTrue((sub_dir / "multi.docx").is_file())
-                self.assertTrue((sub_dir / "multi_00001.txt").is_file())
-                self.assertTrue((sub_dir / "multi_00002.txt").is_file())
+                self.assertFalse((sub_dir / "multi_00001.txt").exists())
+                self.assertTrue((pages_dir / "multi_00001.txt").is_file())
+                self.assertTrue((pages_dir / "multi_00002.txt").is_file())
                 self.assertEqual(
                     (data_dir / "userconf.yaml").read_text(encoding="utf-8"),
                     before_yaml,

@@ -680,11 +680,18 @@ class StreamingPdfOutputWriter:
     processing multi-page PDFs from page 1 to the final page.
     """
 
-    def __init__(self, output_dir: str | Path, output_stem: str) -> None:
+    def __init__(
+        self,
+        output_dir: str | Path,
+        output_stem: str,
+        *,
+        staging_parent: Optional[str | Path] = None,
+    ) -> None:
         self.output_dir = Path(output_dir)
         self.output_stem = output_stem
+        stage_base = Path(staging_parent) if staging_parent is not None else self.output_dir
         self.staging_dir = (
-            self.output_dir / f".ndlocr_tmp_{output_stem}_{os.getpid()}_{uuid4().hex[:6]}"
+            stage_base / f".ndlocr_tmp_{output_stem}_{os.getpid()}_{uuid4().hex[:6]}"
         )
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         self.txt_tmp_path = self.staging_dir / "pages.txt"
@@ -761,10 +768,19 @@ class StreamingPdfOutputWriter:
         write_json: bool,
         pdf_path: str,
         render_dpi: float,
+        details_dir: Optional[str | Path] = None,
     ) -> Dict[str, Path]:
-        """Atomically materialize final combined outputs from the sequential temp files."""
+        """Atomically materialize final combined outputs from the sequential temp files.
+
+        Merged human-readable files (.txt, .md) are written to `self.output_dir`.
+        Structured/technical files (.xml, .json) are written to `details_dir` (when provided)
+        so the top-level job directory stays focused on final merged deliverables.
+        """
         self._close_handles()
         written: Dict[str, Path] = {}
+        meta_dir = Path(details_dir) if details_dir is not None else self.output_dir
+        if write_xml or write_json:
+            meta_dir.mkdir(parents=True, exist_ok=True)
 
         if write_txt:
             target = self.output_dir / f"{self.output_stem}.txt"
@@ -777,7 +793,7 @@ class StreamingPdfOutputWriter:
             written["markdown"] = target
 
         if write_xml:
-            target = self.output_dir / f"{self.output_stem}.xml"
+            target = meta_dir / f"{self.output_stem}.xml"
             xml_stage = self.staging_dir / "final.xml"
             with xml_stage.open("w", encoding="utf-8") as out_f:
                 out_f.write("<OCRDATASET>\n")
@@ -788,7 +804,7 @@ class StreamingPdfOutputWriter:
             written["xml"] = target
 
         if write_json:
-            target = self.output_dir / f"{self.output_stem}.json"
+            target = meta_dir / f"{self.output_stem}.json"
             all_json_contents: List[Any] = []
             page_infos: List[Dict[str, Any]] = []
             page_strategies: List[str] = []

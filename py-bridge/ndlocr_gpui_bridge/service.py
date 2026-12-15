@@ -849,7 +849,11 @@ class NdlOcrBackendService:
         if total_pages == 0:
             raise ValueError("No input images or PDFs selected.")
 
-        # Automatically organize multi-page outputs into a subfolder named after the source PDF/folder.
+        # Automatically organize multi-page outputs into:
+        #   <output_dir>/<original_name>/        -> final merged outputs (.docx, .md, .txt, _text.pdf, etc.)
+        #   <output_dir>/<original_name>/pages/  -> per-page intermediate outputs, viz images, JSON/XML/TEI
+        # Single-page inputs keep the original flat layout directly in <output_dir>/.
+        details_dir = outputpath
         if total_pages > 1:
             subfolder_name: Optional[str] = None
             if len(pdf_page_plans) == 1 and not self._standalone_image_paths:
@@ -861,6 +865,8 @@ class NdlOcrBackendService:
             if subfolder_name:
                 outputpath = os.path.join(outputpath, subfolder_name)
                 os.makedirs(outputpath, exist_ok=True)
+                details_dir = os.path.join(outputpath, "pages")
+                os.makedirs(details_dir, exist_ok=True)
 
         completed = 0
         cancelled = False
@@ -875,7 +881,11 @@ class NdlOcrBackendService:
             pdf_path_obj = Path(pdf_path)
             output_stem = pdf_path_obj.stem
             pdf_doc = self._open_pdf_document(str(pdf_path_obj))
-            stream_writer = StreamingPdfOutputWriter(outputpath, output_stem)
+            stream_writer = StreamingPdfOutputWriter(
+                outputpath,
+                output_stem,
+                staging_parent=details_dir,
+            )
             page_results: List[Dict[str, Any]] = []
             html_pages: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
             pdf_completed = True
@@ -968,7 +978,7 @@ class NdlOcrBackendService:
                             )
                         if page_tables:
                             self._table_feature.write_html_files(
-                                pdf_path_obj.name, page_tables, outputpath, output_stem
+                                pdf_path_obj.name, page_tables, details_dir, output_stem
                             )
                         page_result = merge_hybrid_page_result(
                             analysis,
@@ -1009,7 +1019,7 @@ class NdlOcrBackendService:
                             for item in page_tables:
                                 item["page_index"] = page_index
                             self._table_feature.write_html_files(
-                                pdf_path_obj.name, page_tables, outputpath, output_stem
+                                pdf_path_obj.name, page_tables, details_dir, output_stem
                             )
 
                     strategy = str(page_result.get("strategy", "full_ocr"))
@@ -1039,13 +1049,13 @@ class NdlOcrBackendService:
                     )
 
                     if cfg.get("html", False) and separate_pages:
-                        Path(outputpath, f"{output_stem}_{page_index + 1:05}.html").write_text(
+                        Path(details_dir, f"{output_stem}_{page_index + 1:05}.html").write_text(
                             self._build_output_html(page_name, [(page_result, page_tables)]),
                             encoding="utf-8",
                         )
 
                     page_json_obj = write_pdf_page_outputs(
-                        outputpath,
+                        details_dir,
                         output_stem,
                         page_index,
                         page_result,
@@ -1068,7 +1078,7 @@ class NdlOcrBackendService:
                         else ""
                     )
                     if cfg.get("visualize", True) and rendered_img is not None and self._detector is not None:
-                        viz_path = os.path.join(outputpath, f"viz_{page_name}")
+                        viz_path = os.path.join(details_dir, f"viz_{page_name}")
                         self._detector.drawxml_detections(
                             npimg=rendered_img,
                             xmlstr="<OCRDATASET>\n" + page_result["page_xml"] + "\n</OCRDATASET>",
@@ -1114,7 +1124,7 @@ class NdlOcrBackendService:
                 break
 
             # Atomically finalize combined outputs from sequential temporary files.
-            # Always write merged .txt / .md / .docx for multi-page PDFs regardless of pdf_page_output.
+            # Merged .txt / .md / .docx live in `outputpath`; JSON / XML / per-page details live in `details_dir`.
             stream_writer.finalize(
                 write_txt=bool(cfg.get("txt", True)),
                 write_markdown=bool(cfg.get("markdown", False)),
@@ -1122,6 +1132,7 @@ class NdlOcrBackendService:
                 write_json=bool(cfg.get("json", True)) and not separate_pages,
                 pdf_path=str(pdf_path_obj),
                 render_dpi=render_dpi,
+                details_dir=details_dir,
             )
 
             if cfg.get("docx", False):
@@ -1230,7 +1241,7 @@ class NdlOcrBackendService:
                     )
                     if page_tables:
                         self._table_feature.write_html_files(
-                            imgname, page_tables, outputpath, output_stem
+                            imgname, page_tables, details_dir, output_stem
                         )
 
                 allxmlstr = "<OCRDATASET>\n" + page_result["page_xml"] + "\n</OCRDATASET>"
@@ -1250,12 +1261,16 @@ class NdlOcrBackendService:
                 all_json_list.append(alljsonobj)
                 tei_json_list.append(alljsonobj)
 
+                # For multi-image batches, individual page outputs go into `details_dir` (`pages/`),
+                # while final merged outputs go into `outputpath`. For single-image jobs, both are the same dir.
+                per_img_dir = details_dir if total_pages > 1 else outputpath
+
                 if cfg.get("xml", True):
-                    Path(outputpath, f"{output_stem}.xml").write_text(allxmlstr, encoding="utf-8")
+                    Path(per_img_dir, f"{output_stem}.xml").write_text(allxmlstr, encoding="utf-8")
 
                 preview_img_path = inputpath
                 if cfg.get("visualize", True):
-                    viz_path = os.path.join(outputpath, "viz_" + imgname)
+                    viz_path = os.path.join(per_img_dir, "viz_" + imgname)
                     if viz_path.lower().endswith(".jp2"):
                         viz_path = viz_path[:-4] + ".jpg"
                     self._detector.drawxml_detections(
@@ -1268,17 +1283,17 @@ class NdlOcrBackendService:
                         preview_img_path = viz_path
 
                 if cfg.get("json", True):
-                    Path(outputpath, f"{output_stem}.json").write_text(
+                    Path(per_img_dir, f"{output_stem}.json").write_text(
                         json.dumps(alljsonobj, ensure_ascii=False, indent=2),
                         encoding="utf-8",
                     )
                 if cfg.get("txt", True):
-                    Path(outputpath, f"{output_stem}.txt").write_text(
+                    Path(per_img_dir, f"{output_stem}.txt").write_text(
                         page_result["text"], encoding="utf-8"
                     )
                 output_md = self._build_output_markdown(page_result, page_tables)
                 if cfg.get("markdown", False):
-                    Path(outputpath, f"{output_stem}.md").write_text(
+                    Path(per_img_dir, f"{output_stem}.md").write_text(
                         output_md,
                         encoding="utf-8",
                     )
@@ -1312,12 +1327,12 @@ class NdlOcrBackendService:
                     }
                 )
                 if cfg.get("html", False):
-                    Path(outputpath, f"{output_stem}.html").write_text(
+                    Path(per_img_dir, f"{output_stem}.html").write_text(
                         self._build_output_html(imgname, [(page_result, page_tables)]),
                         encoding="utf-8",
                     )
                 if cfg.get("pdf", False):
-                    pdf_outpath = os.path.join(outputpath, f"{output_stem}.pdf")
+                    pdf_outpath = os.path.join(per_img_dir, f"{output_stem}.pdf")
                     self._create_image_pdf(
                         pdf_outpath,
                         img,
@@ -1403,7 +1418,7 @@ class NdlOcrBackendService:
                 else tei_json_list[0]["imginfo"]["img_name"]
             )
             tei_path = os.path.join(
-                outputpath, os.path.splitext(os.path.basename(tei_base))[0] + "_tei.xml"
+                details_dir, os.path.splitext(os.path.basename(tei_base))[0] + "_tei.xml"
             )
             with open(tei_path, "wb") as wf:
                 wf.write(self._convert_tei(tei_json_list))
@@ -1449,6 +1464,14 @@ class NdlOcrBackendService:
                     os.remove(p)
                 except OSError:
                     pass
+
+        # Remove empty pages/ subfolder if no intermediate files were written
+        if details_dir != outputpath:
+            try:
+                if os.path.isdir(details_dir) and not os.listdir(details_dir):
+                    os.rmdir(details_dir)
+            except OSError:
+                pass
 
         self._cancel_event.clear()
         return {

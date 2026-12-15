@@ -104,8 +104,11 @@ class TestPdfPipeline(unittest.TestCase):
                     {"embedded_text": 3, "hybrid": 0, "full_ocr": 0},
                 )
 
-                # Multi-page PDF automatically creates subfolder <out_dir>/<stem>/
+                # Multi-page PDF automatically creates:
+                #   <out_dir>/<stem>/        -> final merged outputs (.txt, .md, .docx)
+                #   <out_dir>/<stem>/pages/  -> structured/intermediate files (.json, .xml, per-page files)
                 eff_dir = out_dir / "word_export"
+                pages_dir = eff_dir / "pages"
                 self.assertEqual(Path(res["effective_output_dir"]), eff_dir)
                 combined_txt = (eff_dir / "word_export.txt").read_text(encoding="utf-8")
                 self.assertIn("Document Title Page 1", combined_txt)
@@ -120,14 +123,17 @@ class TestPdfPipeline(unittest.TestCase):
                     combined_txt.index("Document Title Page 3"),
                 )
 
-                combined_json = json.loads((eff_dir / "word_export.json").read_text(encoding="utf-8"))
+                # Intermediate/technical files live in pages/, NOT mixed into top-level eff_dir
+                self.assertFalse((eff_dir / "word_export.json").exists())
+                self.assertFalse((eff_dir / "word_export.xml").exists())
+                combined_json = json.loads((pages_dir / "word_export.json").read_text(encoding="utf-8"))
                 self.assertEqual(combined_json["pdfinfo"]["page_count"], 3)
                 self.assertEqual(
                     combined_json["pdfinfo"]["strategy_counts"],
                     {"embedded_text": 3, "hybrid": 0, "full_ocr": 0},
                 )
                 self.assertTrue((eff_dir / "word_export.md").is_file())
-                self.assertTrue((eff_dir / "word_export.xml").is_file())
+                self.assertTrue((pages_dir / "word_export.xml").is_file())
                 docx_path = eff_dir / "word_export.docx"
                 self.assertTrue(docx_path.is_file())
                 with zipfile.ZipFile(docx_path, "r") as zf:
@@ -138,8 +144,8 @@ class TestPdfPipeline(unittest.TestCase):
                     self.assertEqual(doc_xml.count('w:type="page"'), 2)
 
                 # Ensure temporary streaming folder was completely cleaned up
-                leftovers = list(eff_dir.glob(".ndlocr_tmp_*"))
-                self.assertEqual(leftovers, [])
+                self.assertEqual(list(eff_dir.glob(".ndlocr_tmp_*")), [])
+                self.assertEqual(list(pages_dir.glob(".ndlocr_tmp_*")), [])
 
                 # Page subset selection ("1,3") -> 2 pages -> subfolder word_export
                 sub_out = root / "out_subset"
@@ -450,11 +456,16 @@ class TestPdfPipeline(unittest.TestCase):
                         },
                     )
                 eff_dir = out_dir / "スキャン束"
+                pages_dir = eff_dir / "pages"
                 self.assertEqual(Path(res["effective_output_dir"]), eff_dir)
+                # Final merged files live in eff_dir; per-image outputs live in eff_dir/pages/
                 merged_txt = (eff_dir / "スキャン束.txt").read_text(encoding="utf-8")
                 self.assertIn("OCR_OF_p01.png", merged_txt)
                 self.assertIn("OCR_OF_p02.png", merged_txt)
                 self.assertTrue((eff_dir / "スキャン束.md").is_file())
+                self.assertFalse((eff_dir / "p01.txt").exists())
+                self.assertTrue((pages_dir / "p01.txt").is_file())
+                self.assertTrue((pages_dir / "p02.txt").is_file())
                 docx_path = eff_dir / "スキャン束.docx"
                 self.assertTrue(docx_path.is_file())
                 with zipfile.ZipFile(docx_path, "r") as zf:
