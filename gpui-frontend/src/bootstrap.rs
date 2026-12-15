@@ -1,6 +1,6 @@
 use crate::venv::{
-    candidate_venv_pythons, legacy_user_app_support_dirs, resolve_app_base_dir,
-    resolve_bundle_resources_dir, user_app_support_dir,
+    candidate_venv_pythons, installed_py_bridge_version, legacy_user_app_support_dirs,
+    resolve_app_base_dir, resolve_bundle_resources_dir, user_app_support_dir,
 };
 use std::env;
 use std::fs;
@@ -449,6 +449,7 @@ pub(crate) fn install_py_bridge_from_source(
     cmd_bridge
         .arg("pip")
         .arg("install")
+        .arg("--reinstall")
         .arg("--python")
         .arg(venv_python)
         .arg("--no-deps")
@@ -464,6 +465,74 @@ pub(crate) fn install_py_bridge_from_source(
     );
     let _ = fs::remove_dir_all(&staged_dir);
     install_res
+}
+
+/// Synchronize `ndlocr-gpui-bridge` in an existing `venv` when its installed version differs
+/// from `expected_version` (e.g. after upgrading the `.app`/`.exe` while keeping an existing `venv`).
+/// Returns `Ok(true)` if an upgrade/reinstall was performed, or `Ok(false)` if already up to date.
+pub(crate) fn sync_py_bridge_if_outdated(
+    uv: &Path,
+    venv_python: &Path,
+    bridge_src: &Path,
+    staging_root: &Path,
+    expected_version: &str,
+    progress_tx: Option<&mpsc::Sender<BootstrapProgress>>,
+) -> Result<bool, String> {
+    if installed_py_bridge_version(venv_python).as_deref() == Some(expected_version) {
+        return Ok(false);
+    }
+    let venv_dir = venv_python
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(venv_python);
+    let (dummy_tx, _dummy_rx) = mpsc::channel();
+    let tx = progress_tx.unwrap_or(&dummy_tx);
+    let _ = tx.send(BootstrapProgress {
+        step_index: 4,
+        total_steps: BOOTSTRAP_STEPS.len(),
+        ratio: 0.90,
+        message: format!(
+            "GUI ブリッジを v{} に更新中… / Updating GUI bridge to v{}…",
+            expected_version, expected_version
+        ),
+        log_line: Some(format!("Syncing py-bridge from {}", bridge_src.display())),
+        target_venv: venv_dir.to_path_buf(),
+    });
+    install_py_bridge_from_source(uv, venv_python, bridge_src, staging_root, venv_dir, tx)?;
+    Ok(true)
+}
+
+/// Check if an existing `venv` has an outdated `ndlocr_gpui_bridge` compared to the running
+/// binary (`CARGO_PKG_VERSION`), and if so, reinstall the bundled `py-bridge` via writable staging.
+pub fn ensure_py_bridge_synced(
+    venv_python: &Path,
+    progress_tx: Option<&mpsc::Sender<BootstrapProgress>>,
+) -> Result<bool, String> {
+    let expected = env!("CARGO_PKG_VERSION");
+    if installed_py_bridge_version(venv_python).as_deref() == Some(expected) {
+        return Ok(false);
+    }
+    let exe_path = env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+    let Some(bridge_src) = find_py_bridge_source(&exe_path) else {
+        // Dev/custom environments without bundled py-bridge source: keep existing install.
+        return Ok(false);
+    };
+    let venv_dir = venv_python
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(venv_python);
+    let (dummy_tx, _dummy_rx) = mpsc::channel();
+    let tx = progress_tx.unwrap_or(&dummy_tx);
+    let uv = ensure_uv(venv_dir, tx)?;
+    let staging_root = user_app_support_dir().join("tmp");
+    sync_py_bridge_if_outdated(
+        &uv,
+        venv_python,
+        &bridge_src,
+        &staging_root,
+        expected,
+        progress_tx,
+    )
 }
 
 /// Run the full zero-CLI bootstrap flow synchronously on a worker thread,
@@ -827,5 +896,145 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
 
         result.expect("py-bridge install from read-only source must succeed");
+    }
+
+    #[test]
+    fn syncs_outdated_py_bridge_version_in_existing_venv() {
+        // Regression test: upgrading .app/.exe while keeping an existing venv that still has an
+        // older ndlocr-gpui-bridge installed MUST automatically refresh py-bridge to match CARGO_PKG_VERSION.
+        let Some(uv) = find_existing_uv() else {
+            return;
+        };
+        let repo_bridge = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root")
+            .join("py-bridge");
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = env::temp_dir().join(format!(
+            "ndlocr_sync_bridge_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let old_bridge = root.join("old_py_bridge");
+        let ro_new_bridge = root.join("ro_new_py_bridge");
+        let venv_dir = root.join("existing_venv");
+        let staging_root = root.join("tmp");
+
+        // Build an outdated v0.1.0 bridge package fixture
+        fs::create_dir_all(old_bridge.join("ndlocr_gpui_bridge")).expect("mkdir old bridge");
+        fs::write(
+            old_bridge.join("pyproject.toml"),
+            r#"[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ndlocr-gpui-bridge"
+version = "0.1.0"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ndlocr_gpui_bridge*"]
+"#,
+        )
+        .expect("write old pyproject");
+        fs::write(
+            old_bridge.join("ndlocr_gpui_bridge").join("__init__.py"),
+            "__version__ = '0.1.0'\n",
+        )
+        .expect("write old __init__.py");
+
+        copy_dir_recursive_writable(&repo_bridge, &ro_new_bridge).expect("copy new bridge");
+        set_tree_readonly(&ro_new_bridge, true);
+
+        let result = (|| -> Result<(), String> {
+            let status = Command::new(&uv)
+                .args(["venv", "--python", "3.12", "--clear"])
+                .arg(&venv_dir)
+                .status()
+                .map_err(|e| format!("failed to run uv venv: {}", e))?;
+            if !status.success() {
+                return Err(format!("uv venv failed with {:?}", status.code()));
+            }
+            let venv_python = candidate_venv_pythons(&venv_dir)
+                .into_iter()
+                .find(|p| p.is_file())
+                .ok_or_else(|| "venv python not found".to_string())?;
+
+            // Install outdated 0.1.0 bridge into the existing venv
+            let old_status = Command::new(&uv)
+                .args(["pip", "install", "--python"])
+                .arg(&venv_python)
+                .arg("--no-deps")
+                .arg(&old_bridge)
+                .status()
+                .map_err(|e| format!("failed to install old bridge: {}", e))?;
+            if !old_status.success() {
+                return Err("failed to install old 0.1.0 bridge".into());
+            }
+            assert_eq!(
+                installed_py_bridge_version(&venv_python).as_deref(),
+                Some("0.1.0")
+            );
+
+            // Sync against read-only new bridge -> must upgrade to CARGO_PKG_VERSION
+            let expected = env!("CARGO_PKG_VERSION");
+            let synced = sync_py_bridge_if_outdated(
+                &uv,
+                &venv_python,
+                &ro_new_bridge,
+                &staging_root,
+                expected,
+                None,
+            )?;
+            if !synced {
+                return Err("Expected sync_py_bridge_if_outdated to return true on version mismatch".into());
+            }
+            let after_ver = installed_py_bridge_version(&venv_python);
+            if after_ver.as_deref() != Some(expected) {
+                return Err(format!(
+                    "Expected upgraded version {}, got {:?}",
+                    expected, after_ver
+                ));
+            }
+
+            // Calling sync again must be a fast no-op (returns false)
+            let synced_again = sync_py_bridge_if_outdated(
+                &uv,
+                &venv_python,
+                &ro_new_bridge,
+                &staging_root,
+                expected,
+                None,
+            )?;
+            if synced_again {
+                return Err("Expected second sync call to return false when already up to date".into());
+            }
+
+            // Verify updated label override & docx_writer module are present in upgraded venv
+            let check = Command::new(&venv_python)
+                .args([
+                    "-c",
+                    "from ndlocr_gpui_bridge import docx_writer, schema; assert schema._OVERRIDE_TRANSLATIONS['main_file_upload_btn']['ja'] == '画像またはPDFを選択する'; print('ok')",
+                ])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !check.status.success() {
+                return Err(format!(
+                    "Upgraded bridge verification failed: {}",
+                    String::from_utf8_lossy(&check.stderr)
+                ));
+            }
+            Ok(())
+        })();
+
+        set_tree_readonly(&ro_new_bridge, false);
+        let _ = fs::remove_dir_all(&root);
+        result.expect("outdated py-bridge in existing venv must auto-sync");
     }
 }

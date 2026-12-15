@@ -1,5 +1,7 @@
 use crate::backend::BackendClient;
-use crate::bootstrap::{BOOTSTRAP_STEPS, BootstrapProgress, run_auto_bootstrap};
+use crate::bootstrap::{
+    BOOTSTRAP_STEPS, BootstrapProgress, ensure_py_bridge_synced, run_auto_bootstrap,
+};
 use crate::capture::{CaptureRect, capture_fullscreen, crop_captured_image};
 use crate::protocol::{
     BackendEvent, Capabilities, CaptureOcrResult, CropOcrResult, InitializeResult, LocaleOption,
@@ -301,13 +303,50 @@ impl AppView {
         self.bootstrap_error = None;
         match venv::resolve_python() {
             Ok(r) => {
-                self.bootstrap_active = false;
-                self.connect_with_python(r.python_path, window);
+                // If an existing venv has an older py-bridge installed (e.g. after app upgrade),
+                // sync the bundled py-bridge asynchronously with progress feedback before connecting.
+                if venv::installed_py_bridge_version(&r.python_path).as_deref()
+                    != Some(CURRENT_GUI_VERSION)
+                {
+                    self.start_bridge_sync(r.python_path);
+                } else {
+                    self.bootstrap_active = false;
+                    self.connect_with_python(r.python_path, window);
+                }
             }
             Err(_) => {
                 self.start_bootstrap();
             }
         }
+    }
+
+    fn start_bridge_sync(&mut self, python_path: PathBuf) {
+        self.bootstrap_active = true;
+        self.bootstrap_error = None;
+        self.bootstrap_step = 4;
+        self.bootstrap_ratio = 0.85;
+        self.bootstrap_message = format!(
+            "GUI ブリッジを v{} に更新中… / Updating GUI bridge to v{}…",
+            CURRENT_GUI_VERSION, CURRENT_GUI_VERSION
+        );
+        self.bootstrap_logs.clear();
+
+        let ui_tx = self.ui_tx.clone();
+        let (prog_tx, prog_rx) = mpsc::channel::<BootstrapProgress>();
+
+        let forward_tx = ui_tx.clone();
+        thread::spawn(move || {
+            for p in prog_rx {
+                if forward_tx.send(UiMessage::BootstrapProgress(p)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        thread::spawn(move || {
+            let res = ensure_py_bridge_synced(&python_path, Some(&prog_tx)).map(|_| python_path);
+            let _ = ui_tx.send(UiMessage::BootstrapFinished(res));
+        });
     }
 
     fn start_bootstrap(&mut self) {

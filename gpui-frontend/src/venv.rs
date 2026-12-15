@@ -130,6 +130,33 @@ pub fn is_python_environment_ready(python_path: &Path) -> bool {
     cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
+/// Return the installed `ndlocr_gpui_bridge.__version__` inside `python_path`, if importable.
+pub fn installed_py_bridge_version(python_path: &Path) -> Option<String> {
+    if !python_path.is_file() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(python_path);
+    cmd.args([
+        "-c",
+        "import ndlocr_gpui_bridge; print(getattr(ndlocr_gpui_bridge, '__version__', ''))",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if ver.is_empty() {
+        None
+    } else {
+        Some(ver)
+    }
+}
+
 /// Locate a ready Python interpreter in priority order:
 /// 1. `NDLOCR_PYTHON` environment variable
 /// 2. Sibling `venv/` next to executable or `.app` bundle

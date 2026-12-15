@@ -41,6 +41,7 @@ impl McpServer {
             return Ok(Arc::clone(client));
         }
         let resolved = venv::resolve_python()?;
+        let _ = crate::bootstrap::ensure_py_bridge_synced(&resolved.python_path, None);
         let (client, _events) = BackendClient::spawn(&resolved.python_path, &self.cli_args)?;
         let init = client.initialize(&self.cli_args)?;
         self.capabilities = init.capabilities.clone();
