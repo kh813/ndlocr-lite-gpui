@@ -32,10 +32,11 @@
    - [提供ツール全 9 種とパラメーター詳細](#提供ツール全-9-種とパラメーター詳細)
    - [AI エージェントからの活用例](#ai-エージェントからの活用例)
 5. [アップデート手順](#アップデート手順)
-6. [仕組み（アーキテクチャ）・本家との違い・サポート OS](#仕組みアーキテクチャ本家との違いサポート-os)
-7. [データ保存先・トラブルシューティング](#データ保存先トラブルシューティング)
-8. [開発者向けビルド & テスト](#開発者向けビルド--テスト)
-9. [ライセンス](#ライセンス)
+6. [アンインストール手順（完全削除）](#アンインストール手順完全削除)
+7. [仕組み（アーキテクチャ）・本家との違い・サポート OS](#仕組みアーキテクチャ本家との違いサポート-os)
+8. [データ保存先・トラブルシューティング](#データ保存先トラブルシューティング)
+9. [開発者向けビルド & テスト](#開発者向けビルド--テスト)
+10. [ライセンス](#ライセンス)
 
 ---
 
@@ -371,6 +372,55 @@ Claude Code や Gemini CLI にそのまま日本語で指示するだけで、�
 ### 手動で入れ替える場合
 
 [Releases](https://github.com/kh813/ndlocr-lite-gpui/releases) から最新版をダウンロードして既存アプリを上書きしてください。初回起動時に既存の `venv` はそのまま再利用され、`py-bridge` だけが自動で最新バージョンへ同期されます。
+
+---
+
+## アンインストール手順（完全削除）
+
+本アプリはシステム領域やレジストリを変更しないため、アプリ本体と関連フォルダを削除するだけで完全にアンインストールできます。
+
+### macOS
+
+1. **アプリ本体を削除**: `/Applications/ndlocr-lite-alt.app`（または `~/Applications/ndlocr-lite-alt.app`）をゴミ箱へ移動します。
+2. **仮想環境・キャッシュ等を削除**（ターミナルで一括削除する場合）:
+   ```bash
+   # アプリ専用の仮想環境・uv・一時ファイル（必須）
+   rm -rf ~/.ndlocr-lite-alt
+
+   # 旧バージョン（v0.1.x）を使用していた場合のみ存在するフォルダ
+   rm -rf ~/Library/Application\ Support/ndlocr-lite-gpui
+
+   # 設定ファイル（本家 ndlocr-lite と共有。本家を併用している場合は削除しないでください）
+   rm -rf ~/Library/Application\ Support/ndlocr-lite
+   rm -rf ~/.cache/ndlocr-lite
+   ```
+   - ※ アプリと同じフォルダに `venv` がある場合は、その `venv` フォルダもあわせて削除してください。
+
+### Windows
+
+1. **アプリ本体を削除**: 展開したフォルダごと削除します（例: `C:\Apps\ndlocr-lite-alt\`。フォルダ内の `venv\` や ONNX モデルもまとめて削除されます）。
+2. **ユーザーフォルダ内の関連データを削除**（PowerShell で一括削除する場合）:
+   ```powershell
+   # 書き込み不可フォルダ起動時に作成されるフォールバック仮想環境・一時ファイル
+   Remove-Item -Recurse -Force "$env:USERPROFILE\.ndlocr-lite-alt" -ErrorAction SilentlyContinue
+
+   # 旧バージョン（v0.1.x）を使用していた場合のみ存在するフォルダ
+   Remove-Item -Recurse -Force "$env:LOCALAPPDATA\ndlocr-lite-gpui" -ErrorAction SilentlyContinue
+
+   # 設定ファイル（本家 ndlocr-lite と共有。本家を併用している場合は削除しないでください）
+   Remove-Item -Recurse -Force "$env:APPDATA\ndlocr-lite" -ErrorAction SilentlyContinue
+   ```
+
+### MCP サーバーの登録を解除する場合（登録していた方のみ）
+
+```bash
+# Claude Code
+claude mcp remove ndlocr-lite-alt
+
+# Gemini CLI
+gemini mcp remove ndlocr-lite-alt
+```
+> Claude Desktop / Cursor / Antigravity 等の JSON 設定ファイルへ手動追記していた場合は、`"mcpServers"` 内の `"ndlocr-lite-alt"` エントリを削除してください。
 
 ---
 
