@@ -204,6 +204,10 @@
   - **`表構造`（`table_structure`、既定 ON）**:
     - 登記簿（履歴事項全部証明書）・申請書・帳票などのスキャン画像で、**縦・横の実線罫線グリッドを OpenCV で直接抽出** して `rowspan` / `colspan`（長い複数行結合セルや右列内の横仕切り線）を忠実に Word の表・Markdown 表へ復元します（履歴事項の **抹消下線** は縦罫線に接続しないため表境界と誤認せず保護されます）。罫線のない一般の表は本家の `TableCenterNet` で解析します。
 
+> **自動ノイズ除去（設定不要・既定で有効）**:
+> - **擬似区切り線・破線・下線の誤認識除去**: 登記簿の枠内にある `ーーーーーーーー` や破線・抹消下線を OCR が意味不明な文字列（`TO TO TO...` 等）に誤認識しないよう、行画像の縦ストローク厚み・直線性解析により自動除外します。
+> - **QR コード・印鑑の自動除外（`exclude_qr_and_stamps`、既定 ON）**: 登記簿末尾の QR コードや印鑑（朱印・角印・丸印）を OCR 前に自動マスクします。**カラーのスキャン／PDF では赤色インクのピクセルだけを消去するため、請求書の社名の上に押印された赤い角印・丸印の下にある黒い社名文字はそのまま鮮明に残ります**（※ 白黒スキャンで社名の末尾文字と角印が完全に重なって欠ける場合は、「出力設定」画面から本項目を OFF に切り替えられます）。
+
 ---
 
 ### 「出力設定」画面の全オプション一覧
@@ -244,7 +248,7 @@
 | **ルビ（フリガナ）の処理** (`ruby_mode`) | `ruby` | `ruby`（付与）/ `strip`（除去）/ `off`（そのまま）。 |
 | **ヘッダー・フッター・ページ番号を本文から分離** (`strip_headers_footers`) | `ON` | 柱・ノンブル・繰り返しヘッダー／フッターを本文から自動分離。 |
 | **透かし・地紋を除去** (`remove_watermark`) | `OFF` | 履歴事項全部証明書・住民票等の淡色地紋（薄緑・薄灰の「法務局」模様やコピー防止網掛け）や印影を前処理で除去し、黒文字・黒罫線だけを鮮明化して OCR します。 |
-| **QR コード・印鑑を文字起こし対象から除外** (`exclude_qr_and_stamps`) | `ON` | 登記簿末尾の QR コードおよび朱印・角印・丸印を OCR 前に自動マスクし、誤認識ゴミ文字の混入を防ぎます（赤印鑑に重なる黒文字は保持されます）。 |
+| **QR コード・印鑑を文字起こし対象から除外** (`exclude_qr_and_stamps`) | `ON` | 登記簿末尾の QR コードおよび朱印・角印・丸印を OCR 前に自動マスクし、誤認識ゴミ文字の混入を防ぎます。カラー文書では赤色インクのみを除去するため社名に重なる黒文字は保持されます（白黒スキャンで社名と角印が重なり文字が欠ける場合は OFF にしてください）。 |
 | **異体字・旧字体の包摂処理** (`character_inclusion`) | `OFF` | 本家 `ndlocr-lite` の包摂処理を有効にし、旧字体・異体字を常用漢字等へ正規化します（古典籍・戦前資料の検索性向上に有効）。 |
 | **表構造の推定（HTML 出力）** (`table_structure`) | `ON` | スキャン画像の実線罫線グリッド直接復元（履歴事項全部証明書等の大型結合セル表向け・抹消下線保護）および `TableCenterNet` による表構造認識を有効化します。 |
 
@@ -329,9 +333,9 @@ gemini mcp add ndlocr-lite-alt C:\Apps\ndlocr-lite-alt\ndlocr-lite-alt.exe --mcp
 
 | ツール名 | 用途 | 主なパラメーター（* は必須） |
 |---|---|---|
-| **`ocr_image`** | 単一の画像ファイルまたは PDF を文字起こしし、Markdown / テキストを返却 | `path`*, `output_dir`, `format` (`markdown`\|`text`\|`both`), `pdf_mode` (`smart`\|`ocr_only`\|`text_only`), `writing_direction` (`auto`\|`vertical`\|`horizontal`), `ruby_mode` (`ruby`\|`strip`\|`off`), `preserve_layout` (`bool`), `remove_watermark` (`bool`), `pages` (例: `"1-3,5"`), `character_inclusion`, `table_structure`, `save_outputs` |
-| **`ocr_pdf`** | 単一・複数ページ PDF をスマート判定＋ページ範囲指定で高速抽出・ハイブリッド統合・スキャン OCR | `path`*, `pdf_mode` (既定 `smart`), `writing_direction` (既定 `auto`), `ruby_mode` (既定 `ruby`), `preserve_layout` (既定 `true`), `remove_watermark` (既定 `false`), `pages` (例: `"1-5,10"`), `output_dir`, `format`, `character_inclusion`, `table_structure`, `save_outputs` |
-| **`ocr_directory`** | フォルダ内の画像・PDF を再帰的に一括処理して `output_dir` へ出力 | `path`*, `output_dir`*, `format`, `pdf_mode`, `writing_direction`, `ruby_mode`, `remove_watermark`, `character_inclusion`, `table_structure`, `save_outputs` |
+| **`ocr_image`** | 単一の画像ファイルまたは PDF を文字起こしし、Markdown / テキストを返却 | `path`*, `output_dir`, `format` (`markdown`\|`text`\|`both`), `pdf_mode` (`smart`\|`ocr_only`\|`text_only`), `writing_direction` (`auto`\|`vertical`\|`horizontal`), `ruby_mode` (`ruby`\|`strip`\|`off`), `preserve_layout` (`bool`), `remove_watermark` (`bool`), `exclude_qr_and_stamps` (`bool`, 既定 `true`), `pages` (例: `"1-3,5"`), `character_inclusion`, `table_structure`, `save_outputs` |
+| **`ocr_pdf`** | 単一・複数ページ PDF をスマート判定＋ページ範囲指定で高速抽出・ハイブリッド統合・スキャン OCR | `path`*, `pdf_mode` (既定 `smart`), `writing_direction` (既定 `auto`), `ruby_mode` (既定 `ruby`), `preserve_layout` (既定 `true`), `remove_watermark` (既定 `false`), `exclude_qr_and_stamps` (既定 `true`), `pages` (例: `"1-5,10"`), `output_dir`, `format`, `character_inclusion`, `table_structure`, `save_outputs` |
+| **`ocr_directory`** | フォルダ内の画像・PDF を再帰的に一括処理して `output_dir` へ出力 | `path`*, `output_dir`*, `format`, `pdf_mode`, `writing_direction`, `ruby_mode`, `remove_watermark`, `exclude_qr_and_stamps`, `character_inclusion`, `table_structure`, `save_outputs` |
 | **`ocr_crop`** | 画像の矩形領域を切り抜いて OCR | `image_path`*, `x`*, `y`*, `width`* (>10), `height`* (>0), `output_dir`, `format`, `character_inclusion`, `table_structure` |
 | **`ocr_screen_capture`** | 現在のデスクトップ画面（全体または指定矩形）をキャプチャして OCR | `x`, `y`, `width`, `height`, `output_dir`, `format`, `table_structure` |
 | **`get_ocr_status`** | GUI / 本家エンジンバージョン、`venv` パス、対応拡張子、モデル読込状態・機能一覧を取得 | なし |
