@@ -24,24 +24,82 @@ import zipfile
 # A4 portrait page width (11906 twips) minus 1 inch left/right margins (2 * 1440)
 _A4_CONTENT_WIDTH_TWIPS = 9026
 
-_CONTENT_TYPES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
-</Types>
-"""
+def _build_content_types_xml(*, has_header: bool, has_footer: bool) -> str:
+    overrides = [
+        '  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>',
+        '  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>',
+    ]
+    if has_header:
+        overrides.append(
+            '  <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>'
+        )
+    if has_footer:
+        overrides.append(
+            '  <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>'
+        )
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
+        '  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
+        '  <Default Extension="xml" ContentType="application/xml"/>\n'
+        + "\n".join(overrides)
+        + "\n</Types>\n"
+    )
+
+
+def _build_document_rels_xml(*, has_header: bool, has_footer: bool) -> str:
+    rels = [
+        '  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+    ]
+    if has_header:
+        rels.append(
+            '  <Relationship Id="rIdHeader1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>'
+        )
+    if has_footer:
+        rels.append(
+            '  <Relationship Id="rIdFooter1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>'
+        )
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+        + "\n".join(rels)
+        + "\n</Relationships>\n"
+    )
+
+
+def _build_header_footer_xml(
+    tag_name: str,
+    text: str,
+    *,
+    include_page_numbers: bool,
+    align: str = "center",
+) -> str:
+    """Build native Word `word/header1.xml` (`w:hdr`) or `word/footer1.xml` (`w:ftr`)."""
+    rpr = '<w:rPr><w:color w:val="475569"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>'
+    runs: List[str] = []
+    cleaned = _sanitize_xml_text(text.strip())
+    if cleaned:
+        runs.append(f'<w:r>{rpr}<w:t xml:space="preserve">{xml_escape(cleaned)}</w:t></w:r>')
+    if include_page_numbers:
+        if cleaned:
+            runs.append(f'<w:r>{rpr}<w:t xml:space="preserve">   </w:t></w:r>')
+        runs.append(f'<w:fldSimple w:instr="PAGE"><w:r>{rpr}<w:t>1</w:t></w:r></w:fldSimple>')
+        runs.append(f'<w:r>{rpr}<w:t xml:space="preserve"> / </w:t></w:r>')
+        runs.append(f'<w:fldSimple w:instr="NUMPAGES"><w:r>{rpr}<w:t>1</w:t></w:r></w:fldSimple>')
+    if not runs:
+        runs.append(f"<w:r>{rpr}<w:t></w:t></w:r>")
+
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<w:{tag_name} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:p><w:pPr><w:jc w:val="{align}"/></w:pPr>'
+        + "".join(runs)
+        + f"</w:p></w:{tag_name}>"
+    )
 
 _ROOT_RELS_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-</Relationships>
-"""
-
-_DOCUMENT_RELS_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>
 """
 
@@ -421,8 +479,17 @@ def write_docx_document(
     pages: Sequence[Dict[str, Any]],
     *,
     include_page_headers: bool = True,
+    header_text: str = "",
+    footer_text: str = "",
+    include_page_numbers: bool = False,
+    page_number_position: str = "footer",
 ) -> Path:
     """Write one or more OCR/extracted pages into a `.docx` file with Word page breaks.
+
+    When `header_text`, `footer_text`, or `include_page_numbers` is set, native OOXML
+    `word/header1.xml` and/or `word/footer1.xml` (with dynamic `PAGE` / `NUMPAGES`
+    fields) are written so Word manages running headers, footers, and page numbers
+    natively instead of injecting them into body paragraphs.
 
     Each element of `pages` may contain:
       - `text`: plain text string (or token-annotated structured text when `table_tokens` is set)
@@ -434,6 +501,14 @@ def write_docx_document(
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
+    header_has_num = include_page_numbers and page_number_position == "header"
+    footer_has_num = include_page_numbers and page_number_position != "header"
+    has_header = bool(header_text.strip()) or header_has_num
+    has_footer = bool(footer_text.strip()) or footer_has_num
+
+    # Suppress inline synthetic page headings when native Word headers/footers/page numbers are used
+    emit_inline_page_headers = include_page_headers and not (has_header or has_footer)
+
     body_parts: List[str] = []
     multi = len(pages) > 1
 
@@ -441,7 +516,7 @@ def write_docx_document(
         if idx > 0:
             body_parts.append(_w_page_break())
 
-        if multi and include_page_headers:
+        if multi and emit_inline_page_headers:
             label = str(page.get("label") or f"Page {idx + 1}")
             body_parts.append(_w_paragraph(label, style="PageHeading"))
 
@@ -466,13 +541,22 @@ def write_docx_document(
     if not body_parts:
         body_parts.append(_w_paragraph(""))
 
+    sect_refs = ""
+    if has_header:
+        sect_refs += '<w:headerReference w:type="default" r:id="rIdHeader1"/>'
+    if has_footer:
+        sect_refs += '<w:footerReference w:type="default" r:id="rIdFooter1"/>'
+
     document_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
         "<w:body>"
         + "".join(body_parts)
-        + '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
-        '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>'
+        + f"<w:sectPr>{sect_refs}"
+        '<w:pgSz w:w="11906" w:h="16838"/>'
+        '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>'
+        "</w:sectPr>"
         "</w:body>"
         "</w:document>"
     )
@@ -480,10 +564,36 @@ def write_docx_document(
     tmp_target = target.with_name(f".{target.name}.tmp")
     try:
         with zipfile.ZipFile(tmp_target, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("[Content_Types].xml", _CONTENT_TYPES_XML)
+            zf.writestr(
+                "[Content_Types].xml",
+                _build_content_types_xml(has_header=has_header, has_footer=has_footer),
+            )
             zf.writestr("_rels/.rels", _ROOT_RELS_XML)
-            zf.writestr("word/_rels/document.xml.rels", _DOCUMENT_RELS_XML)
+            zf.writestr(
+                "word/_rels/document.xml.rels",
+                _build_document_rels_xml(has_header=has_header, has_footer=has_footer),
+            )
             zf.writestr("word/styles.xml", _STYLES_XML)
+            if has_header:
+                zf.writestr(
+                    "word/header1.xml",
+                    _build_header_footer_xml(
+                        "hdr",
+                        header_text,
+                        include_page_numbers=header_has_num,
+                        align="right",
+                    ).encode("utf-8"),
+                )
+            if has_footer:
+                zf.writestr(
+                    "word/footer1.xml",
+                    _build_header_footer_xml(
+                        "ftr",
+                        footer_text,
+                        include_page_numbers=footer_has_num,
+                        align="center",
+                    ).encode("utf-8"),
+                )
             zf.writestr("word/document.xml", document_xml.encode("utf-8"))
         tmp_target.replace(target)
     except Exception:

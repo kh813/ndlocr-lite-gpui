@@ -26,6 +26,7 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
 from ndlocr_gpui_bridge.docx_writer import write_docx_document
+from ndlocr_gpui_bridge.header_footer import extract_headers_footers
 from ndlocr_gpui_bridge.pdf_pipeline import (
     StreamingPdfOutputWriter,
     analyze_pdf_page,
@@ -559,6 +560,141 @@ class TestPdfPipeline(unittest.TestCase):
                     self.assertNotIn("千代田区1-1", after_tbl)
             finally:
                 svc.cleanup()
+
+    def test_header_footer_and_page_number_separation_word_and_markdown(self) -> None:
+        """Verify repeated headers, footers, and page numbers are stripped from body
+        and mapped to native Word header1.xml / footer1.xml (PAGE/NUMPAGES) + Markdown frontmatter."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pdf_path = root / "report_with_hf.pdf"
+            c = canvas.Canvas(str(pdf_path), pagesize=(500, 700))
+            for i in range(1, 4):
+                # Top margin (y=670 -> y_ratio ~ 0.04 <= 0.12)
+                c.drawString(40, 670, "Sample Corp Registry Report")
+                # Main body
+                c.drawString(40, 420, f"Unique Body Paragraph For Section {i}")
+                # Bottom margin (y=40 and y=20 -> y_ratio ~ 0.94..0.97 >= 0.88)
+                c.drawString(40, 40, "Legal Affairs Bureau")
+                c.drawString(230, 20, f"{i} / 3")
+                c.showPage()
+            c.save()
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                svc.prepare_input_file(str(pdf_path))
+
+                # 1. With strip_headers_footers=True (default)
+                out_clean = root / "out_clean"
+                res = svc.run_ocr(
+                    output_dir=str(out_clean),
+                    config_override={
+                        "pdf_input_mode": "smart",
+                        "strip_headers_footers": True,
+                        "txt": True,
+                        "markdown": True,
+                        "docx": True,
+                        "tei": False,
+                        "pdf": False,
+                        "visualize": False,
+                    },
+                    auto_load_models=True,
+                )
+                eff_dir = Path(res["effective_output_dir"])
+                md_text = (eff_dir / "report_with_hf.md").read_text(encoding="utf-8")
+                self.assertIn('header: "Sample Corp Registry Report"', md_text)
+                self.assertIn('footer: "Legal Affairs Bureau"', md_text)
+                self.assertIn("page_numbers: true", md_text)
+                # Body after frontmatter must NOT repeat header/footer/page numbers
+                md_body = md_text.split("---\n\n", 1)[1]
+                self.assertIn("Unique Body Paragraph For Section 1", md_body)
+                self.assertIn("Unique Body Paragraph For Section 3", md_body)
+                self.assertNotIn("Sample Corp Registry Report", md_body)
+                self.assertNotIn("Legal Affairs Bureau", md_body)
+                self.assertNotIn("1 / 3", md_body)
+
+                docx_path = eff_dir / "report_with_hf.docx"
+                with zipfile.ZipFile(docx_path, "r") as zf:
+                    names = set(zf.namelist())
+                    self.assertIn("word/header1.xml", names)
+                    self.assertIn("word/footer1.xml", names)
+                    hdr_xml = zf.read("word/header1.xml").decode("utf-8")
+                    ftr_xml = zf.read("word/footer1.xml").decode("utf-8")
+                    doc_xml = zf.read("word/document.xml").decode("utf-8")
+                    # All XML parts must be well-formed
+                    for part in (
+                        "[Content_Types].xml",
+                        "word/_rels/document.xml.rels",
+                        "word/header1.xml",
+                        "word/footer1.xml",
+                        "word/document.xml",
+                    ):
+                        ET.fromstring(zf.read(part))
+
+                    self.assertIn("Sample Corp Registry Report", hdr_xml)
+                    self.assertIn("Legal Affairs Bureau", ftr_xml)
+                    self.assertIn('w:instr="PAGE"', ftr_xml)
+                    self.assertIn('w:instr="NUMPAGES"', ftr_xml)
+                    self.assertIn('r:id="rIdHeader1"', doc_xml)
+                    self.assertIn('r:id="rIdFooter1"', doc_xml)
+                    self.assertIn("Unique Body Paragraph For Section 2", doc_xml)
+                    self.assertNotIn("Sample Corp Registry Report", doc_xml)
+                    self.assertNotIn("Legal Affairs Bureau", doc_xml)
+
+                # 2. With strip_headers_footers=False: raw headers/footers remain in body
+                out_raw = root / "out_raw"
+                res_raw = svc.run_ocr(
+                    output_dir=str(out_raw),
+                    config_override={
+                        "pdf_input_mode": "smart",
+                        "strip_headers_footers": False,
+                        "txt": True,
+                        "markdown": True,
+                        "docx": True,
+                        "tei": False,
+                        "pdf": False,
+                        "visualize": False,
+                    },
+                    auto_load_models=True,
+                )
+                raw_txt = (Path(res_raw["effective_output_dir"]) / "report_with_hf.txt").read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn("Sample Corp Registry Report", raw_txt)
+                self.assertIn("1 / 3", raw_txt)
+            finally:
+                svc.cleanup()
+
+    def test_deimv2_pillar_and_folio_separated_without_touching_table_cells(self) -> None:
+        """DEIMv2 TYPE='柱' and TYPE='ノンブル' are extracted while numeric cells inside
+        <BLOCK TYPE='表組'> are never stripped."""
+        pages = [
+            {
+                "img_height": 1000,
+                "page_xml": (
+                    '<PAGE IMAGENAME="p1.png" WIDTH="800" HEIGHT="1000">'
+                    '<LINE TYPE="柱" X="40" Y="20" WIDTH="300" HEIGHT="24" STRING="全部事項証明書"/>'
+                    '<LINE TYPE="本文" X="40" Y="200" WIDTH="400" HEIGHT="30" STRING="本文1ページ目"/>'
+                    '<BLOCK TYPE="表組" X="40" Y="860" WIDTH="700" HEIGHT="120">'
+                    '<LINE TYPE="本文" X="50" Y="910" WIDTH="40" HEIGHT="20" STRING="1"/>'
+                    "</BLOCK>"
+                    '<LINE TYPE="ノンブル" X="380" Y="960" WIDTH="40" HEIGHT="20" STRING="1"/>'
+                    "</PAGE>"
+                ),
+                "text": "全部事項証明書\n本文1ページ目\n1\n1",
+            }
+        ]
+        hf = extract_headers_footers(pages)
+        self.assertEqual(hf.header_text, "全部事項証明書")
+        self.assertTrue(hf.has_page_numbers)
+        self.assertEqual(hf.page_number_position, "footer")
+        self.assertEqual(hf.removed_line_count, 2)
+        cleaned_xml = hf.cleaned_page_results[0]["page_xml"]
+        self.assertNotIn("全部事項証明書", cleaned_xml)
+        self.assertNotIn('TYPE="ノンブル"', cleaned_xml)
+        # The "1" inside the table block must remain untouched
+        self.assertIn('<BLOCK TYPE="表組"', cleaned_xml)
+        self.assertIn('STRING="1"', cleaned_xml)
 
     def test_multi_image_directory_creates_subfolder_and_merged_docx_md_txt(self) -> None:
         from unittest import mock

@@ -86,6 +86,10 @@ _EXTRA_TRANSLATIONS = {
         "ja": "表構造の推定（HTML出力）",
         "en": "Table structure recognition (HTML output)",
     },
+    "strip_headers_footers_label": {
+        "ja": "ヘッダー・フッター・ページ番号を本文から分離（Wordはヘッダー/フッターに反映）",
+        "en": "Separate headers, footers & page numbers (map to Word header/footer)",
+    },
     "loading_models": {
         "ja": "OCRモデルを読み込み中…",
         "en": "Loading OCR models…",
@@ -134,6 +138,11 @@ def build_settings_schema(
     t = build_translations(langcode)
 
     additional_fields = [
+        {
+            "key": "strip_headers_footers",
+            "type": "bool",
+            "label": t["strip_headers_footers_label"],
+        },
         {
             "key": "text_daisy",
             "type": "bool",

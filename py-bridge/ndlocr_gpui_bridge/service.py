@@ -21,6 +21,7 @@ import yaml
 
 from .docx_writer import write_docx_document
 from .flet_stub import ensure_flet_stub
+from .header_footer import build_markdown_frontmatter, extract_headers_footers
 from .pdf_pipeline import (
     StreamingPdfOutputWriter,
     analyze_pdf_page,
@@ -214,6 +215,7 @@ class NdlOcrBackendService:
         cfg["markdown"] = True
         cfg["docx"] = True
         cfg["pdf_page_output"] = False
+        cfg["strip_headers_footers"] = True
         if self._table_feature is not None:
             cfg.update(self._table_feature.default_config())
         return cfg
@@ -1189,9 +1191,48 @@ class NdlOcrBackendService:
                 details_dir=details_dir,
             )
 
+            strip_hf = bool(cfg.get("strip_headers_footers", True))
+            hf_info = extract_headers_footers(page_results) if strip_hf else None
+            effective_pdf_pages = (
+                hf_info.cleaned_page_results if hf_info is not None else page_results
+            )
+
+            if hf_info is not None and hf_info.removed_line_count > 0:
+                if cfg.get("txt", True):
+                    Path(outputpath, f"{output_stem}.txt").write_text(
+                        "\n\n".join(str(p.get("text") or "") for p in effective_pdf_pages),
+                        encoding="utf-8",
+                    )
+                if cfg.get("markdown", False):
+                    fm = build_markdown_frontmatter(
+                        header_text=hf_info.header_text,
+                        footer_text=hf_info.footer_text,
+                        has_page_numbers=hf_info.has_page_numbers,
+                    )
+                    cleaned_mds: List[str] = []
+                    for p_idx, (c_res, (_, p_tables)) in enumerate(
+                        zip(effective_pdf_pages, html_pages)
+                    ):
+                        md_body = self._build_output_markdown(c_res, p_tables)
+                        if p_idx > 0:
+                            orig_p = (
+                                selected_indices[p_idx] + 1
+                                if p_idx < len(selected_indices)
+                                else p_idx + 1
+                            )
+                            cleaned_mds.append(f"---\n<!-- page: {orig_p} -->\n\n{md_body}")
+                        else:
+                            cleaned_mds.append(md_body)
+                    Path(outputpath, f"{output_stem}.md").write_text(
+                        fm + "\n\n".join(cleaned_mds),
+                        encoding="utf-8",
+                    )
+
             if cfg.get("docx", False):
                 docx_pages: List[Dict[str, Any]] = []
-                for p_idx, (p_res, p_tables) in enumerate(html_pages):
+                for p_idx, (c_res, (_, p_tables)) in enumerate(
+                    zip(effective_pdf_pages, html_pages)
+                ):
                     orig_page_num = (
                         selected_indices[p_idx] + 1
                         if p_idx < len(selected_indices)
@@ -1200,13 +1241,23 @@ class NdlOcrBackendService:
                     docx_pages.append(
                         self._build_docx_page_payload(
                             f"{pdf_path_obj.name} — Page {orig_page_num}",
-                            p_res,
+                            c_res,
                             p_tables,
                         )
                     )
                 write_docx_document(
                     Path(outputpath, f"{output_stem}.docx"),
                     docx_pages,
+                    header_text=hf_info.header_text if hf_info is not None else "",
+                    footer_text=hf_info.footer_text if hf_info is not None else "",
+                    include_page_numbers=(
+                        (hf_info.has_page_numbers or len(docx_pages) > 1)
+                        if hf_info is not None
+                        else False
+                    ),
+                    page_number_position=(
+                        hf_info.page_number_position if hf_info is not None else "footer"
+                    ),
                 )
 
             if cfg.get("html", False) and not separate_pages:
@@ -1250,9 +1301,7 @@ class NdlOcrBackendService:
                 pdf_out_paths.append(out_pdf)
 
         # 2. Process standalone images
-        batch_image_texts: List[str] = []
-        batch_image_mds: List[str] = []
-        batch_image_docx_pages: List[Dict[str, Any]] = []
+        batch_image_items: List[Tuple[str, Dict[str, Any], List[Dict[str, Any]]]] = []
         if not cancelled and self._standalone_image_paths:
             self._ensure_models_for_ocr(auto_load_models=auto_load_models)
             for inputpath in self._standalone_image_paths:
@@ -1358,9 +1407,7 @@ class NdlOcrBackendService:
                         [docx_page_payload],
                         include_page_headers=False,
                     )
-                batch_image_texts.append(page_result["text"])
-                batch_image_mds.append(output_md)
-                batch_image_docx_pages.append(docx_page_payload)
+                batch_image_items.append((imgname, page_result, page_tables))
                 if cfg.get("html", False):
                     Path(per_img_dir, f"{output_stem}.html").write_text(
                         self._build_output_html(imgname, [(page_result, page_tables)]),
@@ -1398,20 +1445,54 @@ class NdlOcrBackendService:
                 )
 
             # Merge multi-image folder batches into single combined files (.txt / .md / .docx)
-            if not cancelled and len(batch_image_texts) > 1:
+            if not cancelled and len(batch_image_items) > 1:
                 batch_stem = self._input_source_dir_name or "merged_ocr"
+                strip_hf = bool(cfg.get("strip_headers_footers", True))
+                raw_img_results = [pr for _, pr, _ in batch_image_items]
+                hf_img = extract_headers_footers(raw_img_results) if strip_hf else None
+                eff_img_results = (
+                    hf_img.cleaned_page_results if hf_img is not None else raw_img_results
+                )
                 if cfg.get("txt", True):
                     Path(outputpath, f"{batch_stem}.txt").write_text(
-                        "\n\n".join(batch_image_texts), encoding="utf-8"
+                        "\n\n".join(str(p.get("text") or "") for p in eff_img_results),
+                        encoding="utf-8",
                     )
                 if cfg.get("markdown", False):
+                    fm = (
+                        build_markdown_frontmatter(
+                            header_text=hf_img.header_text,
+                            footer_text=hf_img.footer_text,
+                            has_page_numbers=hf_img.has_page_numbers,
+                        )
+                        if hf_img is not None and hf_img.removed_line_count > 0
+                        else ""
+                    )
+                    md_chunks = [
+                        self._build_output_markdown(c_res, p_tables)
+                        for c_res, (_, _, p_tables) in zip(eff_img_results, batch_image_items)
+                    ]
                     Path(outputpath, f"{batch_stem}.md").write_text(
-                        "\n\n---\n\n".join(batch_image_mds), encoding="utf-8"
+                        fm + "\n\n---\n\n".join(md_chunks), encoding="utf-8"
                     )
                 if cfg.get("docx", False):
+                    merged_docx_pages = [
+                        self._build_docx_page_payload(imgname, c_res, p_tables)
+                        for c_res, (imgname, _, p_tables) in zip(eff_img_results, batch_image_items)
+                    ]
                     write_docx_document(
                         Path(outputpath, f"{batch_stem}.docx"),
-                        batch_image_docx_pages,
+                        merged_docx_pages,
+                        header_text=hf_img.header_text if hf_img is not None else "",
+                        footer_text=hf_img.footer_text if hf_img is not None else "",
+                        include_page_numbers=(
+                            (hf_img.has_page_numbers or len(merged_docx_pages) > 1)
+                            if hf_img is not None
+                            else False
+                        ),
+                        page_number_position=(
+                            hf_img.page_number_position if hf_img is not None else "footer"
+                        ),
                     )
 
         # 3. Document-level outputs (TEI, Text DAISY, merged PDF)

@@ -1,6 +1,6 @@
 [package]
 name = "ndlocr-lite-gpui"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 license = "Apache-2.0"
 description = "NDLOCR-Lite Alt: Unofficial cross-platform Rust + GPUI frontend and MCP server for NDLOCR-Lite"

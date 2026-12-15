@@ -46,6 +46,8 @@ class TestSchema(unittest.TestCase):
         }
         self.assertIn("docx", fields)
         self.assertEqual(fields["docx"]["type"], "bool")
+        self.assertIn("strip_headers_footers", fields)
+        self.assertEqual(fields["strip_headers_footers"]["type"], "bool")
         self.assertEqual(fields["pdf_input_mode"]["type"], "select")
         self.assertEqual(
             [opt["value"] for opt in fields["pdf_input_mode"]["options"]],
