@@ -50,6 +50,8 @@ class TestSchema(unittest.TestCase):
         self.assertEqual(fields["strip_headers_footers"]["type"], "bool")
         self.assertIn("remove_watermark", fields)
         self.assertEqual(fields["remove_watermark"]["type"], "bool")
+        self.assertIn("exclude_qr_and_stamps", fields)
+        self.assertEqual(fields["exclude_qr_and_stamps"]["type"], "bool")
         self.assertIn("writing_direction", fields)
         self.assertEqual(fields["writing_direction"]["type"], "select")
         self.assertEqual(

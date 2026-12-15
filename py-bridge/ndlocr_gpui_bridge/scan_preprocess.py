@@ -64,9 +64,12 @@ def clean_scan_watermark(img_rgb: np.ndarray) -> np.ndarray:
 
     # Start from max_ch as our black-ink luminance proxy.
     # Pixels with noticeable chroma (colored watermark / stamp) that are NOT dark in all
-    # channels are pushed smoothly to white.
+    # channels are pushed smoothly to white. Also whiten deep crimson/vermilion red stamp ink
+    # where R strongly dominates G and B even when R is around 70..120.
     ink_gray = max_ch.astype(np.float32)
-    colored_bg = (chroma >= 18) & (max_ch >= 120)
+    colored_bg = ((chroma >= 18) & (max_ch >= 120)) | (
+        ((r - np.maximum(g, b)) >= 32) & (r >= 65)
+    )
     ink_gray[colored_bg] = 255.0
 
     # 2. Local background illumination normalization (handles uneven scanner shading/folds):
@@ -121,6 +124,397 @@ def clean_scan_watermark(img_rgb: np.ndarray) -> np.ndarray:
             out_gray[isolated_specks] = 255
 
     return np.stack([out_gray, out_gray, out_gray], axis=-1)
+
+
+# ---------------------------------------------------------------------------
+# 1.2. QR code & official stamp (印鑑 / 朱印 / 角印 / 丸印) exclusion
+# ---------------------------------------------------------------------------
+
+
+def _detect_qr_boxes(gray: np.ndarray) -> List[Tuple[int, int, int, int]]:
+    """Detect QR code bounding boxes via OpenCV QRCodeDetector + concentric finder-pattern fallback."""
+    import cv2
+
+    h, w = gray.shape[:2]
+    if h < 60 or w < 60:
+        return []
+
+    boxes: List[Tuple[int, int, int, int]] = []
+
+    def _add_poly_box(pts: np.ndarray) -> None:
+        xs = pts[:, 0]
+        ys = pts[:, 1]
+        bx0, bx1 = float(np.min(xs)), float(np.max(xs))
+        by0, by1 = float(np.min(ys)), float(np.max(ys))
+        bw, bh = bx1 - bx0, by1 - by0
+        if bw < 28 or bh < 28:
+            return
+        if not (0.60 <= (bw / max(bh, 1.0)) <= 1.67):
+            return
+        pad = max(6, int(round(max(bw, bh) * 0.08)))
+        boxes.append(
+            (
+                max(0, int(math.floor(bx0)) - pad),
+                max(0, int(math.floor(by0)) - pad),
+                min(w, int(math.ceil(bx1)) + pad),
+                min(h, int(math.ceil(by1)) + pad),
+            )
+        )
+
+    # 1. OpenCV native QRCodeDetector (try multi-detect, then single-detect)
+    try:
+        detector = cv2.QRCodeDetector()
+        ok_multi, multi_pts = detector.detectMulti(gray)
+        if ok_multi and multi_pts is not None:
+            for poly in multi_pts:
+                if poly is not None and len(poly) >= 4:
+                    _add_poly_box(np.asarray(poly, dtype=np.float32).reshape(-1, 2))
+        if not boxes:
+            ok_one, one_pts = detector.detect(gray)
+            if ok_one and one_pts is not None:
+                _add_poly_box(np.asarray(one_pts, dtype=np.float32).reshape(-1, 2))
+    except Exception:
+        pass
+
+    # 2. Structural fallback: 3 L-shaped concentric square finder patterns (handles noisy/damaged QR)
+    if not boxes:
+        try:
+            adap = cv2.adaptiveThreshold(
+                gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 10
+            )
+            contours, hierarchy = cv2.findContours(
+                adap, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE
+            )
+            if hierarchy is not None and len(contours) > 0:
+                hier = hierarchy[0]
+                finders: List[Tuple[float, float, float, float, float]] = []
+                max_finder = min(w, h) * 0.14
+                for idx, cnt in enumerate(contours):
+                    # Check nesting depth >= 2 (outer black -> inner white -> center black)
+                    child = int(hier[idx][2])
+                    if child < 0:
+                        continue
+                    grandchild = int(hier[child][2])
+                    if grandchild < 0:
+                        continue
+                    x, y, bw, bh = cv2.boundingRect(cnt)
+                    if bw < 10 or bh < 10 or bw > max_finder or bh > max_finder:
+                        continue
+                    if not (0.72 <= (bw / float(bh)) <= 1.38):
+                        continue
+                    area = cv2.contourArea(cnt)
+                    if area < bw * bh * 0.50:
+                        continue
+                    # Verify grandchild is centered roughly inside outer square
+                    gx, gy, gw, gh = cv2.boundingRect(contours[grandchild])
+                    if gw < 3 or gh < 3 or not (0.55 <= (gw / float(gh)) <= 1.8):
+                        continue
+                    cx, cy = x + bw * 0.5, y + bh * 0.5
+                    gcx, gcy = gx + gw * 0.5, gy + gh * 0.5
+                    if abs(cx - gcx) > bw * 0.22 or abs(cy - gcy) > bh * 0.22:
+                        continue
+                    finders.append((cx, cy, float(bw), float(bh), float(x), float(y)))  # type: ignore[arg-type]
+
+                # Deduplicate overlapping finder candidates
+                dedup: List[Tuple[float, float, float]] = []
+                for item in finders:
+                    cx, cy, bw, bh = item[0], item[1], item[2], item[3]
+                    sz = 0.5 * (bw + bh)
+                    if not any(
+                        math.hypot(cx - ox, cy - oy) < max(sz, osz) * 0.6
+                        for ox, oy, osz in dedup
+                    ):
+                        dedup.append((cx, cy, sz))
+
+                # Find triples of similar-sized finders arranged in a right-angle L-shape
+                n_f = len(dedup)
+                used_f = [False] * n_f
+                for i in range(n_f):
+                    if used_f[i]:
+                        continue
+                    for j in range(i + 1, n_f):
+                        if used_f[j]:
+                            continue
+                        for k in range(j + 1, n_f):
+                            if used_f[k]:
+                                continue
+                            pts3 = [dedup[i], dedup[j], dedup[k]]
+                            sizes = [p[2] for p in pts3]
+                            if max(sizes) / max(min(sizes), 1.0) > 1.55:
+                                continue
+                            avg_s = sum(sizes) / 3.0
+                            d01 = math.hypot(pts3[0][0] - pts3[1][0], pts3[0][1] - pts3[1][1])
+                            d12 = math.hypot(pts3[1][0] - pts3[2][0], pts3[1][1] - pts3[2][1])
+                            d02 = math.hypot(pts3[0][0] - pts3[2][0], pts3[0][1] - pts3[2][1])
+                            ds = sorted([d01, d12, d02])
+                            if ds[0] < avg_s * 1.6 or ds[1] > avg_s * 14.0:
+                                continue
+                            # Two shorter legs roughly equal, hypotenuse ~ sqrt(2) * leg
+                            if ds[1] / max(ds[0], 1.0) > 1.25:
+                                continue
+                            if not (1.22 <= (ds[2] / max(ds[0], 1.0)) <= 1.62):
+                                continue
+                            min_cx = min(p[0] for p in pts3)
+                            max_cx = max(p[0] for p in pts3)
+                            min_cy = min(p[1] for p in pts3)
+                            max_cy = max(p[1] for p in pts3)
+                            half_s = avg_s * 0.65
+                            qx0 = max(0, int(math.floor(min_cx - half_s)))
+                            qy0 = max(0, int(math.floor(min_cy - half_s)))
+                            qx1 = min(w, int(math.ceil(max_cx + half_s)))
+                            qy1 = min(h, int(math.ceil(max_cy + half_s)))
+                            region = adap[qy0:qy1, qx0:qx1]
+                            if region.size == 0:
+                                continue
+                            dark_ratio = float(np.mean(region > 0))
+                            if 0.16 <= dark_ratio <= 0.84:
+                                pad = max(6, int(round(avg_s * 0.35)))
+                                boxes.append(
+                                    (
+                                        max(0, qx0 - pad),
+                                        max(0, qy0 - pad),
+                                        min(w, qx1 + pad),
+                                        min(h, qy1 + pad),
+                                    )
+                                )
+                                used_f[i] = used_f[j] = used_f[k] = True
+                                break
+                        if used_f[i]:
+                            break
+        except Exception:
+            pass
+
+    return boxes
+
+
+def _mask_red_stamp_pixels(img_rgb: np.ndarray) -> Tuple[np.ndarray, int]:
+    """Whiten red / vermilion official stamp ink (朱印・登記官印) while keeping black text intact."""
+    import cv2
+
+    out = img_rgb.copy()
+    h, w = out.shape[:2]
+    if h < 40 or w < 40:
+        return (out, 0)
+
+    r = out[:, :, 0].astype(np.int16)
+    g = out[:, :, 1].astype(np.int16)
+    b = out[:, :, 2].astype(np.int16)
+    hsv = cv2.cvtColor(out, cv2.COLOR_RGB2HSV)
+    hue = hsv[:, :, 0]
+    sat = hsv[:, :, 1]
+
+    # Red / vermilion / crimson hue band (OpenCV H in [0..17] or [160..179])
+    red_core = (
+        ((hue <= 18) | (hue >= 160))
+        & (sat >= 55)
+        & ((r - np.maximum(g, b)) >= 30)
+        & (r >= 65)
+    )
+    if int(red_core.sum()) < 60:
+        return (out, 0)
+
+    # Group nearby red strokes into cohesive stamp regions
+    k = max(7, min(25, int(round(min(h, w) * 0.012)) | 1))
+    dilated = cv2.dilate(
+        red_core.astype(np.uint8) * 255,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)),
+    )
+    n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(dilated, connectivity=8)
+
+    min_dim = max(28, int(round(min(h, w) * 0.025)))
+    max_dim = int(round(min(h, w) * 0.30))
+    stamp_count = 0
+
+    # Slightly broader red-fringe mask (anti-aliased pink/red edges around stamp strokes,
+    # strictly excluding dark neutral black ink where max(r,g,b) < 95 and chroma < 24).
+    red_fringe = (
+        ((hue <= 22) | (hue >= 156))
+        & (sat >= 30)
+        & ((r - np.maximum(g, b)) >= 16)
+        & (r >= 60)
+    )
+
+    for idx in range(1, n_lbl):
+        x = int(stats[idx, cv2.CC_STAT_LEFT])
+        y = int(stats[idx, cv2.CC_STAT_TOP])
+        bw = int(stats[idx, cv2.CC_STAT_WIDTH])
+        bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        if max(bw, bh) < min_dim or max(bw, bh) > max_dim:
+            continue
+        aspect = bw / max(bh, 1)
+        if not (0.45 <= aspect <= 2.25):
+            continue
+        roi_core = red_core[y : y + bh, x : x + bw]
+        if int(roi_core.sum()) < 80:
+            continue
+        # Whiten only red/vermilion stamp pixels inside this stamp region so any overlapping
+        # black text characters remain completely readable!
+        roi_fringe = red_fringe[y : y + bh, x : x + bw]
+        roi_out = out[y : y + bh, x : x + bw]
+        roi_out[roi_fringe] = 255
+        stamp_count += 1
+
+    return (out, stamp_count)
+
+
+def _detect_grayscale_stamp_boxes(
+    gray: np.ndarray,
+    existing_boxes: Sequence[Tuple[int, int, int, int]],
+) -> List[Tuple[int, int, int, int]]:
+    """Detect standalone grayscale square seals (角印 / 登記官印) and circular seals (丸印).
+
+    Designed for monochrome / grayscale scans where red color information is lost.
+    Strictly distinguishes standalone seals from kanji characters (minimum size >= 4.5% of page
+    width) and from table cells (requires isolated contour + closed 4-side frame or high
+    circularity + dense seal-script interior).
+    """
+    import cv2
+
+    h, w = gray.shape[:2]
+    if h < 120 or w < 120:
+        return []
+
+    adap = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 10
+    )
+    global_dark = (gray < 170).astype(np.uint8) * 255
+    binary = cv2.bitwise_or(adap, global_dark)
+
+    # Clear already-detected QR regions
+    for bx0, by0, bx1, by1 in existing_boxes:
+        binary[by0:by1, bx0:bx1] = 0
+
+    # Bridge tiny 1-2px breaks on the seal outer ring/frame
+    closed = cv2.morphologyEx(
+        binary, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    )
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    min_sz = max(52, int(round(min(w, h) * 0.045)))
+    max_sz = int(round(min(w, h) * 0.23))
+    boxes: List[Tuple[int, int, int, int]] = []
+
+    for cnt in contours:
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        if bw < min_sz or bh < min_sz or bw > max_sz or bh > max_sz:
+            continue
+        aspect = bw / float(bh)
+        if not (0.78 <= aspect <= 1.28):
+            continue
+
+        roi = binary[y : y + bh, x : x + bw]
+        if roi.size == 0:
+            continue
+
+        # Check inner core ink density (seals contain dense seal-script strokes, not empty boxes)
+        mx = max(4, int(round(bw * 0.14)))
+        my = max(4, int(round(bh * 0.14)))
+        core = roi[my : bh - my, mx : bw - mx]
+        if core.size == 0:
+            continue
+        core_dark = float(np.mean(core > 0))
+        if not (0.14 <= core_dark <= 0.82):
+            continue
+
+        # Must also have complex internal stroke transitions (rejects simple solid blocks/icons)
+        h_trans = float(np.mean(np.abs(np.diff((core > 0).astype(np.int8), axis=1))))
+        v_trans = float(np.mean(np.abs(np.diff((core > 0).astype(np.int8), axis=0))))
+        if (h_trans + v_trans) < 0.04:
+            continue
+
+        # Case 1: Square stamp (角印 / 登記官印) — all 4 outer edges have strong border ink
+        edge_t = max(3, int(round(min(bw, bh) * 0.07)))
+        top_cov = float(np.mean(np.any(roi[:edge_t, :] > 0, axis=0)))
+        bot_cov = float(np.mean(np.any(roi[bh - edge_t :, :] > 0, axis=0)))
+        lft_cov = float(np.mean(np.any(roi[:, :edge_t] > 0, axis=1)))
+        rgt_cov = float(np.mean(np.any(roi[:, bw - edge_t :] > 0, axis=1)))
+        is_square_seal = (
+            min(top_cov, bot_cov, lft_cov, rgt_cov) >= 0.62
+            and core_dark >= 0.18
+        )
+
+        # Case 2: Circular stamp (丸印) — contour perimeter/area circularity is high
+        area = float(cv2.contourArea(cnt))
+        perim = float(cv2.arcLength(cnt, True))
+        circularity = (4.0 * math.pi * area / (perim * perim)) if perim > 1.0 else 0.0
+        is_round_seal = circularity >= 0.66 and area >= (bw * bh * 0.55)
+
+        if is_square_seal or is_round_seal:
+            pad = 4
+            boxes.append(
+                (
+                    max(0, x - pad),
+                    max(0, y - pad),
+                    min(w, x + bw + pad),
+                    min(h, y + bh + pad),
+                )
+            )
+
+    return boxes
+
+
+def mask_qr_and_stamps(
+    img_rgb: np.ndarray,
+) -> Tuple[np.ndarray, Dict[str, int]]:
+    """Mask QR codes and official stamps (red/vermilion seals, grayscale square/round seals)
+    out of a scanned image before OCR so they are never misread as gibberish text.
+
+    Preserves exact image dimensions `(H, W, 3)` and preserves black text overlapped by red seals.
+    """
+    if img_rgb is None or img_rgb.ndim != 3 or img_rgb.shape[2] < 3:
+        return (img_rgb, {"qr_count": 0, "red_stamp_count": 0, "gray_stamp_count": 0})
+
+    import cv2
+
+    rgb = img_rgb[:, :, :3].copy()
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+
+    # 1. Detect and whiten QR codes
+    qr_boxes = _detect_qr_boxes(gray)
+    for x0, y0, x1, y1 in qr_boxes:
+        rgb[y0:y1, x0:x1] = 255
+
+    # 2. Detect and whiten red / vermilion stamp ink (preserving overlapped black text)
+    rgb, red_count = _mask_red_stamp_pixels(rgb)
+
+    # 3. Detect and whiten standalone grayscale square / round seals (for B&W scans)
+    gray_after = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    gray_stamp_boxes = _detect_grayscale_stamp_boxes(gray_after, qr_boxes)
+    for x0, y0, x1, y1 in gray_stamp_boxes:
+        rgb[y0:y1, x0:x1] = 255
+
+    return (
+        rgb,
+        {
+            "qr_count": len(qr_boxes),
+            "red_stamp_count": red_count,
+            "gray_stamp_count": len(gray_stamp_boxes),
+        },
+    )
+
+
+def preprocess_scan_image(
+    img_rgb: np.ndarray,
+    *,
+    remove_watermark: bool = False,
+    exclude_qr_and_stamps: bool = True,
+) -> np.ndarray:
+    """Run pre-OCR scan cleaning in optimal order:
+    1. Mask QR codes & red/vermilion/grayscale stamps while RGB color is intact.
+    2. Optionally remove security watermarks / background patterns.
+    3. Re-check QR & monochrome stamps on the watermark-cleaned image so QR codes or seals
+       previously obscured by pale green security patterns are also reliably masked.
+    """
+    if img_rgb is None or img_rgb.ndim < 2:
+        return img_rgb
+    out = img_rgb
+    if exclude_qr_and_stamps:
+        out, _ = mask_qr_and_stamps(out)
+    if remove_watermark:
+        out = clean_scan_watermark(out)
+        if exclude_qr_and_stamps:
+            out, _ = mask_qr_and_stamps(out)
+    return out
 
 
 # ---------------------------------------------------------------------------

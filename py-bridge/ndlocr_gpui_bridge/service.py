@@ -27,8 +27,8 @@ from .header_footer import build_markdown_frontmatter, extract_headers_footers
 from .pdf_layout import build_digital_pdf_layout
 from .scan_preprocess import (
     build_scanned_ruled_table_layout,
-    clean_scan_watermark,
     filter_pseudo_separator_lines,
+    preprocess_scan_image,
 )
 from .ruby_processor import (
     apply_ruby_to_page_result,
@@ -234,6 +234,7 @@ class NdlOcrBackendService:
         cfg.setdefault("ruby_mode", "ruby")
         cfg.setdefault("preserve_layout", True)
         cfg.setdefault("remove_watermark", False)
+        cfg.setdefault("exclude_qr_and_stamps", True)
         if self._table_feature is not None:
             cfg.update(self._table_feature.default_config())
         return cfg
@@ -1334,8 +1335,11 @@ class NdlOcrBackendService:
                             if (px1 - px0) < 12 or (py1 - py0) < 12:
                                 continue
                             crop_arr = self._np.ascontiguousarray(rendered_img[py0:py1, px0:px1])
-                            if cfg.get("remove_watermark", False):
-                                crop_arr = clean_scan_watermark(crop_arr)
+                            crop_arr = preprocess_scan_image(
+                                crop_arr,
+                                remove_watermark=bool(cfg.get("remove_watermark", False)),
+                                exclude_qr_and_stamps=bool(cfg.get("exclude_qr_and_stamps", True)),
+                            )
                             crop_name = f"{output_stem}_{page_index + 1:05}_img{reg_idx + 1:02}.png"
                             crop_res = self._ocr._run_ocr_on_image_array(
                                 detector=self._detector,
@@ -1424,8 +1428,11 @@ class NdlOcrBackendService:
                         rendered_img = self._render_pdf_page_from_doc(
                             pdf_doc, page_index, render_scale
                         )
-                        if cfg.get("remove_watermark", False):
-                            rendered_img = clean_scan_watermark(rendered_img)
+                        rendered_img = preprocess_scan_image(
+                            rendered_img,
+                            remove_watermark=bool(cfg.get("remove_watermark", False)),
+                            exclude_qr_and_stamps=bool(cfg.get("exclude_qr_and_stamps", True)),
+                        )
                         page_result = self._ocr._run_ocr_on_image_array(
                             detector=self._detector,
                             recognizer30=self._recognizer30,
@@ -1726,8 +1733,11 @@ class NdlOcrBackendService:
                     },
                 )
                 img = self._load_rgb_image_array(inputpath)
-                if cfg.get("remove_watermark", False):
-                    img = clean_scan_watermark(img)
+                img = preprocess_scan_image(
+                    img,
+                    remove_watermark=bool(cfg.get("remove_watermark", False)),
+                    exclude_qr_and_stamps=bool(cfg.get("exclude_qr_and_stamps", True)),
+                )
                 img_h, img_w = img.shape[:2]
                 imgname = os.path.basename(inputpath)
                 output_stem = os.path.splitext(imgname)[0]
@@ -2086,8 +2096,11 @@ class NdlOcrBackendService:
         output_stem = Path(crop_name).stem
 
         npimg = self._np.asarray(im_crop)
-        if cfg.get("remove_watermark", False):
-            npimg = clean_scan_watermark(npimg)
+        npimg = preprocess_scan_image(
+            npimg,
+            remove_watermark=bool(cfg.get("remove_watermark", False)),
+            exclude_qr_and_stamps=bool(cfg.get("exclude_qr_and_stamps", True)),
+        )
         page_result = self._ocr._run_ocr_on_image_array(
             detector=self._detector,
             recognizer30=self._recognizer30,
@@ -2144,8 +2157,11 @@ class NdlOcrBackendService:
         out_dir = output_dir or self._config.get("selected_output_path") or os.getcwd()
         filename_base = f"captureimg_{time.time_ns()}"
         npimg = self._load_rgb_image_array(image_path)
-        if self._config.get("remove_watermark", False):
-            npimg = clean_scan_watermark(npimg)
+        npimg = preprocess_scan_image(
+            npimg,
+            remove_watermark=bool(self._config.get("remove_watermark", False)),
+            exclude_qr_and_stamps=bool(self._config.get("exclude_qr_and_stamps", True)),
+        )
 
         page_result = self._ocr._run_ocr_on_image_array(
             detector=self._detector,

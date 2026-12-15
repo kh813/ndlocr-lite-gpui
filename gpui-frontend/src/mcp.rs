@@ -128,6 +128,9 @@ impl McpServer {
         if let Some(rw) = args.get("remove_watermark").and_then(Value::as_bool) {
             cfg.insert("remove_watermark".into(), Value::Bool(rw));
         }
+        if let Some(eq) = args.get("exclude_qr_and_stamps").and_then(Value::as_bool) {
+            cfg.insert("exclude_qr_and_stamps".into(), Value::Bool(eq));
+        }
         if let Some(save_obj) = args.get("save_outputs").and_then(Value::as_object) {
             for (k, v) in save_obj {
                 cfg.insert(k.clone(), v.clone());
@@ -263,6 +266,11 @@ impl McpServer {
                             "default": false,
                             "description": "Preprocess scanned images/PDFs to remove pale security watermarks, background patterns, and colored seals (e.g. 履歴事項全部証明書 / official certificates) before OCR and ruled-table reconstruction."
                         },
+                        "exclude_qr_and_stamps": {
+                            "type": "boolean",
+                            "default": true,
+                            "description": "Automatically mask QR codes and official stamps (vermilion seals, square/round seals) before OCR so they are not misread as gibberish."
+                        },
                         "pages": {
                             "type": "string",
                             "description": "Optional 1-based PDF page selection (e.g. '1-3,5')."
@@ -312,6 +320,11 @@ impl McpServer {
                             "type": "boolean",
                             "default": false,
                             "description": "Preprocess scanned images/PDFs to remove pale security watermarks, background patterns, and colored seals (e.g. 履歴事項全部証明書 / official certificates) before OCR and ruled-table reconstruction."
+                        },
+                        "exclude_qr_and_stamps": {
+                            "type": "boolean",
+                            "default": true,
+                            "description": "Automatically mask QR codes and official stamps (vermilion seals, square/round seals) before OCR so they are not misread as gibberish."
                         },
                         "pages": {
                             "type": "string",

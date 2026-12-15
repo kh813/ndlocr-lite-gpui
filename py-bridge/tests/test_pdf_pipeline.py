@@ -1917,6 +1917,113 @@ class TestPdfPipeline(unittest.TestCase):
         self.assertNotIn("LLLLLL", filtered["page_xml"])
         self.assertEqual(len(filtered["json_lines"]), 4)
 
+    def test_mask_qr_and_stamps_removes_qr_red_and_grayscale_seals_preserving_text(
+        self,
+    ) -> None:
+        """Verify QR codes, vermilion/crimson red stamps, and grayscale square/round seals
+        are masked out before OCR while preserving normal black text (including black text
+        overlapped by a red stamp)."""
+        import cv2
+        import numpy as np
+        from PIL import Image, ImageDraw, ImageFont
+        from ndlocr_gpui_bridge.scan_preprocess import (
+            mask_qr_and_stamps,
+            preprocess_scan_image,
+        )
+
+        h, w = 1400, 1000
+        img = np.full((h, w, 3), 255, dtype=np.uint8)
+
+        # 1. Draw real black text at top-left (must stay completely intact!)
+        pil = Image.fromarray(img)
+        draw = ImageDraw.Draw(pil)
+        font = ImageFont.load_default(size=30)
+        draw.text((80, 100), "Tokyo Legal Affairs Bureau", fill=(15, 15, 15), font=font)
+        img = np.array(pil)
+
+        # 2. Draw a realistic 21x21-module QR code (module=6px -> 126x126px) at (100, 980)
+        mod = 6
+        qx, qy = 100, 980
+
+        def _draw_finder(fx: int, fy: int) -> None:
+            cv2.rectangle(img, (fx, fy), (fx + 7 * mod - 1, fy + 7 * mod - 1), (15, 15, 15), -1)
+            cv2.rectangle(
+                img,
+                (fx + mod, fy + mod),
+                (fx + 6 * mod - 1, fy + 6 * mod - 1),
+                (255, 255, 255),
+                -1,
+            )
+            cv2.rectangle(
+                img,
+                (fx + 2 * mod, fy + 2 * mod),
+                (fx + 5 * mod - 1, fy + 5 * mod - 1),
+                (15, 15, 15),
+                -1,
+            )
+
+        _draw_finder(qx, qy)
+        _draw_finder(qx + 14 * mod, qy)
+        _draw_finder(qx, qy + 14 * mod)
+        # Checkerboard QR data modules
+        for mr in range(21):
+            for mc in range(21):
+                if (mr < 8 and mc < 8) or (mr < 8 and mc >= 13) or (mr >= 13 and mc < 8):
+                    continue
+                if (mr * 7 + mc * 13) % 2 == 0:
+                    px0, py0 = qx + mc * mod, qy + mr * mod
+                    cv2.rectangle(img, (px0, py0), (px0 + mod - 1, py0 + mod - 1), (15, 15, 15), -1)
+
+        # 3. Draw a deep crimson/vermilion square 登記官印 at (720, 960..1120) WITH black text overlap
+        crimson = (155, 26, 24)
+        cv2.rectangle(img, (720, 960), (880, 1120), crimson, 6)
+        for sx in range(740, 865, 20):
+            cv2.line(img, (sx, 978), (sx, 1102), crimson, 4)
+        for sy in range(990, 1100, 26):
+            cv2.line(img, (735, sy), (865, sy), crimson, 4)
+        # Black character stroke directly overlapping the left side of the red seal
+        cv2.rectangle(img, (730, 1020), (750, 1065), (18, 18, 18), -1)
+
+        # 4. Draw a grayscale/monochrome square seal (角印) at (420, 980..1100)
+        cv2.rectangle(img, (420, 980), (540, 1100), (25, 25, 25), 5)
+        for sx in range(436, 528, 14):
+            cv2.line(img, (sx, 994), (sx, 1086), (30, 30, 30), 3)
+        for sy in range(1004, 1082, 18):
+            cv2.line(img, (434, sy), (526, sy), (30, 30, 30), 3)
+
+        # 5. Draw a grayscale/monochrome circular seal (丸印) at center (480, 740), r=55
+        cv2.circle(img, (480, 740), 55, (25, 25, 25), 5)
+        for sy in range(704, 780, 16):
+            cv2.line(img, (446, sy), (514, sy), (30, 30, 30), 3)
+        cv2.line(img, (480, 695), (480, 785), (30, 30, 30), 3)
+
+        masked, info = mask_qr_and_stamps(img)
+        self.assertGreaterEqual(info["qr_count"], 1)
+        self.assertGreaterEqual(info["red_stamp_count"], 1)
+        self.assertGreaterEqual(info["gray_stamp_count"], 2)
+
+        # QR region must be completely whitened
+        self.assertGreater(float(np.mean(masked[qy : qy + 21 * mod, qx : qx + 21 * mod])), 250.0)
+        # Red seal standalone interior must be whitened
+        self.assertGreater(float(np.mean(masked[975:1105, 780:865])), 250.0)
+        # Black text overlapped by the red seal must remain dark!
+        self.assertLess(int(masked[1040, 740, 0]), 80)
+        # Grayscale square seal & round seal must be completely whitened
+        self.assertGreater(float(np.mean(masked[980:1100, 420:540])), 250.0)
+        self.assertGreater(float(np.mean(masked[690:790, 430:530])), 250.0)
+        # Normal top-left black text must remain untouched!
+        orig_text_dark = int(np.sum(img[95:145, 75:520, 0] < 100))
+        after_text_dark = int(np.sum(masked[95:145, 75:520, 0] < 100))
+        self.assertEqual(orig_text_dark, after_text_dark)
+        self.assertGreater(after_text_dark, 200)
+
+        # Combined preprocess_scan_image (with watermark removal also enabled) must also stay clean
+        cleaned = preprocess_scan_image(
+            img, remove_watermark=True, exclude_qr_and_stamps=True
+        )
+        self.assertGreater(float(np.mean(cleaned[qy : qy + 21 * mod, qx : qx + 21 * mod])), 250.0)
+        self.assertLess(int(cleaned[1040, 740, 0]), 90)
+
     @unittest.skipUnless(
         os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
         "Set NDLOCR_RUN_MODEL_TESTS=1 to run full real-ONNX mixed PDF test",

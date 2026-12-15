@@ -98,6 +98,10 @@ _EXTRA_TRANSLATIONS = {
         "ja": "透かし・地紋を除去（履歴事項全部証明書・登記簿等のスキャン向け）",
         "en": "Remove watermarks & background patterns (for scanned official certificates)",
     },
+    "exclude_qr_and_stamps_label": {
+        "ja": "QRコード・印鑑を文字起こし対象から除外する（推奨）",
+        "en": "Exclude QR codes and stamps from OCR (recommended)",
+    },
     "writing_direction_label": {
         "ja": "文書の書字方向（縦書き／横書き）",
         "en": "Document writing direction",
@@ -207,6 +211,11 @@ def build_settings_schema(
             "key": "remove_watermark",
             "type": "bool",
             "label": t["remove_watermark_label"],
+        },
+        {
+            "key": "exclude_qr_and_stamps",
+            "type": "bool",
+            "label": t["exclude_qr_and_stamps_label"],
         },
         {
             "key": "text_daisy",
