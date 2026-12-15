@@ -638,6 +638,60 @@ class NdlOcrBackendService:
         )
         return self._build_result_markdown(page_result, fragments)
 
+    def _table_item_to_html(self, item: Dict[str, Any], page_result: Dict[str, Any]) -> Optional[str]:
+        if not isinstance(item, dict) or item.get("error"):
+            return None
+        if item.get("html"):
+            return str(item["html"])
+        cells = item.get("cells")
+        if cells and self._table_feature is not None:
+            try:
+                return str(
+                    self._table_feature.engine.cells_to_html(
+                        list(cells),
+                        page_result.get("json_lines") or [],
+                        table_bbox=item.get("layout_bbox"),
+                    )
+                )
+            except Exception:
+                return None
+        return None
+
+    def _build_docx_page_payload(
+        self,
+        label: str,
+        page_result: Dict[str, Any],
+        page_tables: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Build a page dict for `write_docx_document` with inline rowspan/colspan Word tables."""
+        valid_tables: List[Tuple[Dict[str, Any], str]] = []
+        for item in page_tables or []:
+            tbl_html = self._table_item_to_html(item, page_result)
+            if tbl_html:
+                valid_tables.append((item, tbl_html))
+
+        if valid_tables and self._table_feature is not None and page_result.get("page_xml"):
+            fragments = self._table_feature.markdown_fragments([item for item, _ in valid_tables])
+            table_tokens: Dict[str, str] = {}
+            for fragment, (_, tbl_html) in zip(fragments, valid_tables):
+                token = f"NDLOCRDOCXTABLE{uuid4().hex}"
+                table_tokens[token] = tbl_html
+                fragment["markdown"] = token
+            structured_text = self._build_result_markdown(page_result, fragments)
+            return {
+                "label": label,
+                "text": structured_text,
+                "table_tokens": table_tokens,
+                "markdown_source": True,
+            }
+
+        return {
+            "label": label,
+            "text": str(page_result.get("text") or ""),
+            "table_htmls": [tbl_html for _, tbl_html in valid_tables],
+            "markdown_source": False,
+        }
+
     def _build_output_html(
         self,
         document_name: str,
@@ -1144,15 +1198,11 @@ class NdlOcrBackendService:
                         else p_idx + 1
                     )
                     docx_pages.append(
-                        {
-                            "label": f"{pdf_path_obj.name} — Page {orig_page_num}",
-                            "text": p_res.get("text", ""),
-                            "table_htmls": [
-                                str(t.get("html", ""))
-                                for t in p_tables
-                                if isinstance(t, dict) and t.get("html")
-                            ],
-                        }
+                        self._build_docx_page_payload(
+                            f"{pdf_path_obj.name} — Page {orig_page_num}",
+                            p_res,
+                            p_tables,
+                        )
                     )
                 write_docx_document(
                     Path(outputpath, f"{output_stem}.docx"),
@@ -1297,35 +1347,20 @@ class NdlOcrBackendService:
                         output_md,
                         encoding="utf-8",
                     )
+                docx_page_payload = self._build_docx_page_payload(
+                    imgname,
+                    page_result,
+                    page_tables,
+                )
                 if cfg.get("docx", False) and len(self._standalone_image_paths) == 1:
                     write_docx_document(
                         Path(outputpath, f"{output_stem}.docx"),
-                        [
-                            {
-                                "label": imgname,
-                                "text": page_result["text"],
-                                "table_htmls": [
-                                    str(t.get("html", ""))
-                                    for t in page_tables
-                                    if isinstance(t, dict) and t.get("html")
-                                ],
-                            }
-                        ],
+                        [docx_page_payload],
                         include_page_headers=False,
                     )
                 batch_image_texts.append(page_result["text"])
                 batch_image_mds.append(output_md)
-                batch_image_docx_pages.append(
-                    {
-                        "label": imgname,
-                        "text": page_result["text"],
-                        "table_htmls": [
-                            str(t.get("html", ""))
-                            for t in page_tables
-                            if isinstance(t, dict) and t.get("html")
-                        ],
-                    }
-                )
+                batch_image_docx_pages.append(docx_page_payload)
                 if cfg.get("html", False):
                     Path(per_img_dir, f"{output_stem}.html").write_text(
                         self._build_output_html(imgname, [(page_result, page_tables)]),

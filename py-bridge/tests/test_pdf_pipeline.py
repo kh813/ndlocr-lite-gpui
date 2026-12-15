@@ -409,6 +409,157 @@ class TestPdfPipeline(unittest.TestCase):
                 self.assertIn("100", xml_str)
                 self.assertEqual(xml_str.count('w:type="page"'), 1)
 
+    def test_docx_writer_registry_style_rowspan_colspan_and_inline_placement(self) -> None:
+        """Verify complex Japanese registry (登記簿) tables with rowspan, colspan,
+        multi-line <br> cells, and inline placement produce strictly valid OOXML."""
+        w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        registry_html = """
+        <table class="tablecenternet">
+          <tbody>
+            <tr>
+              <th colspan="3">表題部（土地の表示）</th>
+            </tr>
+            <tr>
+              <td rowspan="2">所在</td>
+              <td>東京都千代田区<br>永田町一丁目</td>
+              <td>地番 1番</td>
+            </tr>
+            <tr>
+              <td colspan="2">地目 宅地 / 地積 123.45㎡</td>
+            </tr>
+            <tr>
+              <td rowspan="2" colspan="2">甲区（所有権に関する事項）<br>順位番号 1</td>
+              <td>所有権移転</td>
+            </tr>
+            <tr>
+              <td>所有者 山田太郎</td>
+            </tr>
+          </tbody>
+        </table>
+        """
+        token = "NDLOCRDOCXTABLE_REGISTRY_1"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "tokibo.docx"
+            write_docx_document(
+                target,
+                [
+                    {
+                        "label": "Page 1",
+                        "text": f"# 全部事項証明書\n\n{token}\n\n以上",
+                        "table_tokens": {token: registry_html},
+                        "markdown_source": True,
+                    }
+                ],
+                include_page_headers=False,
+            )
+            with zipfile.ZipFile(target, "r") as zf:
+                xml_bytes = zf.read("word/document.xml")
+                root = ET.fromstring(xml_bytes)
+                xml_str = xml_bytes.decode("utf-8")
+
+                # Verify inline placement order & no leaked tokens or markdown markers
+                self.assertNotIn(token, xml_str)
+                self.assertNotIn("# 全部事項証明書", xml_str)
+                self.assertLess(xml_str.index("全部事項証明書"), xml_str.index("<w:tbl>"))
+                self.assertLess(xml_str.index("</w:tbl>"), xml_str.index("以上"))
+
+                # Verify gridSpan (colspan) and vMerge (rowspan) elements
+                self.assertIn('<w:gridSpan w:val="3"/>', xml_str)
+                self.assertIn('<w:gridSpan w:val="2"/>', xml_str)
+                self.assertIn('<w:vMerge w:val="restart"/>', xml_str)
+                self.assertIn("<w:vMerge/>", xml_str)
+                self.assertIn("東京都千代田区", xml_str)
+                self.assertIn("永田町一丁目", xml_str)
+                self.assertIn("所有者 山田太郎", xml_str)
+
+                # Strict OOXML invariant: every <w:tr> must sum to the exact grid column count (3)
+                tbl = root.find(f".//{w_ns}tbl")
+                assert tbl is not None
+                grid_cols = tbl.findall(f"{w_ns}tblGrid/{w_ns}gridCol")
+                self.assertEqual(len(grid_cols), 3)
+                for row_idx, tr in enumerate(tbl.findall(f"{w_ns}tr")):
+                    col_sum = 0
+                    for tc in tr.findall(f"{w_ns}tc"):
+                        gs = tc.find(f"{w_ns}tcPr/{w_ns}gridSpan")
+                        col_sum += int(gs.attrib[f"{w_ns}val"]) if gs is not None else 1
+                        # Every cell must contain at least one <w:p> per OOXML spec
+                        self.assertGreaterEqual(len(tc.findall(f"{w_ns}p")), 1)
+                    self.assertEqual(col_sum, 3, f"Row {row_idx} column width mismatch")
+
+    def test_service_builds_docx_with_inline_tablecenternet_tables_without_duplication(self) -> None:
+        """Verify NdlOcrBackendService wires TableCenterNet cells/HTML inline into .docx
+        without duplicating cell text in surrounding paragraphs."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                svc._load_runtime_modules()
+
+                page_xml = (
+                    '<PAGE IMAGENAME="reg.png" WIDTH="800" HEIGHT="1000">'
+                    '<LINE TYPE="本文" ORDER="0" X="50" Y="40" WIDTH="300" HEIGHT="30" CONF="0.99" STRING="登記簿見出し"/>'
+                    '<BLOCK TYPE="表組" X="40" Y="100" WIDTH="700" HEIGHT="300">'
+                    '<LINE TYPE="本文" ORDER="1" X="60" Y="120" WIDTH="100" HEIGHT="25" CONF="0.99" STRING="所在"/>'
+                    '<LINE TYPE="本文" ORDER="2" X="220" Y="120" WIDTH="200" HEIGHT="25" CONF="0.99" STRING="千代田区1-1"/>'
+                    "</BLOCK>"
+                    '<LINE TYPE="本文" ORDER="3" X="50" Y="460" WIDTH="200" HEIGHT="30" CONF="0.99" STRING="末尾注記"/>'
+                    "</PAGE>"
+                )
+                page_result = {
+                    "page_xml": page_xml,
+                    "text": "登記簿見出し\n所在\n千代田区1-1\n末尾注記",
+                    "json_lines": [
+                        {"id": 1, "boundingBox": [[60, 120], [60, 145], [160, 120], [160, 145]], "text": "所在"},
+                        {"id": 2, "boundingBox": [[220, 120], [220, 145], [420, 120], [420, 145]], "text": "千代田区1-1"},
+                    ],
+                }
+                # Pass a TableCenterNet-style table dict with `cells` ONLY (no prebuilt `html` key)
+                page_tables = [
+                    {
+                        "table_index": 1,
+                        "layout_bbox": [40, 100, 740, 400],
+                        "cells": [
+                            {
+                                "score": 0.98,
+                                "bbox": [50, 110, 180, 260],
+                                "logic_axis_0based": [0, 0, 0, 1],
+                                "_ocr_lines": [{"id": 1, "boundingBox": [[60, 120], [60, 145], [160, 120], [160, 145]], "text": "所在"}],
+                            },
+                            {
+                                "score": 0.97,
+                                "bbox": [190, 110, 720, 180],
+                                "logic_axis_0based": [1, 2, 0, 0],
+                                "_ocr_lines": [{"id": 2, "boundingBox": [[220, 120], [220, 145], [420, 120], [420, 145]], "text": "千代田区1-1"}],
+                            },
+                            {
+                                "score": 0.96,
+                                "bbox": [190, 190, 720, 260],
+                                "logic_axis_0based": [1, 2, 1, 1],
+                                "_ocr_lines": [{"id": 3, "boundingBox": [[220, 200], [220, 225], [420, 200], [420, 225]], "text": "宅地"}],
+                            },
+                        ],
+                    }
+                ]
+                payload = svc._build_docx_page_payload("reg.png", page_result, page_tables)
+                out_docx = Path(tmpdir) / "reg.docx"
+                write_docx_document(out_docx, [payload], include_page_headers=False)
+
+                with zipfile.ZipFile(out_docx, "r") as zf:
+                    xml_str = zf.read("word/document.xml").decode("utf-8")
+                    ET.fromstring(xml_str.encode("utf-8"))
+                    self.assertIn("<w:tbl>", xml_str)
+                    self.assertIn('<w:vMerge w:val="restart"/>', xml_str)
+                    self.assertIn('<w:gridSpan w:val="2"/>', xml_str)
+                    self.assertLess(xml_str.index("登記簿見出し"), xml_str.index("<w:tbl>"))
+                    self.assertLess(xml_str.index("</w:tbl>"), xml_str.index("末尾注記"))
+                    # Table text must appear ONLY inside <w:tbl>, not duplicated outside
+                    before_tbl = xml_str.split("<w:tbl>")[0]
+                    after_tbl = xml_str.split("</w:tbl>")[-1]
+                    self.assertNotIn("千代田区1-1", before_tbl)
+                    self.assertNotIn("千代田区1-1", after_tbl)
+            finally:
+                svc.cleanup()
+
     def test_multi_image_directory_creates_subfolder_and_merged_docx_md_txt(self) -> None:
         from unittest import mock
 

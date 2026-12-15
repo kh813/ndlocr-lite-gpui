@@ -1,19 +1,28 @@
 """Zero-dependency OOXML Word (.docx) exporter for NDLOCR-Lite Alt.
 
 Generates standards-compliant `.docx` documents using only Python's standard
-library (`zipfile` + `xml`), inserting real Word page breaks (`<w:br w:type="page"/>`)
-between pages so multi-page PDFs and multi-image batches open cleanly in
-Microsoft Word, Apple Pages, LibreOffice Writer, and Google Docs.
+library (`zipfile` + `xml`), supporting:
+- Real Word page breaks (`<w:br w:type="page"/>`) between pages
+- Native Word tables (`<w:tbl>`) with full `colspan` (`<w:gridSpan>`) and
+  `rowspan` (`<w:vMerge>`) merged-cell reproduction for complex documents
+  such as Japanese real-estate/corporate registries (登記簿)
+- Inline table placement via placeholder tokens so tables appear in their
+  exact reading-order position without duplicating cell text
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+import re
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape as xml_escape
 import zipfile
 
+
+# A4 portrait page width (11906 twips) minus 1 inch left/right margins (2 * 1440)
+_A4_CONTENT_WIDTH_TWIPS = 9026
 
 _CONTENT_TYPES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -42,24 +51,36 @@ _STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <w:rPrDefault>
       <w:rPr>
         <w:rFonts w:ascii="Yu Gothic" w:hAnsi="Yu Gothic" w:eastAsia="Yu Gothic" w:cs="Yu Gothic"/>
-        <w:sz w:val="21"/>
-        <w:szCs w:val="21"/>
+        <w:sz w:val="20"/>
+        <w:szCs w:val="20"/>
       </w:rPr>
     </w:rPrDefault>
     <w:pPrDefault>
       <w:pPr>
-        <w:spacing w:after="100" w:line="276" w:lineRule="auto"/>
+        <w:spacing w:after="80" w:line="264" w:lineRule="auto"/>
       </w:pPr>
     </w:pPrDefault>
   </w:docDefaults>
   <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
     <w:name w:val="Normal"/>
   </w:style>
+  <w:style w:type="paragraph" w:styleId="SectionHeading">
+    <w:name w:val="SectionHeading"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr>
+      <w:spacing w:before="140" w:after="80"/>
+    </w:pPr>
+    <w:rPr>
+      <w:b/>
+      <w:sz w:val="24"/>
+      <w:szCs w:val="24"/>
+    </w:rPr>
+  </w:style>
   <w:style w:type="paragraph" w:styleId="PageHeading">
     <w:name w:val="PageHeading"/>
     <w:basedOn w:val="Normal"/>
     <w:pPr>
-      <w:spacing w:before="0" w:after="160"/>
+      <w:spacing w:before="0" w:after="140"/>
       <w:pBdr>
         <w:bottom w:val="single" w:sz="4" w:space="4" w:color="CBD5E1"/>
       </w:pBdr>
@@ -68,10 +89,13 @@ _STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
       <w:b/>
       <w:color w:val="475569"/>
       <w:sz w:val="18"/>
+      <w:szCs w:val="18"/>
     </w:rPr>
   </w:style>
 </w:styles>
 """
+
+_MD_ESCAPED_PUNCT_RE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|>~])")
 
 
 def _sanitize_xml_text(text: str) -> str:
@@ -79,49 +103,116 @@ def _sanitize_xml_text(text: str) -> str:
     out: List[str] = []
     for ch in text:
         cp = ord(ch)
-        if cp in (0x09, 0x0A, 0x0D) or (0x20 <= cp <= 0xD7FF) or (0xE000 <= cp <= 0xFFFD) or (0x10000 <= cp <= 0x10FFFF):
+        if (
+            cp in (0x09, 0x0A, 0x0D)
+            or (0x20 <= cp <= 0xD7FF)
+            or (0xE000 <= cp <= 0xFFFD)
+            or (0x10000 <= cp <= 0x10FFFF)
+        ):
             out.append(ch)
     return "".join(out)
 
 
-def _w_paragraph(text: str, *, style: Optional[str] = None) -> str:
+def _unescape_markdown_inline(text: str) -> str:
+    return _MD_ESCAPED_PUNCT_RE.sub(r"\1", text)
+
+
+def _w_paragraph(
+    text: str,
+    *,
+    style: Optional[str] = None,
+    bold: bool = False,
+    compact: bool = False,
+) -> str:
     safe = xml_escape(_sanitize_xml_text(text))
-    ppr = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>' if style else ""
+    ppr_inner = ""
+    if style:
+        ppr_inner += f'<w:pStyle w:val="{style}"/>'
+    if compact:
+        ppr_inner += '<w:spacing w:before="0" w:after="20" w:line="240" w:lineRule="auto"/>'
+    ppr = f"<w:pPr>{ppr_inner}</w:pPr>" if ppr_inner else ""
     if not safe:
         return f"<w:p>{ppr}</w:p>"
-    return f'<w:p>{ppr}<w:r><w:t xml:space="preserve">{safe}</w:t></w:r></w:p>'
+    rpr = "<w:rPr><w:b/></w:rPr>" if bold else ""
+    return f'<w:p>{ppr}<w:r>{rpr}<w:t xml:space="preserve">{safe}</w:t></w:r></w:p>'
 
 
 def _w_page_break() -> str:
     return '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
 
 
-class _SimpleHtmlTableParser(HTMLParser):
+@dataclass
+class _ParsedCell:
+    lines: List[str]
+    rowspan: int
+    colspan: int
+    is_header: bool
+
+
+class _HtmlTableGridParser(HTMLParser):
+    """Parse HTML `<table>` preserving `rowspan`, `colspan`, `<th>`, and `<br>` lines."""
+
     def __init__(self) -> None:
-        super().__init__()
-        self.rows: List[List[str]] = []
+        super().__init__(convert_charrefs=True)
+        self.rows: List[List[_ParsedCell]] = []
         self._in_row = False
         self._in_cell = False
-        self._current_row: List[str] = []
-        self._cell_parts: List[str] = []
+        self._cell_is_header = False
+        self._cell_rowspan = 1
+        self._cell_colspan = 1
+        self._current_row: List[_ParsedCell] = []
+        self._cell_lines: List[str] = []
+        self._current_line_parts: List[str] = []
 
-    def handle_starttag(self, tag: str, attrs: Any) -> None:
+    @staticmethod
+    def _parse_span(raw: Optional[str]) -> int:
+        if not raw:
+            return 1
+        try:
+            return max(1, min(256, int(raw.strip())))
+        except (TypeError, ValueError):
+            return 1
+
+    def _flush_cell_line(self) -> None:
+        line = "".join(self._current_line_parts).strip()
+        self._current_line_parts = []
+        if line or self._cell_lines:
+            self._cell_lines.append(line)
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         t = tag.lower()
         if t == "tr":
             self._in_row = True
             self._current_row = []
         elif t in ("td", "th") and self._in_row:
+            attr_map = {k.lower(): v for k, v in attrs}
             self._in_cell = True
-            self._cell_parts = []
+            self._cell_is_header = t == "th"
+            self._cell_rowspan = self._parse_span(attr_map.get("rowspan"))
+            self._cell_colspan = self._parse_span(attr_map.get("colspan"))
+            self._cell_lines = []
+            self._current_line_parts = []
         elif t == "br" and self._in_cell:
-            self._cell_parts.append(" ")
+            self._flush_cell_line()
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
         if t in ("td", "th") and self._in_cell:
-            self._current_row.append("".join(self._cell_parts).strip())
+            self._flush_cell_line()
+            # Drop trailing empty lines while keeping intentional internal breaks
+            while self._cell_lines and not self._cell_lines[-1]:
+                self._cell_lines.pop()
+            self._current_row.append(
+                _ParsedCell(
+                    lines=self._cell_lines if self._cell_lines else [""],
+                    rowspan=self._cell_rowspan,
+                    colspan=self._cell_colspan,
+                    is_header=self._cell_is_header,
+                )
+            )
             self._in_cell = False
-            self._cell_parts = []
+            self._cell_lines = []
+            self._current_line_parts = []
         elif t == "tr" and self._in_row:
             if self._current_row:
                 self.rows.append(self._current_row)
@@ -129,11 +220,21 @@ class _SimpleHtmlTableParser(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         if self._in_cell:
-            self._cell_parts.append(data)
+            # Normalize embedded newlines inside HTML source without collapsing intentional spaces
+            cleaned = data.replace("\r\n", "\n").replace("\r", "\n")
+            if "\n" in cleaned:
+                parts = cleaned.split("\n")
+                for idx, part in enumerate(parts):
+                    if idx > 0:
+                        self._flush_cell_line()
+                    self._current_line_parts.append(part)
+            else:
+                self._current_line_parts.append(cleaned)
 
 
-def _w_table_from_html(table_html: str) -> str:
-    parser = _SimpleHtmlTableParser()
+def html_table_to_ooxml(table_html: str) -> str:
+    """Convert an HTML table (with optional rowspan/colspan) into an OOXML `<w:tbl>` string."""
+    parser = _HtmlTableGridParser()
     try:
         parser.feed(table_html)
     except Exception:
@@ -141,34 +242,178 @@ def _w_table_from_html(table_html: str) -> str:
     if not parser.rows:
         return ""
 
-    max_cols = max(len(r) for r in parser.rows)
-    if max_cols <= 0:
+    # Build a 2D logical grid resolving all rowspan & colspan placements cleanly.
+    # Each entry in `slots[(r, c)]` is one of:
+    #   ("start", colspan, has_vmerge, lines, is_header)
+    #   ("vmerge_cont", colspan, True, [], is_header)
+    #   ("covered", 0, False, [], False)  -- horizontal continuation covered by gridSpan
+    slots: Dict[Tuple[int, int], Tuple[str, int, bool, List[str], bool]] = {}
+    num_rows = len(parser.rows)
+    max_col = 0
+
+    for r_idx, row in enumerate(parser.rows):
+        c_idx = 0
+        for cell in row:
+            while (r_idx, c_idx) in slots:
+                c_idx += 1
+
+            # Clamp rowspan so it never exceeds actual rows (avoid dangling vMerge beyond table)
+            rspan = min(cell.rowspan, max(1, num_rows - r_idx))
+            cspan = cell.colspan
+            has_vmerge = rspan > 1
+
+            for dr in range(rspan):
+                rr = r_idx + dr
+                if dr == 0:
+                    slots[(rr, c_idx)] = ("start", cspan, has_vmerge, cell.lines, cell.is_header)
+                else:
+                    slots[(rr, c_idx)] = ("vmerge_cont", cspan, True, [], cell.is_header)
+                for dc in range(1, cspan):
+                    slots[(rr, c_idx + dc)] = ("covered", 0, False, [], False)
+
+            max_col = max(max_col, c_idx + cspan)
+            c_idx += cspan
+
+    if max_col <= 0:
         return ""
 
+    col_width = max(400, _A4_CONTENT_WIDTH_TWIPS // max_col)
+    grid_cols_xml = "".join(f'<w:gridCol w:w="{col_width}"/>' for _ in range(max_col))
+
     rows_xml: List[str] = []
-    for row in parser.rows:
-        padded = list(row) + [""] * (max_cols - len(row))
-        cells_xml = "".join(
-            f"<w:tc><w:tcPr><w:tcW w:w=\"0\" w:type=\"auto\"/></w:tcPr>{_w_paragraph(cell)}</w:tc>"
-            for cell in padded
-        )
-        rows_xml.append(f"<w:tr>{cells_xml}</w:tr>")
+    for r_idx in range(num_rows):
+        cells_xml: List[str] = []
+        c_idx = 0
+        while c_idx < max_col:
+            slot = slots.get((r_idx, c_idx))
+            if slot is None:
+                # Unfilled trailing slot in a ragged row
+                cells_xml.append(
+                    f'<w:tc><w:tcPr><w:tcW w:w="{col_width}" w:type="dxa"/></w:tcPr>'
+                    f"{_w_paragraph('', compact=True)}</w:tc>"
+                )
+                c_idx += 1
+                continue
+
+            kind, cspan, has_vmerge, lines, is_header = slot
+            if kind == "covered":
+                c_idx += 1
+                continue
+
+            cell_w = col_width * max(1, cspan)
+            tcpr_parts = [f'<w:tcW w:w="{cell_w}" w:type="dxa"/>']
+            if cspan > 1:
+                tcpr_parts.append(f'<w:gridSpan w:val="{cspan}"/>')
+            if kind == "start" and has_vmerge:
+                tcpr_parts.append('<w:vMerge w:val="restart"/>')
+            elif kind == "vmerge_cont":
+                tcpr_parts.append("<w:vMerge/>")
+            if is_header:
+                tcpr_parts.append('<w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/>')
+            tcpr_parts.append('<w:vAlign w:val="top"/>')
+            tcpr = f"<w:tcPr>{''.join(tcpr_parts)}</w:tcPr>"
+
+            if kind == "vmerge_cont":
+                content_xml = _w_paragraph("", compact=True)
+            else:
+                content_xml = "".join(
+                    _w_paragraph(ln, bold=is_header, compact=True)
+                    for ln in (lines or [""])
+                )
+
+            cells_xml.append(f"<w:tc>{tcpr}{content_xml}</w:tc>")
+            c_idx += max(1, cspan)
+
+        rows_xml.append(f"<w:tr>{''.join(cells_xml)}</w:tr>")
 
     return (
         "<w:tbl>"
         "<w:tblPr>"
+        f'<w:tblW w:w="{col_width * max_col}" w:type="dxa"/>'
+        '<w:tblLayout w:type="fixed"/>'
         "<w:tblBorders>"
-        '<w:top w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>'
-        '<w:left w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>'
-        '<w:bottom w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>'
-        '<w:right w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>'
-        '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
-        '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+        '<w:top w:val="single" w:sz="6" w:space="0" w:color="64748B"/>'
+        '<w:left w:val="single" w:sz="6" w:space="0" w:color="64748B"/>'
+        '<w:bottom w:val="single" w:sz="6" w:space="0" w:color="64748B"/>'
+        '<w:right w:val="single" w:sz="6" w:space="0" w:color="64748B"/>'
+        '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>'
+        '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>'
         "</w:tblBorders>"
+        "<w:tblCellMar>"
+        '<w:top w:w="60" w:type="dxa"/>'
+        '<w:left w:w="100" w:type="dxa"/>'
+        '<w:bottom w:w="60" w:type="dxa"/>'
+        '<w:right w:w="100" w:type="dxa"/>'
+        "</w:tblCellMar>"
         "</w:tblPr>"
+        f"<w:tblGrid>{grid_cols_xml}</w:tblGrid>"
         + "".join(rows_xml)
         + "</w:tbl>"
     )
+
+
+def _render_text_block_to_ooxml(
+    text: str,
+    *,
+    table_tokens: Optional[Dict[str, str]] = None,
+    markdown_source: bool = False,
+) -> List[str]:
+    """Render plain or token-annotated Markdown text into OOXML paragraphs and inline `<w:tbl>`."""
+    parts: List[str] = []
+    tokens = table_tokens or {}
+    used_tokens: set[str] = set()
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    for raw_line in normalized.split("\n"):
+        stripped = raw_line.strip()
+        if stripped in tokens:
+            tbl_xml = html_table_to_ooxml(tokens[stripped])
+            if tbl_xml:
+                parts.append(tbl_xml)
+                parts.append(_w_paragraph("", compact=True))
+            used_tokens.add(stripped)
+            continue
+
+        # Check if a token appears embedded inside a line
+        matched_inline = None
+        for tok in tokens:
+            if tok in raw_line:
+                matched_inline = tok
+                break
+        if matched_inline is not None:
+            before, _, after = raw_line.partition(matched_inline)
+            if before.strip():
+                clean_b = _unescape_markdown_inline(before.strip()) if markdown_source else before.strip()
+                parts.append(_w_paragraph(clean_b))
+            tbl_xml = html_table_to_ooxml(tokens[matched_inline])
+            if tbl_xml:
+                parts.append(tbl_xml)
+                parts.append(_w_paragraph("", compact=True))
+            used_tokens.add(matched_inline)
+            if after.strip():
+                clean_a = _unescape_markdown_inline(after.strip()) if markdown_source else after.strip()
+                parts.append(_w_paragraph(clean_a))
+            continue
+
+        if markdown_source and stripped.startswith("#"):
+            heading_match = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+            if heading_match:
+                heading_text = _unescape_markdown_inline(heading_match.group(2).strip())
+                parts.append(_w_paragraph(heading_text, style="SectionHeading"))
+                continue
+
+        line_out = _unescape_markdown_inline(raw_line) if markdown_source else raw_line
+        parts.append(_w_paragraph(line_out))
+
+    # Append any table tokens that were not matched inline so no recognized table is ever lost
+    for tok, tbl_html in tokens.items():
+        if tok not in used_tokens:
+            tbl_xml = html_table_to_ooxml(tbl_html)
+            if tbl_xml:
+                parts.append(tbl_xml)
+                parts.append(_w_paragraph("", compact=True))
+
+    return parts
 
 
 def write_docx_document(
@@ -179,10 +424,12 @@ def write_docx_document(
 ) -> Path:
     """Write one or more OCR/extracted pages into a `.docx` file with Word page breaks.
 
-    Each element of `pages` should contain:
-      - `text`: plain text string
+    Each element of `pages` may contain:
+      - `text`: plain text string (or token-annotated structured text when `table_tokens` is set)
       - `label` (optional): page title / filename displayed when `len(pages) > 1`
-      - `table_htmls` (optional): list of HTML table strings to render as native Word tables
+      - `table_tokens` (optional): mapping `{placeholder_token: html_table_str}` for inline tables
+      - `markdown_source` (optional): True when `text` came from `build_markdown_text_from_xml`
+      - `table_htmls` (optional): fallback list of HTML table strings appended at the end of the page
     """
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -198,16 +445,23 @@ def write_docx_document(
             label = str(page.get("label") or f"Page {idx + 1}")
             body_parts.append(_w_paragraph(label, style="PageHeading"))
 
-        text = str(page.get("text") or "").replace("\r\n", "\n").replace("\r", "\n")
-        lines = text.split("\n")
-        for line in lines:
-            body_parts.append(_w_paragraph(line))
+        text = str(page.get("text") or "")
+        table_tokens = page.get("table_tokens")
+        markdown_source = bool(page.get("markdown_source", False))
+
+        body_parts.extend(
+            _render_text_block_to_ooxml(
+                text,
+                table_tokens=table_tokens if isinstance(table_tokens, dict) else None,
+                markdown_source=markdown_source,
+            )
+        )
 
         for table_html in page.get("table_htmls") or []:
-            tbl_xml = _w_table_from_html(str(table_html))
+            tbl_xml = html_table_to_ooxml(str(table_html))
             if tbl_xml:
                 body_parts.append(tbl_xml)
-                body_parts.append(_w_paragraph(""))
+                body_parts.append(_w_paragraph("", compact=True))
 
     if not body_parts:
         body_parts.append(_w_paragraph(""))
