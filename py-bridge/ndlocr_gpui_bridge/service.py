@@ -25,6 +25,7 @@ from .docx_writer import write_docx_document
 from .flet_stub import ensure_flet_stub
 from .header_footer import build_markdown_frontmatter, extract_headers_footers
 from .pdf_layout import build_digital_pdf_layout
+from .scan_preprocess import build_scanned_ruled_table_layout, clean_scan_watermark
 from .ruby_processor import (
     apply_ruby_to_page_result,
     normalize_ruby_mode,
@@ -228,6 +229,7 @@ class NdlOcrBackendService:
         cfg.setdefault("writing_direction", "auto")
         cfg.setdefault("ruby_mode", "ruby")
         cfg.setdefault("preserve_layout", True)
+        cfg.setdefault("remove_watermark", False)
         if self._table_feature is not None:
             cfg.update(self._table_feature.default_config())
         return cfg
@@ -1328,6 +1330,8 @@ class NdlOcrBackendService:
                             if (px1 - px0) < 12 or (py1 - py0) < 12:
                                 continue
                             crop_arr = self._np.ascontiguousarray(rendered_img[py0:py1, px0:px1])
+                            if cfg.get("remove_watermark", False):
+                                crop_arr = clean_scan_watermark(crop_arr)
                             crop_name = f"{output_stem}_{page_index + 1:05}_img{reg_idx + 1:02}.png"
                             crop_res = self._ocr._run_ocr_on_image_array(
                                 detector=self._detector,
@@ -1411,6 +1415,8 @@ class NdlOcrBackendService:
                         rendered_img = self._render_pdf_page_from_doc(
                             pdf_doc, page_index, render_scale
                         )
+                        if cfg.get("remove_watermark", False):
+                            rendered_img = clean_scan_watermark(rendered_img)
                         page_result = self._ocr._run_ocr_on_image_array(
                             detector=self._detector,
                             recognizer30=self._recognizer30,
@@ -1441,7 +1447,19 @@ class NdlOcrBackendService:
                         page_result["strategy"] = "full_ocr"
                         page_result["embedded_char_count"] = analysis.embedded_char_count
                         page_result["ocr_image_count"] = analysis.total_image_count
-                        if self._should_run_table_structure(cfg=cfg):
+                        ruled_table_hit = False
+                        if cfg.get("table_structure", True):
+                            ruled_res = build_scanned_ruled_table_layout(
+                                rendered_img, page_result
+                            )
+                            if ruled_res is not None:
+                                r_elems, r_md, _r_plain, _r_cnt = ruled_res
+                                page_result["layout_elements"] = r_elems
+                                page_result["layout_markdown"] = r_md
+                                page_result["markdown_text"] = r_md
+                                page_result["markdown"] = r_md
+                                ruled_table_hit = True
+                        if not ruled_table_hit and self._should_run_table_structure(cfg=cfg):
                             page_result, page_tables = self._table_feature.infer(
                                 rendered_img,
                                 page_result,
@@ -1694,6 +1712,8 @@ class NdlOcrBackendService:
                     },
                 )
                 img = self._load_rgb_image_array(inputpath)
+                if cfg.get("remove_watermark", False):
+                    img = clean_scan_watermark(img)
                 img_h, img_w = img.shape[:2]
                 imgname = os.path.basename(inputpath)
                 output_stem = os.path.splitext(imgname)[0]
@@ -1726,7 +1746,17 @@ class NdlOcrBackendService:
                     markdown_builder=self._ocr.build_markdown_text_from_page,
                 )
                 page_tables = []
-                if self._should_run_table_structure(cfg=cfg):
+                ruled_table_hit = False
+                if cfg.get("table_structure", True):
+                    ruled_res = build_scanned_ruled_table_layout(img, page_result)
+                    if ruled_res is not None:
+                        r_elems, r_md, _r_plain, _r_cnt = ruled_res
+                        page_result["layout_elements"] = r_elems
+                        page_result["layout_markdown"] = r_md
+                        page_result["markdown_text"] = r_md
+                        page_result["markdown"] = r_md
+                        ruled_table_hit = True
+                if not ruled_table_hit and self._should_run_table_structure(cfg=cfg):
                     page_result, page_tables = self._table_feature.infer(
                         img, page_result, self._table_recognizer, table_crop_padding
                     )
@@ -2037,6 +2067,8 @@ class NdlOcrBackendService:
         output_stem = Path(crop_name).stem
 
         npimg = self._np.asarray(im_crop)
+        if cfg.get("remove_watermark", False):
+            npimg = clean_scan_watermark(npimg)
         page_result = self._ocr._run_ocr_on_image_array(
             detector=self._detector,
             recognizer30=self._recognizer30,
@@ -2088,6 +2120,8 @@ class NdlOcrBackendService:
         out_dir = output_dir or self._config.get("selected_output_path") or os.getcwd()
         filename_base = f"captureimg_{time.time_ns()}"
         npimg = self._load_rgb_image_array(image_path)
+        if self._config.get("remove_watermark", False):
+            npimg = clean_scan_watermark(npimg)
 
         page_result = self._ocr._run_ocr_on_image_array(
             detector=self._detector,

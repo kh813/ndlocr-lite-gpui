@@ -94,6 +94,10 @@ _EXTRA_TRANSLATIONS = {
         "ja": "ヘッダー・フッター・ページ番号を本文から分離（Wordはヘッダー/フッターに反映）",
         "en": "Separate headers, footers & page numbers (map to Word header/footer)",
     },
+    "remove_watermark_label": {
+        "ja": "透かし・地紋を除去（履歴事項全部証明書・登記簿等のスキャン向け）",
+        "en": "Remove watermarks & background patterns (for scanned official certificates)",
+    },
     "writing_direction_label": {
         "ja": "文書の書字方向（縦書き／横書き）",
         "en": "Document writing direction",
@@ -198,6 +202,11 @@ def build_settings_schema(
             "key": "strip_headers_footers",
             "type": "bool",
             "label": t["strip_headers_footers_label"],
+        },
+        {
+            "key": "remove_watermark",
+            "type": "bool",
+            "label": t["remove_watermark_label"],
         },
         {
             "key": "text_daisy",

@@ -125,6 +125,9 @@ impl McpServer {
         if let Some(pl) = args.get("preserve_layout").and_then(Value::as_bool) {
             cfg.insert("preserve_layout".into(), Value::Bool(pl));
         }
+        if let Some(rw) = args.get("remove_watermark").and_then(Value::as_bool) {
+            cfg.insert("remove_watermark".into(), Value::Bool(rw));
+        }
         if let Some(save_obj) = args.get("save_outputs").and_then(Value::as_object) {
             for (k, v) in save_obj {
                 cfg.insert(k.clone(), v.clone());
@@ -255,6 +258,11 @@ impl McpServer {
                             "default": true,
                             "description": "For digital/hybrid PDFs (e.g. Word/Excel invoices), reconstruct vector tables, alignment (left/center/right), 2-column headers, and headings in Word/Markdown."
                         },
+                        "remove_watermark": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Preprocess scanned images/PDFs to remove pale security watermarks, background patterns, and colored seals (e.g. 履歴事項全部証明書 / official certificates) before OCR and ruled-table reconstruction."
+                        },
                         "pages": {
                             "type": "string",
                             "description": "Optional 1-based PDF page selection (e.g. '1-3,5')."
@@ -299,6 +307,11 @@ impl McpServer {
                             "type": "boolean",
                             "default": true,
                             "description": "For digital/hybrid PDFs (e.g. Word/Excel invoices), reconstruct vector tables, alignment (left/center/right), 2-column headers, and headings in Word/Markdown."
+                        },
+                        "remove_watermark": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Preprocess scanned images/PDFs to remove pale security watermarks, background patterns, and colored seals (e.g. 履歴事項全部証明書 / official certificates) before OCR and ruled-table reconstruction."
                         },
                         "pages": {
                             "type": "string",
@@ -376,6 +389,11 @@ impl McpServer {
                             "default": "ruby",
                             "description": "Ruby (furigana) handling: 'ruby', 'strip', or 'off'."
                         },
+                        "remove_watermark": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Remove pale security watermarks and background patterns before OCR (for scanned official certificates)."
+                        },
                         "save_outputs": {
                             "type": "object",
                             "description": "Optional output format flags (txt, json, xml, tei, markdown, html, pdf, text_daisy, visualize)."
@@ -408,7 +426,8 @@ impl McpServer {
                             "default": "markdown"
                         },
                         "character_inclusion": { "type": "boolean" },
-                        "table_structure": { "type": "boolean" }
+                        "table_structure": { "type": "boolean" },
+                        "remove_watermark": { "type": "boolean" }
                     },
                     "required": ["image_path", "x", "y", "width", "height"]
                 }

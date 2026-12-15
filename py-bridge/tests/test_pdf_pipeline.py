@@ -1728,6 +1728,133 @@ class TestPdfPipeline(unittest.TestCase):
             finally:
                 svc.cleanup()
 
+    def test_scanned_corporate_registry_watermark_removal_and_ruled_table_with_cancellation_underline(
+        self,
+    ) -> None:
+        """Verify 履歴事項全部証明書 (scanned corporate registry certificate):
+        1. `clean_scan_watermark` strips pale green security watermarks, pale gray copy-guard
+           patterns, and overlapping red official seals while keeping black text & rules crisp.
+        2. `build_scanned_ruled_table_layout` reconstructs the full-page ruled grid with exact
+           `rowspan` for multi-row left-column headers AND ignores cancellation underlines
+           (抹消下線) floating inside cells without falsely splitting rows.
+        3. Word (.docx) receives native `<w:vMerge>` merged cells and Markdown gets clean tables.
+        """
+        import cv2
+        import numpy as np
+        from ndlocr_gpui_bridge.scan_preprocess import (
+            build_scanned_ruled_table_layout,
+            clean_scan_watermark,
+        )
+
+        h, w = 1500, 1100
+        img = np.full((h, w, 3), 255, dtype=np.uint8)
+
+        # 1. Draw pale green 法務局 security watermark stripes & diagonal text-like marks
+        for y in range(40, h - 40, 60):
+            cv2.line(img, (40, y), (w - 40, y + 18), (158, 204, 168), 3)
+        for x in range(80, w - 80, 110):
+            cv2.circle(img, (x, 300), 22, (162, 206, 172), 2)
+            cv2.circle(img, (x, 900), 22, (194, 194, 194), 2)  # pale gray copy-guard mark
+
+        # 2. Draw red official seal overlapping the bottom-right region
+        cv2.rectangle(img, (760, 1260), (960, 1420), (212, 62, 58), 4)
+        cv2.line(img, (780, 1340), (940, 1340), (212, 62, 58), 3)
+
+        # 3. Draw 履歴事項全部証明書 ruled grid:
+        # Outer box: x=[80..1020], y=[180..1180]
+        # Vertical column divider: x=300
+        # Horizontal dividers:
+        #   y=180 (top outer, full width)
+        #   y=280 (row 0 -> row 1, full width)
+        #   y=400 (interior right-column-only divider! x=[300..1020] -> left col 商号 spans rows 1-2)
+        #   y=520 (row 2 -> row 3, full width)
+        #   y=1180 (bottom outer, full width)
+        black = (20, 20, 20)
+        cv2.line(img, (80, 180), (1020, 180), black, 3)
+        cv2.line(img, (80, 280), (1020, 280), black, 3)
+        cv2.line(img, (300, 400), (1020, 400), black, 3)  # right column only -> rowspan=2 on left!
+        cv2.line(img, (80, 520), (1020, 520), black, 3)
+        cv2.line(img, (80, 1180), (1020, 1180), black, 3)
+        cv2.line(img, (80, 180), (80, 1180), black, 3)
+        cv2.line(img, (300, 180), (300, 1180), black, 3)
+        cv2.line(img, (1020, 180), (1020, 1180), black, 3)
+
+        # 4. Draw cancellation underlines (抹消下線) floating inside cells (NOT touching V-lines!)
+        cv2.line(img, (340, 365), (760, 365), black, 2)  # underline under old company name
+        cv2.line(img, (340, 680), (820, 680), black, 2)  # underline under former officer
+
+        # 5. Draw sample black text stroke overlapped by the red seal to verify black ink survives
+        cv2.rectangle(img, (820, 1310), (850, 1370), (30, 22, 22), -1)
+
+        cleaned = clean_scan_watermark(img)
+        self.assertEqual(cleaned.shape, img.shape)
+
+        # Green watermark sample point (no black rule nearby) must be whitened
+        self.assertGreaterEqual(int(cleaned[300, 80 + 22, 0]), 240)
+        # Gray copy-guard circle sample point must be whitened
+        self.assertGreaterEqual(int(cleaned[900, 80 + 22, 0]), 240)
+        # Red seal border (where no black ink overlaps) must be whitened
+        self.assertGreaterEqual(int(cleaned[1260, 800, 0]), 240)
+        # Black text overlapped by red seal must stay dark
+        self.assertLess(int(cleaned[1340, 835, 0]), 110)
+        # Black table rules must stay dark
+        self.assertLess(int(cleaned[180, 500, 0]), 100)
+        self.assertLess(int(cleaned[600, 300, 0]), 100)
+
+        # Build mock OCR XML representing upstream DEIMv2+PARSeq output on the cleaned image
+        page_xml = (
+            f'<PAGE IMAGENAME="registry_scan.png" WIDTH="{w}" HEIGHT="{h}">'
+            '<LINE TYPE="本文" ORDER="0" X="380" Y="80" WIDTH="340" HEIGHT="42" CONF="0.99" STRING="履歴事項全部証明書"/>'
+            '<LINE TYPE="本文" ORDER="1" X="100" Y="215" WIDTH="180" HEIGHT="30" CONF="0.99" STRING="会社法人等番号"/>'
+            '<LINE TYPE="本文" ORDER="2" X="340" Y="215" WIDTH="260" HEIGHT="30" CONF="0.99" STRING="0100-01-123456"/>'
+            '<LINE TYPE="本文" ORDER="3" X="140" Y="380" WIDTH="90" HEIGHT="30" CONF="0.99" STRING="商号"/>'
+            '<LINE TYPE="本文" ORDER="4" X="340" Y="325" WIDTH="320" HEIGHT="30" CONF="0.99" STRING="株式会社旧サンプル"/>'
+            '<LINE TYPE="本文" ORDER="5" X="340" Y="445" WIDTH="320" HEIGHT="30" CONF="0.99" STRING="株式会社新サンプル"/>'
+            '<LINE TYPE="本文" ORDER="6" X="100" Y="780" WIDTH="180" HEIGHT="30" CONF="0.99" STRING="役員に関する事項"/>'
+            '<LINE TYPE="本文" ORDER="7" X="340" Y="635" WIDTH="340" HEIGHT="30" CONF="0.99" STRING="取締役 山田太郎"/>'
+            '<LINE TYPE="本文" ORDER="8" X="340" Y="740" WIDTH="340" HEIGHT="30" CONF="0.99" STRING="代表取締役 佐藤花子"/>'
+            '<LINE TYPE="本文" ORDER="9" X="340" Y="840" WIDTH="340" HEIGHT="30" CONF="0.99" STRING="監査役 鈴木一郎"/>'
+            '<LINE TYPE="本文" ORDER="10" X="100" Y="1230" WIDTH="520" HEIGHT="28" CONF="0.99" STRING="これは登記簿に記録されている事項の全部を証明した書面である。"/>'
+            "</PAGE>"
+        )
+        page_result = {"page_xml": page_xml, "text": ""}
+
+        res = build_scanned_ruled_table_layout(cleaned, page_result)
+        self.assertIsNotNone(res)
+        elements, md, _plain, tbl_count = res
+        self.assertEqual(tbl_count, 1)
+
+        # Must preserve centered title above table + table + certification line below
+        self.assertIn('<h1 align="center">履歴事項全部証明書</h1>', md)
+        self.assertIn("これは登記簿に記録されている事項の全部を証明した書面である。", md)
+
+        tbl_elems = [e for e in elements if e["type"] == "table"]
+        self.assertEqual(len(tbl_elems), 1)
+        tbl = tbl_elems[0]
+        # Exactly 4 rows (NOT 6 rows from the 2 cancellation underlines!) and 2 columns
+        self.assertEqual(tbl["row_count"], 4)
+        self.assertEqual(tbl["col_count"], 2)
+        # Left column "商号" must have rowspan="2" (and centered alignment!)
+        self.assertIn('rowspan="2"', tbl["html"])
+        self.assertIn(">商号<", tbl["html"])
+        # All 3 officers must stay together inside the single multi-line cell (not split by 抹消下線)
+        self.assertIn("取締役 山田太郎<br/>代表取締役 佐藤花子<br/>監査役 鈴木一郎", tbl["html"])
+
+        # Verify Word (.docx) generation produces valid OOXML with <w:vMerge>
+        with tempfile.TemporaryDirectory() as tmp:
+            docx_path = Path(tmp) / "registry_scan.docx"
+            write_docx_document(
+                docx_path,
+                [{"label": "Page 1", "text": md, "layout_elements": elements}],
+                include_page_numbers=False,
+            )
+            with zipfile.ZipFile(docx_path, "r") as zf:
+                doc_xml = zf.read("word/document.xml").decode("utf-8")
+            self.assertIn('<w:vMerge w:val="restart"/>', doc_xml)
+            self.assertIn("<w:vMerge/>", doc_xml)
+            self.assertIn("株式会社新サンプル", doc_xml)
+            self.assertIn("代表取締役 佐藤花子", doc_xml)
+
     @unittest.skipUnless(
         os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
         "Set NDLOCR_RUN_MODEL_TESTS=1 to run full real-ONNX mixed PDF test",

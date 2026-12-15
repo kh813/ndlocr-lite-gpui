@@ -3901,6 +3901,7 @@ impl Render for AppView {
                     .unwrap_or_else(|| "ruby".to_string());
                 let strip_hf = self.config_bool("strip_headers_footers", true);
                 let preserve_layout = self.config_bool("preserve_layout", true);
+                let remove_wm = self.config_bool("remove_watermark", false);
                 let tbl_on = self.config_bool("table_structure", true);
                 let tbl_avail = self.capabilities.table_structure_ready;
 
@@ -4210,6 +4211,32 @@ impl Render for AppView {
                                     this.set_quick_config(
                                         "strip_headers_footers",
                                         Value::Bool(!strip_hf),
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
+                            .child(Self::button(
+                                "quick-toggle-watermark",
+                                if is_ja {
+                                    if remove_wm {
+                                        "透かし除去: ON"
+                                    } else {
+                                        "透かし除去: OFF"
+                                    }
+                                } else if remove_wm {
+                                    "Watermark: ON"
+                                } else {
+                                    "Watermark: OFF"
+                                },
+                                quick_enabled,
+                                remove_wm,
+                                false,
+                                theme,
+                                move |this, _, cx| {
+                                    this.set_quick_config(
+                                        "remove_watermark",
+                                        Value::Bool(!remove_wm),
                                         cx,
                                     );
                                 },
