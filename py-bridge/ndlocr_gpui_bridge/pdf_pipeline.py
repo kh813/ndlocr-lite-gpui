@@ -15,6 +15,7 @@ upstream `ndlocr-lite` package completely unmodified:
 
 from __future__ import annotations
 
+from ctypes import c_float, c_int, c_uint
 from dataclasses import dataclass, field
 import json
 import os
@@ -207,8 +208,176 @@ def _merge_overlapping_image_regions(regions: List[ImageRegion]) -> List[ImageRe
     return merged
 
 
+_AffineMatrix = Tuple[float, float, float, float, float, float]
+_IDENTITY_MATRIX: _AffineMatrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def _mat_mul(m1: _AffineMatrix, m2: _AffineMatrix) -> _AffineMatrix:
+    """Compose two PDF 2D affine matrices (apply m2 first, then m1)."""
+    a1, b1, c1, d1, e1, f1 = m1
+    a2, b2, c2, d2, e2, f2 = m2
+    return (
+        a1 * a2 + c1 * b2,
+        b1 * a2 + d1 * b2,
+        a1 * c2 + c1 * d2,
+        b1 * c2 + d1 * d2,
+        a1 * e2 + c1 * f2 + e1,
+        b1 * e2 + d1 * f2 + f1,
+    )
+
+
+def _apply_mat(m: _AffineMatrix, x: float, y: float) -> Tuple[float, float]:
+    a, b, c, d, e, f = m
+    return (a * x + c * y + e, b * x + d * y + f)
+
+
+def _pdf_corners_to_topdown_pt(
+    page: Any,
+    page_width_pt: float,
+    page_height_pt: float,
+    corners: Sequence[Tuple[float, float]],
+) -> Optional[Tuple[float, float, float, float]]:
+    """Map PDF user-space corner points into visual top-down page coordinates [0..W] x [0..H].
+
+    Uses PDFium's `FPDF_PageToDevice` so page `/Rotate` (90/180/270), non-zero
+    `CropBox` / `MediaBox` origins, and `/UserUnit` scaling match `page.render()`
+    to sub-pixel accuracy. Returns None if the mapped box lies completely outside
+    the visible page bounds.
+    """
+    if not corners:
+        return None
+    try:
+        import pypdfium2.raw as pdfium_c
+
+        # Use a high-precision virtual device canvas (avoiding 32-bit int overflow on huge pages)
+        max_dim = max(page_width_pt, page_height_pt, 1.0)
+        prec = min(100.0, 1_000_000.0 / max_dim)
+        dev_w = max(1, int(round(page_width_pt * prec)))
+        dev_h = max(1, int(round(page_height_pt * prec)))
+        xs: List[float] = []
+        ys: List[float] = []
+        for px, py in corners:
+            dx = c_int()
+            dy = c_int()
+            ok = pdfium_c.FPDF_PageToDevice(
+                page, 0, 0, dev_w, dev_h, 0, float(px), float(py), dx, dy
+            )
+            if not ok:
+                raise RuntimeError("FPDF_PageToDevice failed")
+            xs.append(dx.value / prec)
+            ys.append(dy.value / prec)
+        raw_x0, raw_x1 = min(xs), max(xs)
+        raw_y0, raw_y1 = min(ys), max(ys)
+    except Exception:
+        # Fallback for non-PDFium mock objects
+        xs = [float(p[0]) for p in corners]
+        ys = [page_height_pt - float(p[1]) for p in corners]
+        raw_x0, raw_x1 = min(xs), max(xs)
+        raw_y0, raw_y1 = min(ys), max(ys)
+
+    # Discard geometry completely outside the visible CropBox
+    if raw_x1 <= 0.0 or raw_y1 <= 0.0 or raw_x0 >= page_width_pt or raw_y0 >= page_height_pt:
+        return None
+
+    x0 = max(0.0, min(raw_x0, page_width_pt))
+    x1 = max(x0, min(raw_x1, page_width_pt))
+    y0 = max(0.0, min(raw_y0, page_height_pt))
+    y1 = max(y0, min(raw_y1, page_height_pt))
+    if (x1 - x0) <= 0.05 or (y1 - y0) <= 0.05:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def _iter_page_image_boxes(
+    page: Any,
+    page_width_pt: float,
+    page_height_pt: float,
+    *,
+    max_depth: int = 6,
+) -> List[Tuple[float, float, float, float, int, int]]:
+    """Collect all visible image objects on a PDF page with accurate visual coordinates.
+
+    Recursively traverses Form XObjects (`FPDF_PAGEOBJ_FORM`), accumulating each
+    ancestor Form's affine matrix (`FPDFPageObj_GetMatrix`) before mapping the
+    image's 4 corners through `FPDF_PageToDevice`. This accurately handles nested,
+    translated, scaled, rotated, and Y-flipped (Quartz/Skia) Form XObjects.
+    """
+    import pypdfium2.raw as pdfium_c
+
+    results: List[Tuple[float, float, float, float, int, int]] = []
+
+    def _walk(is_page: bool, container: Any, mat: _AffineMatrix, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            count = (
+                int(pdfium_c.FPDFPage_CountObjects(container))
+                if is_page
+                else int(pdfium_c.FPDFFormObj_CountObjects(container))
+            )
+        except Exception:
+            return
+
+        for i in range(count):
+            try:
+                obj = (
+                    pdfium_c.FPDFPage_GetObject(container, i)
+                    if is_page
+                    else pdfium_c.FPDFFormObj_GetObject(container, i)
+                )
+                if not obj:
+                    continue
+                otype = pdfium_c.FPDFPageObj_GetType(obj)
+            except Exception:
+                continue
+
+            if otype == pdfium_c.FPDF_PAGEOBJ_FORM:
+                fm = pdfium_c.FS_MATRIX()
+                try:
+                    ok = pdfium_c.FPDFPageObj_GetMatrix(obj, fm)
+                except Exception:
+                    ok = False
+                child_mat = (
+                    _mat_mul(mat, (float(fm.a), float(fm.b), float(fm.c), float(fm.d), float(fm.e), float(fm.f)))
+                    if ok
+                    else mat
+                )
+                _walk(False, obj, child_mat, depth + 1)
+            elif otype == pdfium_c.FPDF_PAGEOBJ_IMAGE:
+                l, b, r, t = c_float(), c_float(), c_float(), c_float()
+                try:
+                    if not pdfium_c.FPDFPageObj_GetBounds(obj, l, b, r, t):
+                        continue
+                except Exception:
+                    continue
+                corners = [
+                    _apply_mat(mat, float(l.value), float(b.value)),
+                    _apply_mat(mat, float(r.value), float(b.value)),
+                    _apply_mat(mat, float(l.value), float(t.value)),
+                    _apply_mat(mat, float(r.value), float(t.value)),
+                ]
+                mapped = _pdf_corners_to_topdown_pt(
+                    page, page_width_pt, page_height_pt, corners
+                )
+                if mapped is None:
+                    continue
+                x0, y0, x1, y1 = mapped
+                pw_c, ph_c = c_uint(), c_uint()
+                try:
+                    if pdfium_c.FPDFImageObj_GetImagePixelSize(obj, pw_c, ph_c):
+                        px_w, px_h = int(pw_c.value), int(ph_c.value)
+                    else:
+                        px_w, px_h = int((x1 - x0) * 2), int((y1 - y0) * 2)
+                except Exception:
+                    px_w, px_h = int((x1 - x0) * 2), int((y1 - y0) * 2)
+                results.append((x0, y0, x1, y1, px_w, px_h))
+
+    _walk(True, page, _IDENTITY_MATRIX, 0)
+    return results
+
+
 def _extract_embedded_text_blocks(
-    textpage: Any, page_width_pt: float, page_height_pt: float
+    page: Any, textpage: Any, page_width_pt: float, page_height_pt: float
 ) -> Tuple[str, List[TextBlock]]:
     """Extract normalized page text and top-down coordinate TextBlocks from a PdfTextPage."""
     raw_full = ""
@@ -233,11 +402,20 @@ def _extract_embedded_text_blocks(
         cleaned = _clean_text(snippet)
         if not cleaned:
             continue
-        x0 = max(0.0, min(float(left), page_width_pt))
-        x1 = max(x0, min(float(right), page_width_pt))
-        # Convert PDF bottom-up Y to top-down Y
-        y0 = max(0.0, min(page_height_pt - float(top), page_height_pt))
-        y1 = max(y0, min(page_height_pt - float(bottom), page_height_pt))
+        mapped = _pdf_corners_to_topdown_pt(
+            page,
+            page_width_pt,
+            page_height_pt,
+            [
+                (float(left), float(bottom)),
+                (float(right), float(bottom)),
+                (float(left), float(top)),
+                (float(right), float(top)),
+            ],
+        )
+        if mapped is None:
+            continue
+        x0, y0, x1, y1 = mapped
         # Split multi-line bounded text into individual lines with proportional Y bands
         sub_lines = [ln for ln in cleaned.split("\n") if ln.strip()]
         if len(sub_lines) <= 1:
@@ -334,7 +512,7 @@ def analyze_pdf_page(
     textpage = page.get_textpage()
     try:
         embedded_text, embedded_blocks = _extract_embedded_text_blocks(
-            textpage, page_w, page_h
+            page, textpage, page_w, page_h
         )
     finally:
         textpage.close()
@@ -352,79 +530,55 @@ def analyze_pdf_page(
             embedded_blocks=embedded_blocks,
         )
 
-    # Smart mode: inspect embedded image objects (including inside Form XObjects)
-    import pypdfium2.raw as pdfium_c
-
+    # Smart mode: inspect embedded image objects (including inside Form XObjects with full CTM)
     all_images: List[ImageRegion] = []
     candidate_images: List[ImageRegion] = []
     has_full_page_scan = False
 
-    try:
-        img_objects = list(page.get_objects(filter=[pdfium_c.FPDF_PAGEOBJ_IMAGE], max_depth=4))
-    except Exception:
-        img_objects = []
+    for x0, y0, x1, y1, px_w, px_h in _iter_page_image_boxes(page, page_w, page_h):
+        w_pt = x1 - x0
+        h_pt = y1 - y0
+        if w_pt < _MIN_IMAGE_PT_SIZE or h_pt < _MIN_IMAGE_PT_SIZE:
+            continue
+        if px_w < _MIN_IMAGE_PX_SIZE or px_h < _MIN_IMAGE_PX_SIZE:
+            continue
 
-    for img_obj in img_objects:
-        try:
-            left, bottom, right, top = img_obj.get_pos()
-            x0 = max(0.0, min(float(left), page_w))
-            x1 = max(x0, min(float(right), page_w))
-            y0 = max(0.0, min(page_h - float(top), page_h))
-            y1 = max(y0, min(page_h - float(bottom), page_h))
-            w_pt = x1 - x0
-            h_pt = y1 - y0
-            if w_pt < _MIN_IMAGE_PT_SIZE or h_pt < _MIN_IMAGE_PT_SIZE:
+        area_ratio = (w_pt * h_pt) / page_area
+        if area_ratio >= _FULL_PAGE_IMAGE_AREA_RATIO:
+            has_full_page_scan = True
+
+        # Count embedded text characters overlapping this image's bounding box
+        overlap_chars = 0
+        img_rect = (x0, y0, x1, y1)
+        for blk in embedded_blocks:
+            blk_area = _rect_area(blk.rect)
+            if blk_area <= 0:
                 continue
+            inter = _rect_intersection_area(img_rect, blk.rect)
+            if (inter / blk_area) >= 0.4:
+                overlap_chars += _non_ws_count(blk.text)
 
-            try:
-                px_w, px_h = img_obj.get_size()
-                px_w, px_h = int(px_w), int(px_h)
-            except Exception:
-                px_w, px_h = int(w_pt * 2), int(h_pt * 2)
-            if px_w < _MIN_IMAGE_PX_SIZE or px_h < _MIN_IMAGE_PX_SIZE:
-                continue
+        region = ImageRegion(
+            x0=x0,
+            y0=y0,
+            x1=x1,
+            y1=y1,
+            px_width=px_w,
+            px_height=px_h,
+            area_ratio=area_ratio,
+            overlapping_text_chars=overlap_chars,
+        )
+        all_images.append(region)
 
-            area_ratio = (w_pt * h_pt) / page_area
-            if area_ratio >= _FULL_PAGE_IMAGE_AREA_RATIO:
-                has_full_page_scan = True
-
-            # Count embedded text characters overlapping this image's bounding box
-            overlap_chars = 0
-            img_rect = (x0, y0, x1, y1)
-            for blk in embedded_blocks:
-                blk_area = _rect_area(blk.rect)
-                if blk_area <= 0:
-                    continue
-                inter = _rect_intersection_area(img_rect, blk.rect)
-                if (inter / blk_area) >= 0.4:
-                    overlap_chars += _non_ws_count(blk.text)
-
-            region = ImageRegion(
-                x0=x0,
-                y0=y0,
-                x1=x1,
-                y1=y1,
-                px_width=px_w,
-                px_height=px_h,
-                area_ratio=area_ratio,
-                overlapping_text_chars=overlap_chars,
-            )
-            all_images.append(region)
-
-            # Skip already-searchable full-page background scans and images already covered by text
-            if (
-                area_ratio >= _FULL_PAGE_IMAGE_AREA_RATIO
-                and overlap_chars >= _SEARCHABLE_OVERLAP_CHAR_THRESHOLD
-            ):
-                continue
-            if overlap_chars >= _IMAGE_TEXT_OVERLAP_CHAR_THRESHOLD:
-                continue
-            candidate_images.append(region)
-        finally:
-            try:
-                img_obj.close()
-            except Exception:
-                pass
+        # Skip already-searchable full-page background scans and images already covered by text
+        if (
+            area_ratio >= _FULL_PAGE_IMAGE_AREA_RATIO
+            and overlap_chars >= _SEARCHABLE_OVERLAP_CHAR_THRESHOLD
+        ):
+            continue
+        if overlap_chars >= _IMAGE_TEXT_OVERLAP_CHAR_THRESHOLD:
+            continue
+        candidate_images.append(region)
 
     candidate_images = _merge_overlapping_image_regions(candidate_images)
 
@@ -589,12 +743,22 @@ def merge_hybrid_page_result(
     text_transform: Optional[Callable[[str], str]] = None,
 ) -> Dict[str, Any]:
     """Combine embedded PDF text blocks with OCR'd image-region blocks in reading order."""
+    scale_x = (
+        float(img_width) / float(analysis.page_width_pt)
+        if analysis.page_width_pt > 0 and img_width > 0
+        else render_scale
+    )
+    scale_y = (
+        float(img_height) / float(analysis.page_height_pt)
+        if analysis.page_height_pt > 0 and img_height > 0
+        else render_scale
+    )
     embedded_scaled = [
         TextBlock(
-            x0=b.x0 * render_scale,
-            y0=b.y0 * render_scale,
-            x1=b.x1 * render_scale,
-            y1=b.y1 * render_scale,
+            x0=b.x0 * scale_x,
+            y0=b.y0 * scale_y,
+            x1=b.x1 * scale_x,
+            y1=b.y1 * scale_y,
             text=b.text,
             source="embedded",
             is_vertical=b.is_vertical,

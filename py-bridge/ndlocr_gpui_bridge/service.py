@@ -992,16 +992,26 @@ class NdlOcrBackendService:
                             pdf_doc, page_index, render_scale
                         )
                         img_h, img_w = rendered_img.shape[:2]
+                        scale_x = (
+                            float(img_w) / float(analysis.page_width_pt)
+                            if analysis.page_width_pt > 0
+                            else render_scale
+                        )
+                        scale_y = (
+                            float(img_h) / float(analysis.page_height_pt)
+                            if analysis.page_height_pt > 0
+                            else render_scale
+                        )
                         ocr_blocks = []
                         pad_px = 6
                         for reg_idx, reg in enumerate(analysis.candidate_image_regions):
-                            px0 = max(0, int(round(reg.x0 * render_scale)) - pad_px)
-                            py0 = max(0, int(round(reg.y0 * render_scale)) - pad_px)
-                            px1 = min(img_w, int(round(reg.x1 * render_scale)) + pad_px)
-                            py1 = min(img_h, int(round(reg.y1 * render_scale)) + pad_px)
+                            px0 = max(0, int(round(reg.x0 * scale_x)) - pad_px)
+                            py0 = max(0, int(round(reg.y0 * scale_y)) - pad_px)
+                            px1 = min(img_w, int(round(reg.x1 * scale_x)) + pad_px)
+                            py1 = min(img_h, int(round(reg.y1 * scale_y)) + pad_px)
                             if (px1 - px0) < 12 or (py1 - py0) < 12:
                                 continue
-                            crop_arr = rendered_img[py0:py1, px0:px1]
+                            crop_arr = self._np.ascontiguousarray(rendered_img[py0:py1, px0:px1])
                             crop_name = f"{output_stem}_{page_index + 1:05}_img{reg_idx + 1:02}.png"
                             crop_res = self._ocr._run_ocr_on_image_array(
                                 detector=self._detector,

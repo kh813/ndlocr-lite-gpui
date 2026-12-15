@@ -12,6 +12,7 @@ Covers:
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -808,6 +809,274 @@ class TestPdfPipeline(unittest.TestCase):
             self.assertIn("<OCRDATASET>", (out_dir / "book.xml").read_text(encoding="utf-8"))
             js = json.loads((out_dir / "book.json").read_text(encoding="utf-8"))
             self.assertEqual(js["pdfinfo"]["page_strategies"], ["full_ocr", "embedded_text"])
+
+    def test_pdf_coordinates_exact_for_rotated_and_shifted_cropbox_pages(self) -> None:
+        """Embedded text & image coordinates must match rendered pixels across all rotations & CropBox offsets."""
+        import numpy as np
+        from pypdf import PdfReader, PdfWriter
+
+        buf = io.BytesIO()
+        c = canvas.Canvas(buf, pagesize=(600, 800))
+        c.setFont("Helvetica", 24)
+        c.drawString(100, 700, "ALIGN_TEXT_BOX")
+        c.save()
+        base_bytes = buf.getvalue()
+
+        for rot in (0, 90, 180, 270):
+            for crop in (None, (50, 80, 550, 750), (-20, -30, 580, 770)):
+                reader = PdfReader(io.BytesIO(base_bytes))
+                writer = PdfWriter()
+                pg = reader.pages[0]
+                if crop is not None:
+                    pg.cropbox.lower_left = (crop[0], crop[1])
+                    pg.cropbox.upper_right = (crop[2], crop[3])
+                if rot:
+                    pg.rotate(rot)
+                writer.add_page(pg)
+                out_buf = io.BytesIO()
+                writer.write(out_buf)
+
+                doc = pdfium.PdfDocument(out_buf.getvalue())
+                try:
+                    page = doc[0]
+                    try:
+                        analysis = analyze_pdf_page(page, 0, pdf_mode="smart")
+                        self.assertEqual(len(analysis.embedded_blocks), 1)
+                        blk = analysis.embedded_blocks[0]
+                        pil = page.render(scale=150.0 / 72.0).to_pil()
+                    finally:
+                        page.close()
+                finally:
+                    doc.close()
+
+                arr = np.asarray(pil.convert("L"))
+                ys, xs = np.where(arr < 200)
+                actual = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
+                sx = pil.width / analysis.page_width_pt
+                sy = pil.height / analysis.page_height_pt
+                pred = (
+                    int(round(blk.x0 * sx)),
+                    int(round(blk.y0 * sy)),
+                    int(round(blk.x1 * sx)),
+                    int(round(blk.y1 * sy)),
+                )
+                max_err = max(abs(a - b) for a, b in zip(actual, pred))
+                self.assertLessEqual(
+                    max_err,
+                    4,
+                    f"Coordinate mismatch for rot={rot}, crop={crop}: actual={actual}, pred={pred}",
+                )
+
+    def test_form_xobject_nested_and_y_flipped_image_coordinates(self) -> None:
+        """Images inside nested or Y-flipped (Quartz/Skia) Form XObjects must use accumulated CTM."""
+        import numpy as np
+
+        solid_img = Image.new("RGB", (120, 60), (0, 0, 0))
+
+        # Case 1: Nested Form XObjects with translate + scale
+        buf1 = io.BytesIO()
+        c1 = canvas.Canvas(buf1, pagesize=(600, 800))
+        c1.setFont("Helvetica", 14)
+        c1.drawString(40, 740, "Header text outside form")
+        c1.beginForm("inner_img")
+        c1.drawImage(ImageReader(solid_img), 10, 20, width=100, height=50)
+        c1.endForm()
+        c1.beginForm("outer_form")
+        c1.saveState()
+        c1.translate(50, 100)
+        c1.doForm("inner_img")
+        c1.restoreState()
+        c1.endForm()
+        c1.saveState()
+        c1.translate(200, 300)
+        c1.scale(2.0, 2.0)
+        c1.doForm("outer_form")
+        c1.restoreState()
+        c1.save()
+
+        # Case 2: macOS Quartz / Chrome Skia Y-flipped Form XObject (translate(0, H) + scale(1, -1))
+        buf2 = io.BytesIO()
+        c2 = canvas.Canvas(buf2, pagesize=(600, 800))
+        c2.setFont("Helvetica", 14)
+        c2.drawString(40, 740, "Header text above flipped form")
+        c2.beginForm("quartz_flip")
+        c2.drawImage(ImageReader(solid_img), 80, 220, width=140, height=70)
+        c2.endForm()
+        c2.saveState()
+        c2.translate(0, 800)
+        c2.scale(1.0, -1.0)
+        c2.doForm("quartz_flip")
+        c2.restoreState()
+        c2.save()
+
+        for label, pdf_bytes, expected_box in (
+            ("nested_form", buf1.getvalue(), (320, 160, 520, 260)),
+            ("quartz_y_flip", buf2.getvalue(), (80, 220, 220, 290)),
+        ):
+            doc = pdfium.PdfDocument(pdf_bytes)
+            try:
+                page = doc[0]
+                try:
+                    analysis = analyze_pdf_page(page, 0, pdf_mode="smart")
+                    pil = page.render(scale=1.0).to_pil()
+                finally:
+                    page.close()
+            finally:
+                doc.close()
+
+            self.assertEqual(analysis.strategy, "hybrid", f"{label} should be hybrid")
+            self.assertEqual(len(analysis.candidate_image_regions), 1, label)
+            reg = analysis.candidate_image_regions[0]
+            got = (round(reg.x0), round(reg.y0), round(reg.x1), round(reg.y1))
+            for g, e in zip(got, expected_box):
+                self.assertLessEqual(
+                    abs(g - e), 2, f"{label} image bbox mismatch: got={got}, expected={expected_box}"
+                )
+            # Confirm the predicted region actually contains the black rendered image pixels
+            arr = np.asarray(pil.convert("L"))
+            patch = arr[got[1] : got[3], got[0] : got[2]]
+            dark_ratio = float((patch < 50).mean()) if patch.size else 0.0
+            self.assertGreater(
+                dark_ratio,
+                0.9,
+                f"{label} predicted crop {got} missed actual image (dark_ratio={dark_ratio:.2f})",
+            )
+
+    def test_hybrid_viz_red_boxes_align_with_text_on_shifted_cropbox_and_rotated_pdf(self) -> None:
+        """Regression test: viz_*.png red boxes must align with rendered text on shifted/rotated/form PDFs."""
+        import xml.etree.ElementTree as ET
+        import numpy as np
+        from PIL import ImageDraw
+        from pypdf import PdfReader, PdfWriter
+
+        class _VizDetector:
+            colorlist = [(0, 0, 0), (255, 0, 0)] + [(0, 0, 200)] * 20
+
+            def drawxml_detections(self, npimg, xmlstr, categories, outputimgpath):
+                root = ET.fromstring(xmlstr)
+                pil_image = Image.fromarray(npimg)
+                draw = ImageDraw.Draw(pil_image)
+                for child in root.iter():
+                    if child.tag != "LINE":
+                        continue
+                    class_id = categories[child.get("TYPE")]["id"]
+                    x1 = int(child.get("X"))
+                    y1 = int(child.get("Y"))
+                    x2 = x1 + int(child.get("WIDTH"))
+                    y2 = y1 + int(child.get("HEIGHT"))
+                    draw.rectangle([x1, y1, x2, y2], outline=self.colorlist[class_id], width=4)
+                pil_image.save(outputimgpath)
+
+        fig_img = Image.new("RGB", (240, 80), (255, 255, 255))
+        d = ImageDraw.Draw(fig_img)
+        d.rectangle([20, 20, 220, 60], fill=(0, 0, 0))
+
+        base_buf = io.BytesIO()
+        c = canvas.Canvas(base_buf, pagesize=(595, 842))
+        c.setFont("Helvetica", 18)
+        c.drawString(80, 740, "TOP_EMBEDDED_HEADING")
+        c.drawImage(ImageReader(fig_img), 80, 420, width=220, height=74)
+        c.save()
+        base_bytes = base_buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+
+            # 1) Shifted CropBox PDF
+            r1 = PdfReader(io.BytesIO(base_bytes))
+            w1 = PdfWriter()
+            p1 = r1.pages[0]
+            p1.cropbox.lower_left = (45, 70)
+            p1.cropbox.upper_right = (550, 800)
+            w1.add_page(p1)
+            shifted_pdf = root / "shifted.pdf"
+            with shifted_pdf.open("wb") as f:
+                w1.write(f)
+
+            # 2) 90-degree rotated PDF
+            r2 = PdfReader(io.BytesIO(base_bytes))
+            w2 = PdfWriter()
+            p2 = r2.pages[0]
+            p2.rotate(90)
+            w2.add_page(p2)
+            rotated_pdf = root / "rotated90.pdf"
+            with rotated_pdf.open("wb") as f:
+                w2.write(f)
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            orig_run_ocr = None
+            try:
+                svc.initialize([])
+                svc._load_runtime_modules()
+                svc._models_ready = True
+                svc._detector = _VizDetector()
+                orig_run_ocr = svc._ocr._run_ocr_on_image_array
+
+                def fake_crop_ocr(*, img, inputname, **_kwargs):
+                    h, w = img.shape[:2]
+                    # Locate actual dark bar inside crop to simulate accurate OCR detection
+                    gray = np.asarray(Image.fromarray(img).convert("L"))
+                    ys, xs = np.where(gray < 80)
+                    if len(xs) > 0:
+                        x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+                    else:
+                        x0, y0, x1, y1 = 10, 10, max(20, w - 10), max(20, h - 10)
+                    return {
+                        "img_name": inputname,
+                        "img_width": w,
+                        "img_height": h,
+                        "text": "OCR_FIGURE_TEXT",
+                        "json_lines": [
+                            {
+                                "boundingBox": [[x0, y0], [x0, y1], [x1, y0], [x1, y1]],
+                                "id": 0,
+                                "isVertical": "false",
+                                "text": "OCR_FIGURE_TEXT",
+                                "isTextline": "true",
+                                "confidence": 0.99,
+                            }
+                        ],
+                        "page_xml": "",
+                    }
+
+                svc._ocr._run_ocr_on_image_array = fake_crop_ocr
+
+                for label, pdf_path in (("shifted", shifted_pdf), ("rotated90", rotated_pdf)):
+                    out_dir = root / f"out_{label}"
+                    svc.prepare_input_file(str(pdf_path))
+                    res = svc.run_ocr(
+                        output_dir=str(out_dir),
+                        config_override={
+                            "pdf_input_mode": "smart",
+                            "pdf_resolution": 150,
+                            "visualize": True,
+                            "txt": True,
+                            "markdown": False,
+                            "docx": False,
+                            "json": False,
+                            "xml": False,
+                            "tei": False,
+                            "pdf": False,
+                        },
+                    )
+                    viz_path = Path(res["results"][0]["image_path"])
+                    self.assertTrue(viz_path.is_file(), f"{label} viz image missing")
+                    im = np.asarray(Image.open(viz_path).convert("RGB"))
+                    red_mask = (im[:, :, 0] > 200) & (im[:, :, 1] < 50) & (im[:, :, 2] < 50)
+                    dark_mask = (im[:, :, 0] < 80) & (im[:, :, 1] < 80) & (im[:, :, 2] < 80)
+                    ry, rx = np.where(red_mask)
+                    dy, dx = np.where(dark_mask)
+                    self.assertGreater(len(rx), 0, f"{label} had no red overlay boxes")
+                    self.assertGreater(len(dx), 0, f"{label} had no dark text pixels")
+                    # Red bounding box span must align tightly with rendered dark content span (4px stroke tolerance)
+                    self.assertLessEqual(abs(int(rx.min()) - int(dx.min())), 10, label)
+                    self.assertLessEqual(abs(int(rx.max()) - int(dx.max())), 10, label)
+                    self.assertLessEqual(abs(int(ry.min()) - int(dy.min())), 10, label)
+                    self.assertLessEqual(abs(int(ry.max()) - int(dy.max())), 10, label)
+            finally:
+                if orig_run_ocr is not None and svc._ocr is not None:
+                    svc._ocr._run_ocr_on_image_array = orig_run_ocr
+                svc.cleanup()
 
     @unittest.skipUnless(
         os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
