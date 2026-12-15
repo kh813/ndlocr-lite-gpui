@@ -4,7 +4,7 @@ use crate::venv::{
 };
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -363,19 +363,44 @@ fn make_path_writable(path: &Path) -> Result<(), String> {
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = perms.mode();
-        let target_mode = if meta.is_dir() {
-            mode | 0o700
-        } else {
-            mode | 0o600
-        };
-        perms.set_mode(target_mode);
+        let required = if meta.is_dir() { 0o700 } else { 0o600 };
+        if (mode & required) == required {
+            return Ok(());
+        }
+        perms.set_mode(mode | required);
     }
     #[cfg(not(unix))]
     {
+        if !perms.readonly() {
+            return Ok(());
+        }
         perms.set_readonly(false);
     }
     fs::set_permissions(path, perms)
         .map_err(|e| format!("Failed to make {} writable: {}", path.display(), e))
+}
+
+/// Copy plain file bytes without invoking macOS `fcopyfile(..., COPYFILE_ALL)` or `clonefile`.
+///
+/// On macOS AppTranslocation mounts (and MDM/SIP-protected Macs), `std::fs::copy` calls
+/// `fcopyfile(COPYFILE_ALL)`, which attempts to copy `com.apple.quarantine`,
+/// `com.apple.provenance`, ACLs, and BSD flags from the read-only translocated bundle and can
+/// fail with `EPERM` (`Operation not permitted (os error 1)`). Streaming raw bytes via
+/// `File::open` + `File::create` + `io::copy` avoids copying restricted xattrs/metadata entirely.
+fn copy_file_bytes(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut reader = fs::File::open(src)
+        .map_err(|e| format!("Failed to open {} for reading: {}", src.display(), e))?;
+    let mut writer = fs::File::create(dst)
+        .map_err(|e| format!("Failed to create {} for writing: {}", dst.display(), e))?;
+    io::copy(&mut reader, &mut writer).map_err(|e| {
+        format!(
+            "Failed to copy {} to {}: {}",
+            src.display(),
+            dst.display(),
+            e
+        )
+    })?;
+    Ok(())
 }
 
 /// Recursively copy `src` into a writable directory `dst`, skipping build/test artifacts
@@ -407,14 +432,7 @@ pub(crate) fn copy_dir_recursive_writable(src: &Path, dst: &Path) -> Result<(), 
         if file_type.is_dir() {
             copy_dir_recursive_writable(&src_path, &dst_path)?;
         } else if file_type.is_file() {
-            fs::copy(&src_path, &dst_path).map_err(|e| {
-                format!(
-                    "Failed to copy {} to {}: {}",
-                    src_path.display(),
-                    dst_path.display(),
-                    e
-                )
-            })?;
+            copy_file_bytes(&src_path, &dst_path)?;
             make_path_writable(&dst_path)?;
         }
     }
@@ -1036,5 +1054,75 @@ include = ["ndlocr_gpui_bridge*"]
         set_tree_readonly(&ro_new_bridge, false);
         let _ = fs::remove_dir_all(&root);
         result.expect("outdated py-bridge in existing venv must auto-sync");
+    }
+
+    #[test]
+    fn copy_dir_recursive_writable_copies_bytes_without_inheriting_xattrs_or_readonly() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "ndlocr_copy_xattr_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        let src_file = src_dir.join("ndlocr_gpui_bridge").join("document_analyzer.py");
+        fs::create_dir_all(src_file.parent().unwrap()).expect("create src");
+        fs::write(&src_file, b"# test bridge source\nX = 1\n").expect("write src");
+
+        // On macOS, attach com.apple.quarantine and a custom xattr to simulate AppTranslocation
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("xattr")
+                .args([
+                    "-w",
+                    "com.apple.quarantine",
+                    "0083;67600000;Safari;",
+                    src_file.to_str().unwrap(),
+                ])
+                .status();
+            let _ = Command::new("xattr")
+                .args([
+                    "-w",
+                    "com.example.test_attr",
+                    "restricted",
+                    src_file.to_str().unwrap(),
+                ])
+                .status();
+        }
+        set_tree_readonly(&src_dir, true);
+
+        let copy_res = copy_dir_recursive_writable(&src_dir, &dst_dir);
+        set_tree_readonly(&src_dir, false);
+        copy_res.expect("byte-stream copy must succeed from read-only quarantined source");
+
+        let dst_file = dst_dir.join("ndlocr_gpui_bridge").join("document_analyzer.py");
+        assert_eq!(
+            fs::read(&dst_file).expect("read dst"),
+            b"# test bridge source\nX = 1\n"
+        );
+        assert!(
+            !fs::metadata(&dst_file).unwrap().permissions().readonly(),
+            "destination file must be writable"
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let out = Command::new("xattr")
+                .arg(dst_file.to_str().unwrap())
+                .output()
+                .expect("run xattr");
+            let attrs = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                !attrs.contains("com.apple.quarantine") && !attrs.contains("com.example.test_attr"),
+                "destination file must not inherit source xattrs (fcopyfile regression): {:?}",
+                attrs
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
