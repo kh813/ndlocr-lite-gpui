@@ -1457,6 +1457,81 @@ class TestPdfPipeline(unittest.TestCase):
         )
         self.assertEqual(unescape_ruby_markdown(r"\{吾輩\|わがはい\}テスト"), "{吾輩|わがはい}テスト")
 
+    def test_vertical_embedded_pdf_with_ruby_header_and_scrambled_stream_order(self) -> None:
+        """Regression test for digital vertical novel PDFs (like wagahaiwa_nekodearu.pdf) where PDFium get_rect merges ruby/body/header across columns."""
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+
+        pdfmetrics.registerFont(UnicodeCIDFont("HeiseiKakuGo-W5"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pdf_path = root / "wagahai_sample.pdf"
+            out_dir = root / "out"
+
+            c = canvas.Canvas(str(pdf_path), pagesize=(248, 330))
+            for page_i in range(2):
+                # Horizontal 7pt running header at top margin (y_top ~ 10pt -> pdf_y = 320)
+                c.setFont("HeiseiKakuGo-W5", 7.0)
+                for idx, ch in enumerate("吾輩は猫である"):
+                    c.drawString(24 + idx * 7.2, 318, ch)
+
+                # Vertical 10.6pt body column 1 written intentionally OUT OF STREAM ORDER + 5.3pt ruby わがはい
+                c.setFont("HeiseiKakuGo-W5", 10.6)
+                c.drawString(190, 290, "吾")
+                c.drawString(190, 279, "輩")
+                # 5.3pt ruby immediately to the right of 吾輩 (x=201)
+                c.setFont("HeiseiKakuGo-W5", 5.3)
+                for r_i, r_ch in enumerate("わがはい"):
+                    c.drawString(201, 295 - r_i * 5.3, r_ch)
+                # Remaining chars of column 1 in scrambled stream order
+                c.setFont("HeiseiKakuGo-W5", 10.6)
+                for offset, ch in ((6, "。"), (5, "る"), (4, "あ"), (3, "で"), (2, "猫"), (1, "は")):
+                    c.drawString(190, 279 - offset * 11, ch)
+
+                # Vertical 10.6pt body column 2: その後猫にも + 1-kana ruby ご strictly beside 後
+                col2_text = "その後猫にも"
+                for ci, ch in enumerate(col2_text):
+                    c.drawString(172, 290 - ci * 11, ch)
+                c.setFont("HeiseiKakuGo-W5", 5.3)
+                c.drawString(183, 290 - 2 * 11 + 2, "ご")
+                c.showPage()
+            c.save()
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                svc.prepare_input_file(str(pdf_path))
+                res = svc.run_ocr(
+                    output_dir=str(out_dir),
+                    config_override={
+                        "pdf_input_mode": "smart",
+                        "writing_direction": "auto",
+                        "ruby_mode": "ruby",
+                        "strip_headers_footers": True,
+                        "txt": True,
+                        "markdown": True,
+                        "docx": True,
+                        "json": False,
+                        "xml": False,
+                        "tei": False,
+                        "pdf": False,
+                        "visualize": False,
+                    },
+                    auto_load_models=True,
+                )
+                eff = Path(res["effective_output_dir"])
+                md = (eff / "wagahai_sample.md").read_text(encoding="utf-8")
+                txt = (eff / "wagahai_sample.txt").read_text(encoding="utf-8")
+                self.assertIn('header: "吾輩は猫である"', md)
+                self.assertIn("{吾輩|わがはい}は猫である。", md)
+                self.assertIn("その{後|ご}猫にも", md)
+                self.assertIn("吾輩（わがはい）は猫である。", txt)
+                self.assertIn("その後（ご）猫にも", txt)
+                self.assertNotIn("わがはいは猫である", txt)
+            finally:
+                svc.cleanup()
+
     @unittest.skipUnless(
         os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
         "Set NDLOCR_RUN_MODEL_TESTS=1 to run full real-ONNX mixed PDF test",

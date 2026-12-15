@@ -260,9 +260,14 @@ def attach_rubies_to_line_text(
         if best_kanji is not None:
             k0, k1 = best_kanji
             est_len = max(1, est1 - est0)
-            if (k1 - k0) > est_len + 1:
-                # Inside a long kanji compound (e.g. 一番獰悪 with ruby only on 獰悪),
-                # clamp tightly to the geometric sub-span within the kanji run.
+            if (k1 - k0) > est_len + 1 or (
+                len(rt) == 1
+                and est_len == 1
+                and k0 <= est0 < k1
+                and (k1 - k0) >= 2
+            ):
+                # Inside a multi-kanji run (e.g. 一番獰悪 with ruby on 獰悪, or その後猫 with
+                # 1-kana ruby ご only on 後), clamp tightly to the geometric sub-span.
                 sub0 = max(k0, min(est0, k1 - 1))
                 sub1 = min(k1, max(est1, sub0 + 1))
                 chosen_start, chosen_end = sub0, sub1

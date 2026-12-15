@@ -15,7 +15,7 @@ upstream `ndlocr-lite` package completely unmodified:
 
 from __future__ import annotations
 
-from ctypes import c_float, c_int, c_uint
+from ctypes import c_double, c_float, c_int, c_uint
 from dataclasses import dataclass, field
 import json
 import os
@@ -376,6 +376,299 @@ def _iter_page_image_boxes(
     return results
 
 
+def _is_cjk_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x3000 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0xFF00 <= cp <= 0xFFEF
+        or 0x20000 <= cp <= 0x2FA1F
+    )
+
+
+def _page_to_topdown_affine(
+    page: Any, page_width_pt: float, page_height_pt: float
+) -> Optional[Tuple[float, float, float, float, float, float]]:
+    """Compute exact 2D affine mapping from PDF user-space to visual top-down pt [0..W] x [0..H].
+
+    Calls `FPDF_PageToDevice` only 3 times per page instead of 4 times per character,
+    making character-level reconstruction ~100x faster while remaining exact across all
+    rotations (0/90/180/270), non-zero CropBox/MediaBox origins, and /UserUnit scales.
+    """
+    try:
+        import pypdfium2.raw as pdfium_c
+
+        max_dim = max(page_width_pt, page_height_pt, 1.0)
+        prec = min(100.0, 1_000_000.0 / max_dim)
+        dev_w = max(1, int(round(page_width_pt * prec)))
+        dev_h = max(1, int(round(page_height_pt * prec)))
+
+        def _p2d(px: float, py: float) -> Tuple[float, float]:
+            dx = c_int()
+            dy = c_int()
+            ok = pdfium_c.FPDF_PageToDevice(
+                page, 0, 0, dev_w, dev_h, 0, px, py, dx, dy
+            )
+            if not ok:
+                raise RuntimeError("FPDF_PageToDevice failed")
+            return dx.value / prec, dy.value / prec
+
+        x00, y00 = _p2d(0.0, 0.0)
+        x10, y10 = _p2d(1000.0, 0.0)
+        x01, y01 = _p2d(0.0, 1000.0)
+        return (
+            x00,
+            (x10 - x00) / 1000.0,
+            (x01 - x00) / 1000.0,
+            y00,
+            (y10 - y00) / 1000.0,
+            (y01 - y00) / 1000.0,
+        )
+    except Exception:
+        return None
+
+
+_NO_SPACE_BEFORE = set(":;,.)]}!?_-・。、")
+_NO_SPACE_AFTER = set("([{-_")
+
+
+def _join_horizontal_chars(seg: Sequence[Tuple[str, float, float, float, float, float]], fs: float) -> str:
+    """Join horizontally sorted characters, preserving word spaces between non-CJK tokens."""
+    if not seg:
+        return ""
+    parts: List[str] = [seg[0][0]]
+    for prev, curr in zip(seg, seg[1:]):
+        gap = curr[2] - prev[4]
+        prev_ch = prev[0]
+        curr_ch = curr[0]
+        if gap >= max(fs * 0.50, 3.0):
+            parts.append(" ")
+        elif (
+            gap >= max(fs * 0.23, 1.8)
+            and curr_ch not in _NO_SPACE_BEFORE
+            and prev_ch not in _NO_SPACE_AFTER
+            and (not _is_cjk_char(prev_ch) or not _is_cjk_char(curr_ch))
+        ):
+            parts.append(" ")
+        parts.append(curr_ch)
+    return "".join(parts)
+
+
+def _extract_char_level_text_blocks(
+    page: Any, textpage: Any, page_width_pt: float, page_height_pt: float
+) -> Optional[List[TextBlock]]:
+    """Reconstruct clean TextBlocks directly from PDFium character boxes + font sizes.
+
+    Avoids PDFium `FPDFText_GetRect()` mis-grouping on vertical Japanese PDFs where ruby
+    (e.g. 5.3pt), running headers (7.1pt), and body text (10.6pt) are often merged across
+    adjacent columns or scrambled out of reading order.
+    """
+    affine = _page_to_topdown_affine(page, page_width_pt, page_height_pt)
+    if affine is None:
+        return None
+    try:
+        import pypdfium2.raw as pdfium_c
+
+        char_count = int(pdfium_c.FPDFText_CountChars(textpage))
+    except Exception:
+        return None
+    if char_count <= 0:
+        return []
+
+    x00, ax, bx, y00, ay, by = affine
+    chars: List[Tuple[str, float, float, float, float, float]] = []
+    l, r, b, t = c_double(), c_double(), c_double(), c_double()
+
+    for i in range(char_count):
+        u = int(pdfium_c.FPDFText_GetUnicode(textpage, i))
+        if u <= 32 or (0x7F <= u <= 0x9F):
+            continue
+        ch = chr(u)
+        if ch.isspace():
+            continue
+        if not pdfium_c.FPDFText_GetCharBox(textpage, i, l, r, b, t):
+            continue
+        fs = max(1.0, float(pdfium_c.FPDFText_GetFontSize(textpage, i)))
+        lv, rv, bv, tv = l.value, r.value, b.value, t.value
+        xs = (
+            x00 + ax * lv + bx * bv,
+            x00 + ax * rv + bx * bv,
+            x00 + ax * lv + bx * tv,
+            x00 + ax * rv + bx * tv,
+        )
+        ys = (
+            y00 + ay * lv + by * bv,
+            y00 + ay * rv + by * bv,
+            y00 + ay * lv + by * tv,
+            y00 + ay * rv + by * tv,
+        )
+        cx0, cx1 = min(xs), max(xs)
+        cy0, cy1 = min(ys), max(ys)
+        if cx1 <= 0.0 or cy1 <= 0.0 or cx0 >= page_width_pt or cy0 >= page_height_pt:
+            continue
+        cx0 = max(0.0, cx0)
+        cx1 = min(page_width_pt, cx1)
+        cy0 = max(0.0, cy0)
+        cy1 = min(page_height_pt, cy1)
+        if (cx1 - cx0) <= 0.05 and (cy1 - cy0) <= 0.05:
+            continue
+        chars.append((ch, fs, cx0, cy0, cx1, cy1))
+
+    if not chars:
+        return []
+
+    # Partition characters into distinct font-size tiers (ratio <= 1.22) so ruby (e.g. 5.3pt),
+    # running headers (7.1pt), and body text (10.6pt) never bleed into one another.
+    unique_fs = sorted({round(c[1], 1) for c in chars})
+    tier_scales: List[List[float]] = []
+    for fs in unique_fs:
+        if tier_scales and (fs / max(tier_scales[-1][0], 0.5)) <= 1.22:
+            tier_scales[-1].append(fs)
+        else:
+            tier_scales.append([fs])
+
+    fs_to_tier: Dict[float, int] = {}
+    for ti, group_fs in enumerate(tier_scales):
+        for fs in group_fs:
+            fs_to_tier[fs] = ti
+
+    tier_chars: List[List[Tuple[str, float, float, float, float, float]]] = [
+        [] for _ in tier_scales
+    ]
+    for c in chars:
+        tier_chars[fs_to_tier[round(c[1], 1)]].append(c)
+
+    dom_ti = max(range(len(tier_chars)), key=lambda idx: len(tier_chars[idx]))
+    dom_fs = sum(c[1] for c in tier_chars[dom_ti]) / max(len(tier_chars[dom_ti]), 1)
+
+    blocks: List[TextBlock] = []
+    for group in tier_chars:
+        if not group:
+            continue
+        fs = sum(c[1] for c in group) / len(group)
+        is_small_tier = fs <= dom_fs * 0.72
+
+        # Determine whether this font-size tier is laid out vertically or horizontally
+        v_links = 0
+        h_links = 0
+        sample = group[:250]
+        if len(sample) >= 2:
+            for i, a in enumerate(sample):
+                ax_c = (a[2] + a[4]) * 0.5
+                ay_c = (a[3] + a[5]) * 0.5
+                has_v = False
+                has_h = False
+                for j, b_ch in enumerate(sample):
+                    if i == j:
+                        continue
+                    bx_c = (b_ch[2] + b_ch[4]) * 0.5
+                    by_c = (b_ch[3] + b_ch[5]) * 0.5
+                    if abs(bx_c - ax_c) <= fs * 0.55 and 0.25 * fs <= (by_c - ay_c) <= fs * 2.2:
+                        has_v = True
+                    if abs(by_c - ay_c) <= fs * 0.55 and 0.25 * fs <= (bx_c - ax_c) <= fs * 2.2:
+                        has_h = True
+                    if has_v and has_h:
+                        break
+                if has_v and not has_h:
+                    v_links += 1
+                elif has_h and not has_v:
+                    h_links += 1
+        tier_is_vertical = v_links > h_links
+
+        if tier_is_vertical:
+            tol_x = max(fs * 0.65, 3.0)
+            desc_pad = max(fs * 0.28, 2.0)
+            cols: List[Tuple[float, float, float, List[Tuple[str, float, float, float, float, float]]]] = []
+            for c in sorted(group, key=lambda it: (-((it[2] + it[4]) * 0.5), it[3])):
+                cx = (c[2] + c[4]) * 0.5
+                placed = False
+                for idx, (col_cx, col_x0, col_x1, items) in enumerate(cols):
+                    if abs(cx - col_cx) <= tol_x or (
+                        c[2] <= col_x1 + desc_pad and c[4] >= col_x0 - desc_pad
+                    ):
+                        items.append(c)
+                        # Anchor column X center on full-width glyphs so narrow punctuation (。) does not drift
+                        wide = [it for it in items if (it[4] - it[2]) >= fs * 0.45] or items
+                        new_cx = sum((it[2] + it[4]) * 0.5 for it in wide) / len(wide)
+                        cols[idx] = (new_cx, min(col_x0, c[2]), max(col_x1, c[4]), items)
+                        placed = True
+                        break
+                if not placed:
+                    cols.append((cx, c[2], c[4], [c]))
+
+            # Split small ruby tiers at gaps > 1.45*fs so separate rubies on the same lane stay distinct
+            max_gap = fs * (1.45 if is_small_tier else 4.0)
+            for _col_cx, _col_x0, _col_x1, items in cols:
+                items.sort(key=lambda it: (it[3] + it[5]) * 0.5)
+                segs: List[List[Tuple[str, float, float, float, float, float]]] = [[items[0]]]
+                for it in items[1:]:
+                    if (it[3] - segs[-1][-1][5]) > max_gap:
+                        segs.append([it])
+                    else:
+                        segs[-1].append(it)
+                for seg in segs:
+                    txt = "".join(it[0] for it in seg)
+                    if not txt.strip():
+                        continue
+                    blocks.append(
+                        TextBlock(
+                            x0=min(it[2] for it in seg),
+                            y0=min(it[3] for it in seg),
+                            x1=max(it[4] for it in seg),
+                            y1=max(it[5] for it in seg),
+                            text=txt,
+                            source="embedded",
+                            is_vertical=(len(seg) >= 2 or is_small_tier),
+                        )
+                    )
+        else:
+            tol_y = max(fs * 0.65, 3.0)
+            desc_pad = max(fs * 0.28, 2.0)
+            rows: List[Tuple[float, float, float, List[Tuple[str, float, float, float, float, float]]]] = []
+            for c in sorted(group, key=lambda it: ((it[3] + it[5]) * 0.5, it[2])):
+                cy = (c[3] + c[5]) * 0.5
+                placed = False
+                for idx, (row_cy, row_y0, row_y1, items) in enumerate(rows):
+                    if abs(cy - row_cy) <= tol_y or (
+                        c[3] <= row_y1 + desc_pad and c[5] >= row_y0 - desc_pad
+                    ):
+                        items.append(c)
+                        tall = [it for it in items if (it[5] - it[3]) >= fs * 0.45] or items
+                        new_cy = sum((it[3] + it[5]) * 0.5 for it in tall) / len(tall)
+                        rows[idx] = (new_cy, min(row_y0, c[3]), max(row_y1, c[5]), items)
+                        placed = True
+                        break
+                if not placed:
+                    rows.append((cy, c[3], c[5], [c]))
+
+            max_gap = fs * (1.45 if is_small_tier else 3.2)
+            for _row_cy, _row_y0, _row_y1, items in rows:
+                items.sort(key=lambda it: (it[2] + it[4]) * 0.5)
+                segs = [[items[0]]]
+                for it in items[1:]:
+                    if (it[2] - segs[-1][-1][4]) > max_gap:
+                        segs.append([it])
+                    else:
+                        segs[-1].append(it)
+                for seg in segs:
+                    txt = _join_horizontal_chars(seg, fs).strip()
+                    if not txt:
+                        continue
+                    blocks.append(
+                        TextBlock(
+                            x0=min(it[2] for it in seg),
+                            y0=min(it[3] for it in seg),
+                            x1=max(it[4] for it in seg),
+                            y1=max(it[5] for it in seg),
+                            text=txt,
+                            source="embedded",
+                            is_vertical=False,
+                        )
+                    )
+
+    return blocks
+
+
 def _extract_embedded_text_blocks(
     page: Any, textpage: Any, page_width_pt: float, page_height_pt: float
 ) -> Tuple[str, List[TextBlock]]:
@@ -386,6 +679,14 @@ def _extract_embedded_text_blocks(
     except Exception:
         raw_full = ""
     full_text = _clean_text(raw_full)
+
+    # Prefer character-level + font-size-tier reconstruction for exact separation of
+    # vertical columns, ruby annotations, and running headers.
+    char_blocks = _extract_char_level_text_blocks(
+        page, textpage, page_width_pt, page_height_pt
+    )
+    if char_blocks is not None and char_blocks:
+        return full_text, sort_blocks_reading_order(char_blocks)
 
     blocks: List[TextBlock] = []
     try:
