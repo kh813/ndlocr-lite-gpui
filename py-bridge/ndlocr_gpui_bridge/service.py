@@ -24,7 +24,11 @@ from .document_analyzer import analyze_document, normalize_writing_direction
 from .docx_writer import write_docx_document
 from .flet_stub import ensure_flet_stub
 from .header_footer import build_markdown_frontmatter, extract_headers_footers
-from .ruby_processor import apply_ruby_to_page_result, normalize_ruby_mode
+from .ruby_processor import (
+    apply_ruby_to_page_result,
+    normalize_ruby_mode,
+    unescape_ruby_markdown,
+)
 from .pdf_pipeline import (
     StreamingPdfOutputWriter,
     analyze_pdf_page,
@@ -657,8 +661,10 @@ class NdlOcrBackendService:
             markdown_styles=page_result.get("markdown_styles"),
         )
         if rendered or (page_result.get("page_xml") and table_fragments):
-            return rendered
-        return str(page_result.get("markdown_text") or page_result.get("text") or "")
+            return unescape_ruby_markdown(rendered)
+        return unescape_ruby_markdown(
+            str(page_result.get("markdown_text") or page_result.get("text") or "")
+        )
 
     def _build_gui_markdown(self, page_result: Dict[str, Any], page_tables: List[Dict[str, Any]]) -> str:
         fragments = (

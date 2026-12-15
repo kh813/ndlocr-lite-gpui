@@ -1273,7 +1273,7 @@ class TestPdfPipeline(unittest.TestCase):
                 svc.cleanup()
 
     def test_ruby_attachment_vertical_and_horizontal_word_markdown_txt_and_strip(self) -> None:
-        """Verify vertical & horizontal ruby (both <BLOCK TYPE='ルビ'> and small adjacent <LINE>) renders to Word <w:ruby>, Markdown {base|ruby}, and TXT base《ruby》."""
+        """Verify vertical & horizontal ruby (both <BLOCK TYPE='ルビ'> and small adjacent <LINE>) renders to Word <w:ruby>, Markdown {base|ruby}, and TXT base（ruby）."""
         import numpy as np
         from ndlocr_gpui_bridge.docx_writer import write_docx_document
         from ndlocr_gpui_bridge.ruby_processor import apply_ruby_to_page_result
@@ -1309,7 +1309,7 @@ class TestPdfPipeline(unittest.TestCase):
             np_mod=np,
         )
         self.assertEqual(vert_res["markdown_text"], "{吾輩|わがはい}は{猫|ねこ}である。")
-        self.assertEqual(vert_res["text"], "吾輩《わがはい》は猫《ねこ》である。")
+        self.assertEqual(vert_res["text"], "吾輩（わがはい）は猫（ねこ）である。")
         self.assertEqual(vert_res["text_layer_lines"][0]["text"], "吾輩は猫である。")
         self.assertEqual(vert_res["ruby_count"], 2)
 
@@ -1354,7 +1354,7 @@ class TestPdfPipeline(unittest.TestCase):
             writing_direction="horizontal",
         )
         self.assertIn("{吾輩|わがはい}は{猫|ねこ}である。", horiz_res["markdown_text"])
-        self.assertIn("吾輩《わがはい》は猫《ねこ》である。", horiz_res["text"])
+        self.assertIn("吾輩（わがはい）は猫（ねこ）である。", horiz_res["text"])
         # Table cell text must NOT be consumed as ruby
         self.assertIn("かな", horiz_res["markdown_text"])
         self.assertIn("漢字項目", horiz_res["markdown_text"])
@@ -1388,6 +1388,74 @@ class TestPdfPipeline(unittest.TestCase):
             # Raw markup braces must not leak into Word XML text
             self.assertNotIn("{吾輩|わがはい}", doc_xml)
             self.assertNotIn("[薔薇]{ばら}", doc_xml)
+
+    def test_ruby_block_multiword_strip_splitting_and_long_kanji_subspan(self) -> None:
+        """Long DEIMv2 <BLOCK TYPE='ルビ'> strips with multiple words split by white-gap projection and attach accurately."""
+        import numpy as np
+        from ndlocr_gpui_bridge.ruby_processor import (
+            apply_ruby_to_page_result,
+            unescape_ruby_markdown,
+        )
+
+        # Create a 1000x1400 white page with ONE long vertical <BLOCK TYPE="ルビ"> at X=640..666, Y=100..540
+        # containing 3 distinct ink segments separated by wide white gaps:
+        #   seg 1: Y=100..180 (over 吾輩 in 吾輩は猫である。名前はまだ無い。, 16 chars over Y=100..740 -> 40px/char)
+        #   seg 2: Y=220..260 (over 猫)
+        #   seg 3: Y=420..500 (over 名前)
+        img = np.full((1400, 1000, 3), 255, dtype=np.uint8)
+        img[105:175, 644:662] = 0
+        img[225:255, 644:662] = 0
+        img[425:495, 644:662] = 0
+
+        # Line 2: 一番獰悪な (5 chars over Y=100..300 -> 40px/char; 獰悪 is indices 2..4 = Y=180..260)
+        img[185:255, 504:522] = 0
+
+        xml = (
+            '<PAGE IMAGENAME="multi_ruby.png" WIDTH="1000" HEIGHT="1400">'
+            '<TEXTBLOCK CONF="0.99">'
+            '<LINE TYPE="本文" X="600" Y="100" WIDTH="36" HEIGHT="640" CONF="0.98" ORDER="0" STRING="吾輩は猫である。名前はまだ無い。"/>'
+            '<LINE TYPE="本文" X="460" Y="100" WIDTH="36" HEIGHT="200" CONF="0.98" ORDER="1" STRING="一番獰悪な"/>'
+            "</TEXTBLOCK>"
+            '<BLOCK TYPE="ルビ" X="640" Y="100" WIDTH="26" HEIGHT="405" CONF="0.88"/>'
+            '<BLOCK TYPE="ルビ" X="500" Y="180" WIDTH="26" HEIGHT="80" CONF="0.85"/>'
+            "</PAGE>"
+        )
+
+        # Return expected kana reading in call order for the 3 split segments + 1 segment on line 2
+        expected_reads = iter(["わがはい", "ねこ", "なまえ", "どうあく"])
+
+        class _SeqRec:
+            def read(self, _crop):
+                return next(expected_reads)
+
+        res = apply_ruby_to_page_result(
+            {
+                "page_xml": xml,
+                "text": "",
+                "json_lines": [],
+                "text_layer_lines": [],
+                "markdown_styles": {},
+            },
+            ruby_mode="ruby",
+            writing_direction="vertical",
+            img=img,
+            recognizer=_SeqRec(),
+            np_mod=np,
+            markdown_builder=lambda page_el, **_kw: "\n".join(
+                (ln.get("STRING") or "").replace("{", "\\{").replace("|", "\\|").replace("}", "\\}")
+                for ln in page_el.findall(".//LINE")
+            ),
+        )
+        self.assertEqual(res["ruby_count"], 4)
+        self.assertEqual(
+            res["markdown_text"],
+            "{吾輩|わがはい}は{猫|ねこ}である。{名前|なまえ}はまだ無い。\n一番{獰悪|どうあく}な",
+        )
+        self.assertEqual(
+            res["text"],
+            "吾輩（わがはい）は猫（ねこ）である。名前（なまえ）はまだ無い。\n一番獰悪（どうあく）な",
+        )
+        self.assertEqual(unescape_ruby_markdown(r"\{吾輩\|わがはい\}テスト"), "{吾輩|わがはい}テスト")
 
     @unittest.skipUnless(
         os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",

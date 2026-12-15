@@ -245,7 +245,7 @@ impl McpServer {
                             "type": "string",
                             "enum": ["ruby", "strip", "off"],
                             "default": "ruby",
-                            "description": "Ruby (furigana) handling: 'ruby' attaches furigana (Word native <w:ruby> / Markdown {base|ruby} / TXT base《ruby》), 'strip' removes furigana, 'off' leaves as-is."
+                            "description": "Ruby (furigana) handling: 'ruby' attaches furigana (Word native <w:ruby> / Markdown {base|ruby} / TXT base（ruby）), 'strip' removes furigana, 'off' leaves as-is."
                         },
                         "pages": {
                             "type": "string",
@@ -285,7 +285,7 @@ impl McpServer {
                             "type": "string",
                             "enum": ["ruby", "strip", "off"],
                             "default": "ruby",
-                            "description": "Ruby (furigana) handling: 'ruby' attaches furigana (Word native <w:ruby> / Markdown {base|ruby} / TXT base《ruby》), 'strip' removes furigana, 'off' leaves as-is."
+                            "description": "Ruby (furigana) handling: 'ruby' attaches furigana (Word native <w:ruby> / Markdown {base|ruby} / TXT base（ruby）), 'strip' removes furigana, 'off' leaves as-is."
                         },
                         "pages": {
                             "type": "string",

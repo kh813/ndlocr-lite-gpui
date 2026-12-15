@@ -10,7 +10,7 @@ Supports both:
 Canonical inline representation:
 - Markdown (`.md`) / XML `STRING`: `{親文字|ふりがな}` (EPUB / Pandoc / markdown-it-ruby standard)
 - Word (`.docx`): converted by `docx_writer.py` into native OOXML `<w:ruby>`
-- Plain text (`.txt`): `親文字《ふりがな》` (Aozora Bunko standard)
+- Plain text (`.txt`): `親文字（ふりがな）` (Kanji with full-width parenthesized furigana)
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ _RUBY_TEXT_RE = re.compile(r"^[\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FC-\u3
 _HAS_KANA_RE = re.compile(r"[\u3041-\u3096\u30A1-\u30FA]")
 _KANJI_RUN_RE = re.compile(r"[\u4E00-\u9FFF\u3400-\u4DBF々〆ヶヵ]+")
 _RUBY_MARKUP_RE = re.compile(r"\{([^{}|]+)\|([^{}|]+)\}")
+_ESCAPED_RUBY_MARKUP_RE = re.compile(r"\\\{([^{}|\\]+)\\\|([^{}|\\]+)\\\}")
 _TRAILING_PUNCT = set("、。，．！？「」『』（）()・：；…―ー \t")
 
 
@@ -48,11 +49,18 @@ def is_ruby_text(text: str) -> bool:
     return bool(_RUBY_TEXT_RE.match(cleaned))
 
 
+def unescape_ruby_markdown(text: str) -> str:
+    """Restore `{base|ruby}` after upstream Markdown builders escape `{`, `|`, `}`."""
+    if "\\{" not in text:
+        return text
+    return _ESCAPED_RUBY_MARKUP_RE.sub(r"{\1|\2}", text)
+
+
 def ruby_markdown_to_plain_text(text: str) -> str:
-    """Convert `{base|ruby}` inline markup into Aozora Bunko plain text `base《ruby》`."""
+    """Convert `{base|ruby}` inline markup into plain text `base（ruby）`."""
     if "{" not in text:
         return text
-    return _RUBY_MARKUP_RE.sub(r"\1《\2》", text)
+    return _RUBY_MARKUP_RE.sub(r"\1（\2）", text)
 
 
 def strip_ruby_markup(text: str) -> str:
@@ -250,7 +258,16 @@ def attach_rubies_to_line_text(
                     best_kanji = (adj_k0, k1)
 
         if best_kanji is not None:
-            chosen_start, chosen_end = best_kanji
+            k0, k1 = best_kanji
+            est_len = max(1, est1 - est0)
+            if (k1 - k0) > est_len + 1:
+                # Inside a long kanji compound (e.g. 一番獰悪 with ruby only on 獰悪),
+                # clamp tightly to the geometric sub-span within the kanji run.
+                sub0 = max(k0, min(est0, k1 - 1))
+                sub1 = min(k1, max(est1, sub0 + 1))
+                chosen_start, chosen_end = sub0, sub1
+            else:
+                chosen_start, chosen_end = k0, k1
         else:
             # Trim surrounding punctuation/spaces from fallback proportional span
             while chosen_start < chosen_end - 1 and base_text[chosen_start] in _TRAILING_PUNCT:
@@ -274,6 +291,74 @@ def attach_rubies_to_line_text(
     return "".join(out_parts) if out_parts else base_text
 
 
+def _split_ruby_block_segments(
+    img: Any,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    *,
+    is_vertical: bool,
+    np_mod: Any,
+) -> List[Tuple[int, int]]:
+    """Split a long `<BLOCK TYPE="ルビ">` strip into individual word segments via white-gap projection.
+
+    Upstream DEIMv2 emits a single `<BLOCK TYPE="ルビ">` covering the entire ruby lane along a
+    line (often spanning multiple furigana words separated by wide blank intervals). Splitting
+    at blank gaps larger than ~0.95x the ruby cross-axis thickness isolates each word so PARSeq
+    recognizes it cleanly and each word maps to its exact base kanji span.
+    """
+    if img is None or np_mod is None:
+        return []
+    img_h, img_w = img.shape[:2]
+    x0 = max(0, min(x, img_w))
+    y0 = max(0, min(y, img_h))
+    x1 = max(x0, min(x + w, img_w))
+    y1 = max(y0, min(y + h, img_h))
+    cw, ch = x1 - x0, y1 - y0
+    if cw < 3 or ch < 3:
+        return []
+
+    crop = img[y0:y1, x0:x1]
+    gray = crop[:, :, :3].mean(axis=2) if crop.ndim == 3 else crop.astype(np_mod.float32)
+    bg = float(np_mod.percentile(gray, 90))
+    thr = max(40.0, min(225.0, bg - 28.0))
+    ink = gray < thr
+    if not bool(ink.any()):
+        return []
+
+    proj = ink.any(axis=1) if is_vertical else ink.any(axis=0)
+    thick = max(4, cw if is_vertical else ch)
+    max_intra_gap = max(5, int(round(thick * 0.95)))
+    min_seg_len = max(4, int(round(thick * 0.35)))
+
+    segs: List[Tuple[int, int]] = []
+    n = len(proj)
+    i = 0
+    while i < n:
+        while i < n and not proj[i]:
+            i += 1
+        if i >= n:
+            break
+        start = i
+        last_ink = i
+        while i < n:
+            if proj[i]:
+                last_ink = i
+                i += 1
+            else:
+                gap_start = i
+                while i < n and not proj[i]:
+                    i += 1
+                if i < n and (i - gap_start) <= max_intra_gap:
+                    continue
+                break
+        end = last_ink + 1
+        if (end - start) >= min_seg_len:
+            segs.append((start, end))
+    return segs
+
+
 def _recognize_ruby_crop(
     img: Any,
     x: int,
@@ -285,21 +370,53 @@ def _recognize_ruby_crop(
     recognizer: Any,
     np_mod: Any,
     text_transform: Optional[Callable[[str], str]] = None,
+    base_box: Optional[_LineBox] = None,
 ) -> str:
     if img is None or recognizer is None or np_mod is None:
         return ""
     img_h, img_w = img.shape[:2]
-    x0 = max(0, min(x, img_w))
-    y0 = max(0, min(y, img_h))
-    x1 = max(x0, min(x + w, img_w))
-    y1 = max(y0, min(y + h, img_h))
+    thick = max(4, w if is_vertical_hint else h)
+    pad = max(2, int(round(thick * 0.15)))
+
+    x0 = max(0, x - pad)
+    y0 = max(0, y - pad)
+    x1 = min(img_w, x + w + pad)
+    y1 = min(img_h, y + h + pad)
+
+    # Prevent padding from bleeding into the adjacent base kanji line
+    if base_box is not None:
+        if is_vertical_hint:
+            min_x = int(round(base_box.x1)) + 1
+            if min_x < x1 - 3:
+                x0 = max(x0, min_x)
+        else:
+            max_y = int(round(base_box.y)) - 1
+            if max_y > y0 + 3:
+                y1 = min(y1, max_y)
+
     if (x1 - x0) < 3 or (y1 - y0) < 3:
         return ""
     crop = img[y0:y1, x0:x1]
     if crop.size == 0:
         return ""
 
+    # Upscale tiny low-resolution ruby crops smoothly so PARSeq sees crisp kana strokes
     ch, cw = crop.shape[:2]
+    cross_dim = cw if is_vertical_hint else ch
+    if cross_dim < 26:
+        try:
+            import cv2
+
+            scale = 30.0 / float(max(cross_dim, 1))
+            crop = cv2.resize(
+                crop,
+                (max(4, int(round(cw * scale))), max(4, int(round(ch * scale)))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+            ch, cw = crop.shape[:2]
+        except Exception:
+            pass
+
     # Pad ambiguous near-square ruby crops so upstream PARSEQ.preprocess rotates consistently
     if is_vertical_hint and ch <= cw * 0.8:
         target_h = int(cw * 0.96) + 4
@@ -465,25 +582,65 @@ def apply_ruby_to_page_result(
         if base.elem in consumed_elems:
             continue
 
-        ruby_text = cand.text
-        if mode == "ruby" and not ruby_text and cand.is_block:
-            ruby_text = _recognize_ruby_crop(
-                img,
-                int(round(cand.x)),
-                int(round(cand.y)),
-                int(round(cand.w)),
-                int(round(cand.h)),
-                is_vertical_hint=base.is_vertical,
-                recognizer=recognizer,
-                np_mod=np_mod,
-                text_transform=text_transform,
-            )
-
         consumed_elems.add(cand.elem)
-        if mode == "ruby" and ruby_text:
+        if mode != "ruby":
+            continue
+
+        if cand.text:
             matched_by_base.setdefault(base_idx, []).append(
-                (span_start, span_end, ruby_text)
+                (span_start, span_end, cand.text)
             )
+            continue
+
+        if cand.is_block and img is not None and recognizer is not None:
+            bx = int(round(cand.x))
+            by = int(round(cand.y))
+            bw = int(round(cand.w))
+            bh = int(round(cand.h))
+            segs = _split_ruby_block_segments(
+                img, bx, by, bw, bh, is_vertical=base.is_vertical, np_mod=np_mod
+            )
+            if segs:
+                for s0, s1 in segs:
+                    if base.is_vertical:
+                        sub_x, sub_y, sub_w, sub_h = bx, by + s0, bw, s1 - s0
+                        sub_span_start, sub_span_end = float(by + s0), float(by + s1)
+                    else:
+                        sub_x, sub_y, sub_w, sub_h = bx + s0, by, s1 - s0, bh
+                        sub_span_start, sub_span_end = float(bx + s0), float(bx + s1)
+                    word_txt = _recognize_ruby_crop(
+                        img,
+                        sub_x,
+                        sub_y,
+                        sub_w,
+                        sub_h,
+                        is_vertical_hint=base.is_vertical,
+                        recognizer=recognizer,
+                        np_mod=np_mod,
+                        text_transform=text_transform,
+                        base_box=base,
+                    )
+                    if word_txt and is_ruby_text(word_txt):
+                        matched_by_base.setdefault(base_idx, []).append(
+                            (sub_span_start, sub_span_end, word_txt)
+                        )
+            else:
+                ruby_text = _recognize_ruby_crop(
+                    img,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    is_vertical_hint=base.is_vertical,
+                    recognizer=recognizer,
+                    np_mod=np_mod,
+                    text_transform=text_transform,
+                    base_box=base,
+                )
+                if ruby_text and is_ruby_text(ruby_text):
+                    matched_by_base.setdefault(base_idx, []).append(
+                        (span_start, span_end, ruby_text)
+                    )
 
     if not consumed_elems:
         return page_result
@@ -560,9 +717,11 @@ def apply_ruby_to_page_result(
     updated["ruby_count"] = sum(len(v) for v in matched_by_base.values())
     if markdown_builder is not None:
         try:
-            updated["markdown_text"] = markdown_builder(
-                page_elem,
-                markdown_styles=updated.get("markdown_styles"),
+            updated["markdown_text"] = unescape_ruby_markdown(
+                markdown_builder(
+                    page_elem,
+                    markdown_styles=updated.get("markdown_styles"),
+                )
             )
         except Exception:
             updated["markdown_text"] = "\n".join(md_lines)
