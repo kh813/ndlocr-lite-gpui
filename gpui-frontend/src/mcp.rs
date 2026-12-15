@@ -107,6 +107,15 @@ impl McpServer {
                 cfg.insert("pdf_input_mode".into(), Value::String(trimmed.to_string()));
             }
         }
+        if let Some(dir) = args.get("writing_direction").and_then(Value::as_str) {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                cfg.insert(
+                    "writing_direction".into(),
+                    Value::String(trimmed.to_string()),
+                );
+            }
+        }
         if let Some(save_obj) = args.get("save_outputs").and_then(Value::as_object) {
             for (k, v) in save_obj {
                 cfg.insert(k.clone(), v.clone());
@@ -220,6 +229,12 @@ impl McpServer {
                             "default": "smart",
                             "description": "For PDF inputs: 'smart' extracts embedded text directly and runs OCR only on embedded images or scanned pages; 'ocr_only' forces full-page OCR; 'text_only' extracts embedded text only."
                         },
+                        "writing_direction": {
+                            "type": "string",
+                            "enum": ["auto", "vertical", "horizontal"],
+                            "default": "auto",
+                            "description": "Document writing direction: 'auto' (document-wide scan), 'vertical' (right-to-left Japanese vertical text), or 'horizontal' (left-to-right)."
+                        },
                         "pages": {
                             "type": "string",
                             "description": "Optional 1-based PDF page selection (e.g. '1-3,5')."
@@ -247,6 +262,12 @@ impl McpServer {
                             "enum": ["smart", "ocr_only", "text_only"],
                             "default": "smart",
                             "description": "Processing strategy: 'smart' (default), 'ocr_only' (force full-page OCR), or 'text_only' (embedded text only, fastest)."
+                        },
+                        "writing_direction": {
+                            "type": "string",
+                            "enum": ["auto", "vertical", "horizontal"],
+                            "default": "auto",
+                            "description": "Document writing direction: 'auto' (document-wide scan), 'vertical' (right-to-left Japanese vertical text), or 'horizontal' (left-to-right)."
                         },
                         "pages": {
                             "type": "string",
@@ -311,6 +332,12 @@ impl McpServer {
                             "enum": ["smart", "ocr_only", "text_only"],
                             "default": "smart",
                             "description": "Processing strategy for PDF files in the directory."
+                        },
+                        "writing_direction": {
+                            "type": "string",
+                            "enum": ["auto", "vertical", "horizontal"],
+                            "default": "auto",
+                            "description": "Document writing direction: 'auto' (document-wide scan), 'vertical' (right-to-left), or 'horizontal' (left-to-right)."
                         },
                         "save_outputs": {
                             "type": "object",

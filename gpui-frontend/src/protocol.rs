@@ -110,6 +110,36 @@ pub struct ModelLoadResult {
     pub capabilities: Capabilities,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct DocumentAnalysis {
+    #[serde(default)]
+    pub total_pages: usize,
+    #[serde(default)]
+    pub scanned_pages: usize,
+    #[serde(default)]
+    pub detected_direction: String,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub vertical_pages: usize,
+    #[serde(default)]
+    pub horizontal_pages: usize,
+    #[serde(default)]
+    pub mixed_pages: usize,
+    #[serde(default)]
+    pub unknown_pages: usize,
+    #[serde(default)]
+    pub recommended_writing_direction: String,
+    #[serde(default)]
+    pub recommended_pdf_mode: String,
+    #[serde(default)]
+    pub pdf_strategy_counts: PdfSummary,
+    #[serde(default)]
+    pub summary_ja: String,
+    #[serde(default)]
+    pub summary_en: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PrepareInputResult {
     pub input_path: String,
@@ -118,6 +148,8 @@ pub struct PrepareInputResult {
     pub pdf_count: usize,
     pub total_preview_pages: usize,
     pub message: String,
+    #[serde(default)]
+    pub document_analysis: Option<DocumentAnalysis>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

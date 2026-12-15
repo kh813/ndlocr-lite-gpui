@@ -17,8 +17,10 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import uuid4
 
+import xml.etree.ElementTree as ET
 import yaml
 
+from .document_analyzer import analyze_document, normalize_writing_direction
 from .docx_writer import write_docx_document
 from .flet_stub import ensure_flet_stub
 from .header_footer import build_markdown_frontmatter, extract_headers_footers
@@ -119,6 +121,7 @@ class NdlOcrBackendService:
         self._standalone_image_paths: List[str] = []
         self._pdf_job_paths: List[str] = []
         self._input_source_dir_name: Optional[str] = None
+        self._last_document_analysis: Optional[Dict[str, Any]] = None
         self._crop_counter = 0
 
         # CLI args & config
@@ -216,6 +219,7 @@ class NdlOcrBackendService:
         cfg["docx"] = True
         cfg["pdf_page_output"] = False
         cfg["strip_headers_footers"] = True
+        cfg.setdefault("writing_direction", "auto")
         if self._table_feature is not None:
             cfg.update(self._table_feature.default_config())
         return cfg
@@ -322,6 +326,8 @@ class NdlOcrBackendService:
                     patch["pdf_resolution"] = int(self._config.get("pdf_resolution", 300))
             if "pdf_input_mode" in patch:
                 patch["pdf_input_mode"] = normalize_pdf_mode(patch["pdf_input_mode"])
+            if "writing_direction" in patch:
+                patch["writing_direction"] = normalize_writing_direction(patch["writing_direction"])
             self._config.update(patch)
             self._save_user_config()
         return {"config": dict(self._config)}
@@ -502,6 +508,7 @@ class NdlOcrBackendService:
         self._standalone_image_paths.clear()
         self._pdf_job_paths.clear()
         self._input_source_dir_name = None
+        self._last_document_analysis = None
         self._clear_pdf_tmp()
 
         lang = str(self._config.get("langcode", "ja"))
@@ -529,6 +536,17 @@ class NdlOcrBackendService:
         else:
             raise ValueError(f"Unsupported file type: .{ext}")
 
+        self._load_runtime_modules()
+        doc_analysis = analyze_document(
+            pdf_paths=self._pdf_job_paths,
+            image_paths=self._standalone_image_paths,
+            preview_paths=self._input_preview_paths,
+            open_pdf_fn=self._open_pdf_document,
+            pil_image_mod=self._Image,
+            np_mod=self._np,
+        )
+        self._last_document_analysis = doc_analysis
+
         return {
             "input_path": target,
             "preview_paths": list(self._input_preview_paths),
@@ -536,6 +554,7 @@ class NdlOcrBackendService:
             "pdf_count": len(self._pdf_job_paths),
             "total_preview_pages": len(self._input_preview_paths),
             "message": done_msg,
+            "document_analysis": doc_analysis,
         }
 
     def prepare_input_directory(self, dir_path: str) -> Dict[str, Any]:
@@ -547,6 +566,7 @@ class NdlOcrBackendService:
         self._standalone_image_paths.clear()
         self._pdf_job_paths.clear()
         self._input_source_dir_name = Path(target_dir).name or None
+        self._last_document_analysis = None
         self._clear_pdf_tmp()
 
         lang = str(self._config.get("langcode", "ja"))
@@ -592,6 +612,17 @@ class NdlOcrBackendService:
                 except Exception as exc:
                     print(f"[WARN] Error preprocessing PDF {full_path}: {exc}", file=sys.stderr)
 
+        self._load_runtime_modules()
+        doc_analysis = analyze_document(
+            pdf_paths=self._pdf_job_paths,
+            image_paths=self._standalone_image_paths,
+            preview_paths=self._input_preview_paths,
+            open_pdf_fn=self._open_pdf_document,
+            pil_image_mod=self._Image,
+            np_mod=self._np,
+        )
+        self._last_document_analysis = doc_analysis
+
         done_msg = "処理完了" if lang == "ja" else "Processing complete"
         return {
             "input_path": target_dir,
@@ -600,6 +631,7 @@ class NdlOcrBackendService:
             "pdf_count": len(self._pdf_job_paths),
             "total_preview_pages": len(self._input_preview_paths),
             "message": done_msg,
+            "document_analysis": doc_analysis,
         }
 
     # ------------------------------------------------------------------
@@ -840,6 +872,234 @@ class NdlOcrBackendService:
             return
         raise RuntimeError("OCR models are not ready yet.")
 
+    def _resolve_effective_writing_direction(self, cfg: Dict[str, Any]) -> str:
+        explicit = normalize_writing_direction(cfg.get("writing_direction", "auto"))
+        if explicit in ("vertical", "horizontal"):
+            return explicit
+        if isinstance(self._last_document_analysis, dict):
+            rec = normalize_writing_direction(
+                self._last_document_analysis.get("recommended_writing_direction", "auto")
+            )
+            if rec in ("vertical", "horizontal"):
+                return rec
+        return "auto"
+
+    def _apply_writing_direction_to_ocr_page(
+        self,
+        page_result: Dict[str, Any],
+        img: Any,
+        effective_direction: str,
+        text_transform: Optional[Callable[[str], str]] = None,
+    ) -> Dict[str, Any]:
+        """Enforce explicit or document-wide vertical/horizontal reading order on an OCR page.
+
+        Leaves upstream ndlocr-lite modules untouched while preventing sparse pages or
+        short vertical/horizontal lines from flipping to the wrong direction.
+        """
+        if effective_direction not in ("vertical", "horizontal"):
+            return page_result
+        page_xml = str(page_result.get("page_xml") or "")
+        if not page_xml:
+            return page_result
+        try:
+            page_elem = ET.fromstring(page_xml)
+        except ET.ParseError:
+            return page_result
+
+        # Gather direct & nested non-table LINE elements and their parent containers
+        parent_map = {child: parent for parent in page_elem.iter() for child in parent}
+        table_lines = set()
+        for blk in page_elem.findall(".//BLOCK"):
+            if (blk.get("TYPE") or "") in ("表組", "表"):
+                for ln in blk.findall(".//LINE"):
+                    table_lines.add(ln)
+
+        all_lines = list(page_elem.findall(".//LINE"))
+        if not all_lines:
+            return page_result
+
+        # 1. Optional short-line PARSeq orientation correction for ambiguous near-square boxes
+        if img is not None and self._recognizer30 is not None:
+            img_h, img_w = img.shape[:2]
+            for ln in all_lines:
+                if ln in table_lines:
+                    continue
+                if (ln.get("TYPE") or "本文") not in ("本文", "タイトル本文"):
+                    continue
+                try:
+                    x = max(0, int(ln.get("X", "0")))
+                    y = max(0, int(ln.get("Y", "0")))
+                    w = int(ln.get("WIDTH", "0"))
+                    h = int(ln.get("HEIGHT", "0"))
+                except ValueError:
+                    continue
+                if w <= 2 or h <= 2 or x + w > img_w or y + h > img_h:
+                    continue
+                crop = img[y : y + h, x : x + w]
+                if crop.size == 0:
+                    continue
+                if effective_direction == "vertical" and h <= w * 0.8 and h >= w * 0.45:
+                    # Pad top & bottom so upstream PARSEQ.preprocess (h > w * 0.8) rotates 90 CCW
+                    target_h = int(w * 0.96) + 4
+                    pad_total = max(0, target_h - h)
+                    pad_top = pad_total // 2
+                    pad_bot = pad_total - pad_top
+                    bg = int(self._np.percentile(crop, 90))
+                    padded = self._np.pad(
+                        crop,
+                        ((pad_top, pad_bot), (0, 0), (0, 0)),
+                        mode="constant",
+                        constant_values=bg,
+                    )
+                    re_txt = str(self._recognizer30.read(padded) or "").strip()
+                    if re_txt:
+                        if text_transform is not None:
+                            re_txt = text_transform(re_txt)
+                        ln.set("STRING", re_txt)
+                elif effective_direction == "horizontal" and h > w * 0.8 and w >= h * 0.45:
+                    # Pad left & right so upstream PARSEQ.preprocess does NOT rotate 90 CCW
+                    target_w = int(h * 1.45) + 4
+                    pad_total = max(0, target_w - w)
+                    pad_left = pad_total // 2
+                    pad_right = pad_total - pad_left
+                    bg = int(self._np.percentile(crop, 90))
+                    padded = self._np.pad(
+                        crop,
+                        ((0, 0), (pad_left, pad_right), (0, 0)),
+                        mode="constant",
+                        constant_values=bg,
+                    )
+                    re_txt = str(self._recognizer30.read(padded) or "").strip()
+                    if re_txt:
+                        if text_transform is not None:
+                            re_txt = text_transform(re_txt)
+                        ln.set("STRING", re_txt)
+
+        # 2. Enforce document-wide reading order on non-table LINEs
+        sortable: List[Tuple[ET.Element, float, float, float, float]] = []
+        for ln in all_lines:
+            try:
+                x = float(ln.get("X", "0"))
+                y = float(ln.get("Y", "0"))
+                w = max(1.0, float(ln.get("WIDTH", "1")))
+                h = max(1.0, float(ln.get("HEIGHT", "1")))
+            except ValueError:
+                x, y, w, h = 0.0, 0.0, 1.0, 1.0
+            sortable.append((ln, x, y, w, h))
+
+        if effective_direction == "vertical":
+            widths = sorted(item[3] for item in sortable)
+            med_w = widths[len(widths) // 2] if widths else 20.0
+            col_tol = max(6.0, med_w * 0.55)
+            by_x_desc = sorted(sortable, key=lambda it: (-(it[1] + it[3] * 0.5), it[2]))
+            columns: List[Tuple[float, List[Tuple[ET.Element, float, float, float, float]]]] = []
+            for item in by_x_desc:
+                cx = item[1] + item[3] * 0.5
+                placed = False
+                for idx, (col_cx, col_items) in enumerate(columns):
+                    if abs(cx - col_cx) <= col_tol:
+                        col_items.append(item)
+                        new_cx = sum(it[1] + it[3] * 0.5 for it in col_items) / len(col_items)
+                        columns[idx] = (new_cx, col_items)
+                        placed = True
+                        break
+                if not placed:
+                    columns.append((cx, [item]))
+            columns.sort(key=lambda c: -c[0])
+            ordered_lines: List[ET.Element] = []
+            for _cx, col_items in columns:
+                col_items.sort(key=lambda it: it[2])
+                ordered_lines.extend(it[0] for it in col_items)
+        else:
+            heights = sorted(item[4] for item in sortable)
+            med_h = heights[len(heights) // 2] if heights else 20.0
+            row_tol = max(6.0, med_h * 0.45)
+            by_y_asc = sorted(sortable, key=lambda it: (it[2], it[1]))
+            rows: List[List[Tuple[ET.Element, float, float, float, float]]] = []
+            for item in by_y_asc:
+                if rows and abs(item[2] - rows[-1][0][2]) <= row_tol:
+                    rows[-1].append(item)
+                else:
+                    rows.append([item])
+            ordered_lines = []
+            for row in rows:
+                row.sort(key=lambda it: it[1])
+                ordered_lines.extend(it[0] for it in row)
+
+        # Update ORDER attributes and detach/reattach non-table LINE elements in sorted order
+        order_index = {ln: idx for idx, ln in enumerate(ordered_lines)}
+        for ln, idx in order_index.items():
+            ln.set("ORDER", str(idx))
+
+        # Reorder children inside each TEXTBLOCK and at PAGE root while preserving BLOCK/table elements
+        for tb in list(page_elem.findall(".//TEXTBLOCK")):
+            tb_lines = [ch for ch in list(tb) if ch.tag == "LINE"]
+            tb_other = [ch for ch in list(tb) if ch.tag != "LINE"]
+            tb_lines.sort(key=lambda el: order_index.get(el, 10**9))
+            tb[:] = tb_lines + tb_other
+
+        def _child_sort_key(el: ET.Element) -> int:
+            if el.tag == "LINE":
+                return order_index.get(el, 10**9)
+            desc = [order_index[l] for l in el.findall(".//LINE") if l in order_index]
+            return min(desc) if desc else 10**9
+
+        top_children = list(page_elem)
+        top_children.sort(key=_child_sort_key)
+        page_elem[:] = top_children
+
+        # Rebuild synchronized plain text, json_lines, text_layer_lines, and markdown_text
+        final_lines = list(page_elem.findall(".//LINE"))
+        new_texts: List[str] = []
+        new_json_lines: List[Dict[str, Any]] = []
+        new_text_layer: List[Dict[str, Any]] = []
+        for idx, ln in enumerate(final_lines):
+            txt = ln.get("STRING") or ""
+            new_texts.append(txt)
+            x = int(ln.get("X", "0"))
+            y = int(ln.get("Y", "0"))
+            w = int(ln.get("WIDTH", "1"))
+            h = int(ln.get("HEIGHT", "1"))
+            is_vert = (h > w) if effective_direction == "auto" else (effective_direction == "vertical")
+            try:
+                conf = float(ln.get("CONF", "0.0"))
+            except ValueError:
+                conf = 0.0
+            new_json_lines.append(
+                {
+                    "boundingBox": [[x, y], [x, y + h], [x + w, y], [x + w, y + h]],
+                    "id": idx,
+                    "isVertical": "true" if is_vert else "false",
+                    "text": txt,
+                    "isTextline": "true",
+                    "confidence": conf,
+                }
+            )
+            new_text_layer.append(
+                {
+                    "x": x,
+                    "y": y,
+                    "width": w,
+                    "height": h,
+                    "text": txt,
+                    "is_vertical": is_vert,
+                }
+            )
+
+        updated = dict(page_result)
+        updated["page_xml"] = ET.tostring(page_elem, encoding="unicode")
+        updated["text"] = "\n".join(new_texts)
+        updated["json_lines"] = new_json_lines
+        updated["text_layer_lines"] = new_text_layer
+        try:
+            updated["markdown_text"] = self._ocr.build_markdown_text_from_page(
+                page_elem,
+                markdown_styles=updated.get("markdown_styles"),
+            )
+        except Exception:
+            updated["markdown_text"] = updated["text"]
+        return updated
+
     def _render_pdf_page_from_doc(self, pdf_doc: Any, page_index: int, scale: float):
         page = pdf_doc[page_index]
         try:
@@ -931,6 +1191,7 @@ class NdlOcrBackendService:
         render_scale = render_dpi / 72.0
         table_crop_padding = getattr(self._args, "table_crop_padding", 8)
         text_transform = self._get_text_transform(cfg)
+        effective_direction = self._resolve_effective_writing_direction(cfg)
 
         # 1. Process PDF documents sequentially from page 1 -> end using streaming temp files
         for pdf_path, selected_indices in pdf_page_plans:
@@ -985,6 +1246,7 @@ class NdlOcrBackendService:
                             page_name=page_name,
                             render_scale=render_scale,
                             text_transform=text_transform,
+                            writing_direction=effective_direction,
                         )
                     elif analysis.strategy == "hybrid":
                         self._ensure_models_for_ocr(auto_load_models=auto_load_models)
@@ -1055,6 +1317,7 @@ class NdlOcrBackendService:
                             ocr_blocks=ocr_blocks,
                             ocr_image_count=len(analysis.candidate_image_regions),
                             text_transform=text_transform,
+                            writing_direction=effective_direction,
                         )
                     else:
                         self._ensure_models_for_ocr(auto_load_models=auto_load_models)
@@ -1070,6 +1333,12 @@ class NdlOcrBackendService:
                             img=rendered_img,
                             outputpath=outputpath,
                             save_viz=False,
+                            text_transform=text_transform,
+                        )
+                        page_result = self._apply_writing_direction_to_ocr_page(
+                            page_result,
+                            rendered_img,
+                            effective_direction,
                             text_transform=text_transform,
                         )
                         page_result["strategy"] = "full_ocr"
@@ -1342,6 +1611,12 @@ class NdlOcrBackendService:
                     outputpath=outputpath,
                     save_viz=False,
                     text_transform=self._get_text_transform(cfg),
+                )
+                page_result = self._apply_writing_direction_to_ocr_page(
+                    page_result,
+                    img,
+                    effective_direction,
+                    text_transform=text_transform,
                 )
                 page_tables = []
                 if self._should_run_table_structure(cfg=cfg):

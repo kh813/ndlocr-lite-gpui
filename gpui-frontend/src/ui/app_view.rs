@@ -4,9 +4,10 @@ use crate::bootstrap::{
 };
 use crate::capture::{CaptureRect, capture_fullscreen, crop_captured_image};
 use crate::protocol::{
-    BackendEvent, Capabilities, CaptureOcrResult, CropOcrResult, InitializeResult, LocaleOption,
-    ModelLoadResult, OcrRunResult, PagePreview, PrepareInputResult, SetLocaleResult,
-    SettingsField, SettingsSchema, SupportedExtensions, UpdateConfigResult,
+    BackendEvent, Capabilities, CaptureOcrResult, CropOcrResult, DocumentAnalysis,
+    InitializeResult, LocaleOption, ModelLoadResult, OcrRunResult, PagePreview,
+    PrepareInputResult, SetLocaleResult, SettingsField, SettingsSchema, SupportedExtensions,
+    UpdateConfigResult,
 };
 use crate::shortcuts::{MainShortcutAction, resolve_main_shortcut};
 use crate::ui::markdown::render_result_text;
@@ -156,6 +157,7 @@ pub struct AppView {
     last_effective_output_dir: Option<String>,
     input_preview_paths: Vec<String>,
     has_pdf_jobs: bool,
+    document_analysis: Option<DocumentAnalysis>,
     preview_results: Vec<PagePreview>,
     preview_index: usize,
     preview_zoom: f32,
@@ -252,6 +254,7 @@ impl AppView {
             last_effective_output_dir: None,
             input_preview_paths: Vec::new(),
             has_pdf_jobs: false,
+            document_analysis: None,
             preview_results: Vec::new(),
             preview_index: 0,
             preview_zoom: 1.0,
@@ -682,6 +685,7 @@ impl AppView {
                             self.selected_input_path = prepared.input_path;
                             self.input_preview_paths = prepared.preview_paths;
                             self.has_pdf_jobs = prepared.pdf_count > 0;
+                            self.document_analysis = prepared.document_analysis;
                             self.preview_results.clear();
                             self.preview_index = 0;
                             self.crop_page_index = 0;
@@ -846,6 +850,17 @@ impl AppView {
                 let _ = tx.send(UiMessage::ConfigUpdated(res));
             });
         }
+    }
+
+    fn set_quick_config(&mut self, key: &str, value: Value, cx: &mut Context<Self>) {
+        if self.is_locked() {
+            return;
+        }
+        self.config.insert(key.to_string(), value.clone());
+        let mut patch = Map::new();
+        patch.insert(key.to_string(), value);
+        self.persist_config_patch(patch);
+        cx.notify();
     }
 
     // ------------------------------------------------------------------
@@ -3693,6 +3708,244 @@ impl Render for AppView {
                             .child(input_display),
                     ),
             )
+            // Section 3.5: Pre-OCR Document Scan & Quick Parameter Bar (visible once input is loaded)
+            .when(self.has_input(), |d| {
+                let is_ja = self.locale == "ja";
+                let cur_dir = self
+                    .config_string("writing_direction")
+                    .unwrap_or_else(|| "auto".to_string());
+                let cur_pdf_mode = self
+                    .config_string("pdf_input_mode")
+                    .unwrap_or_else(|| "smart".to_string());
+                let strip_hf = self.config_bool("strip_headers_footers", true);
+                let tbl_on = self.config_bool("table_structure", true);
+                let tbl_avail = self.capabilities.table_structure_ready;
+
+                let detected_hint = self.document_analysis.as_ref().and_then(|a| {
+                    match a.recommended_writing_direction.as_str() {
+                        "vertical" => Some(if is_ja { "→縦書き" } else { "→Vertical" }),
+                        "horizontal" => Some(if is_ja { "→横書き" } else { "→Horizontal" }),
+                        _ => None,
+                    }
+                });
+                let auto_label = match detected_hint {
+                    Some(h) if is_ja => format!("自動 ({})", h),
+                    Some(h) => format!("Auto ({})", h),
+                    None if is_ja => "自動".to_string(),
+                    None => "Auto".to_string(),
+                };
+                let scan_summary = self.document_analysis.as_ref().map(|a| {
+                    if is_ja {
+                        a.summary_ja.clone()
+                    } else {
+                        a.summary_en.clone()
+                    }
+                });
+
+                d.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .when_some(scan_summary, |col, summary| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent)
+                                    .child(summary),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_muted)
+                                        .child(if is_ja { "書字方向:" } else { "Direction:" }),
+                                )
+                                .child(Self::button(
+                                    "quick-dir-auto",
+                                    auto_label,
+                                    !locked,
+                                    cur_dir == "auto",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        this.set_quick_config(
+                                            "writing_direction",
+                                            Value::String("auto".into()),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::button(
+                                    "quick-dir-vertical",
+                                    if is_ja {
+                                        "縦書き (右→左)"
+                                    } else {
+                                        "Vertical (R→L)"
+                                    },
+                                    !locked,
+                                    cur_dir == "vertical",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        this.set_quick_config(
+                                            "writing_direction",
+                                            Value::String("vertical".into()),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::button(
+                                    "quick-dir-horizontal",
+                                    if is_ja {
+                                        "横書き (左→右)"
+                                    } else {
+                                        "Horizontal (L→R)"
+                                    },
+                                    !locked,
+                                    cur_dir == "horizontal",
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        this.set_quick_config(
+                                            "writing_direction",
+                                            Value::String("horizontal".into()),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                ))
+                                .when(self.has_pdf_jobs, |row| {
+                                    row.child(
+                                        div()
+                                            .pl_2()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_muted)
+                                            .child(if is_ja { "PDF:" } else { "PDF:" }),
+                                    )
+                                    .child(Self::button(
+                                        "quick-pdf-smart",
+                                        if is_ja { "スマート" } else { "Smart" },
+                                        !locked,
+                                        cur_pdf_mode == "smart",
+                                        false,
+                                        theme,
+                                        |this, _, cx| {
+                                            this.set_quick_config(
+                                                "pdf_input_mode",
+                                                Value::String("smart".into()),
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::button(
+                                        "quick-pdf-ocr",
+                                        if is_ja { "全ページOCR" } else { "Full OCR" },
+                                        !locked,
+                                        cur_pdf_mode == "ocr_only",
+                                        false,
+                                        theme,
+                                        |this, _, cx| {
+                                            this.set_quick_config(
+                                                "pdf_input_mode",
+                                                Value::String("ocr_only".into()),
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::button(
+                                        "quick-pdf-text",
+                                        if is_ja { "テキスト抽出" } else { "Text Only" },
+                                        !locked,
+                                        cur_pdf_mode == "text_only",
+                                        false,
+                                        theme,
+                                        |this, _, cx| {
+                                            this.set_quick_config(
+                                                "pdf_input_mode",
+                                                Value::String("text_only".into()),
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    ))
+                                })
+                                .child(Self::button(
+                                    "quick-toggle-hf",
+                                    if is_ja {
+                                        if strip_hf {
+                                            "ヘッダー/フッター分離: ON"
+                                        } else {
+                                            "ヘッダー/フッター分離: OFF"
+                                        }
+                                    } else if strip_hf {
+                                        "Header/Footer Split: ON"
+                                    } else {
+                                        "Header/Footer Split: OFF"
+                                    },
+                                    !locked,
+                                    strip_hf,
+                                    false,
+                                    theme,
+                                    move |this, _, cx| {
+                                        this.set_quick_config(
+                                            "strip_headers_footers",
+                                            Value::Bool(!strip_hf),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                ))
+                                .when(tbl_avail, |row| {
+                                    row.child(Self::button(
+                                        "quick-toggle-table",
+                                        if is_ja {
+                                            if tbl_on {
+                                                "表構造: ON"
+                                            } else {
+                                                "表構造: OFF"
+                                            }
+                                        } else if tbl_on {
+                                            "Tables: ON"
+                                        } else {
+                                            "Tables: OFF"
+                                        },
+                                        !locked,
+                                        tbl_on,
+                                        false,
+                                        theme,
+                                        move |this, _, cx| {
+                                            this.set_quick_config(
+                                                "table_structure",
+                                                Value::Bool(!tbl_on),
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    ))
+                                }),
+                        ),
+                )
+            })
             // Section 4: Step 2 Output Selection
             .child(
                 div()

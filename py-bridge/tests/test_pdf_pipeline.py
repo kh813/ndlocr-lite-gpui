@@ -1078,6 +1078,200 @@ class TestPdfPipeline(unittest.TestCase):
                     svc._ocr._run_ocr_on_image_array = orig_run_ocr
                 svc.cleanup()
 
+    def test_vertical_novel_pdf_auto_scan_and_right_to_left_extraction(self) -> None:
+        """Vertical Japanese novel PDFs (line-based & glyph-placed) must auto-detect vertical & read R->L."""
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+
+        pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3", isVertical=True))
+        pdfmetrics.registerFont(UnicodeCIDFont("HeiseiKakuGo-W5"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pdf_path = root / "vertical_novel.pdf"
+            out_dir = root / "out"
+
+            c = canvas.Canvas(str(pdf_path), pagesize=(500, 700))
+            # Page 1: Vertical CID font columns placed right-to-left
+            c.setFont("HeiseiMin-W3", 18)
+            c.drawString(440, 620, "吾輩は猫である。名前はまだ無い。")
+            c.drawString(400, 620, "どこで生れたかとんと見当がつかぬ。")
+            c.drawString(360, 620, "何でも薄暗いじめじめした所で泣いていた。")
+            c.showPage()
+            # Page 2: Glyph-by-glyph vertical placement (each character is an individual square rect)
+            c.setFont("HeiseiKakuGo-W5", 16)
+            glyph_cols = [
+                "山路を登りながら",
+                "こう考えた。",
+                "智に働けば角が立つ。",
+            ]
+            for ci, col_text in enumerate(glyph_cols):
+                x = 420 - ci * 28
+                for ri, ch in enumerate(col_text):
+                    c.drawString(x, 620 - ri * 22, ch)
+            c.showPage()
+            c.save()
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                prep = svc.prepare_input_file(str(pdf_path))
+                doc_analysis = prep.get("document_analysis") or {}
+                self.assertEqual(doc_analysis.get("detected_direction"), "vertical")
+                self.assertEqual(doc_analysis.get("recommended_writing_direction"), "vertical")
+                self.assertIn("縦書き", doc_analysis.get("summary_ja", ""))
+
+                res = svc.run_ocr(
+                    output_dir=str(out_dir),
+                    config_override={
+                        "pdf_input_mode": "smart",
+                        "writing_direction": "auto",
+                        "strip_headers_footers": False,
+                        "txt": True,
+                        "markdown": True,
+                        "docx": False,
+                        "json": False,
+                        "xml": False,
+                        "tei": False,
+                        "pdf": False,
+                        "visualize": False,
+                    },
+                    auto_load_models=True,
+                )
+                self.assertFalse(svc._models_ready)
+                p1_text = res["results"][0]["plain_text"]
+                p2_text = res["results"][1]["plain_text"]
+                # Page 1 must be right-to-left: 吾輩は猫である -> どこで生れたか -> 何でも薄暗い
+                self.assertLess(p1_text.index("吾輩は猫である"), p1_text.index("どこで生れたか"))
+                self.assertLess(p1_text.index("どこで生れたか"), p1_text.index("何でも薄暗い"))
+                # Page 2 glyph-placed columns must merge vertically & stay right-to-left
+                self.assertIn("山路を登りながら", p2_text)
+                self.assertIn("こう考えた。", p2_text)
+                self.assertIn("智に働けば角が立つ。", p2_text)
+                self.assertLess(p2_text.index("山路を登りながら"), p2_text.index("こう考えた。"))
+                self.assertLess(p2_text.index("こう考えた。"), p2_text.index("智に働けば角が立つ。"))
+            finally:
+                svc.cleanup()
+
+    def test_scanned_vertical_and_horizontal_document_analyzer_and_ocr_reordering(self) -> None:
+        """Scanned PDFs auto-detect vertical vs horizontal via projection profiles & enforce OCR line order."""
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+
+        pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3", isVertical=True))
+        pdfmetrics.registerFont(UnicodeCIDFont("HeiseiKakuGo-W5"))
+
+        def _rasterize_pdf_to_scanned_pdf(src_bytes: bytes, dest_path: Path) -> None:
+            src_doc = pdfium.PdfDocument(src_bytes)
+            try:
+                c = canvas.Canvas(str(dest_path), pagesize=(500, 700))
+                for idx in range(len(src_doc)):
+                    pg = src_doc[idx]
+                    try:
+                        pil = pg.render(scale=120.0 / 72.0).to_pil().convert("RGB")
+                    finally:
+                        pg.close()
+                    c.drawImage(ImageReader(pil), 0, 0, width=500, height=700)
+                    c.showPage()
+                c.save()
+            finally:
+                src_doc.close()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+
+            # Build rasterized vertical novel scan PDF (zero embedded text)
+            vbuf = io.BytesIO()
+            vc = canvas.Canvas(vbuf, pagesize=(500, 700))
+            vc.setFont("HeiseiMin-W3", 18)
+            for idx, line in enumerate(
+                [
+                    "吾輩は猫である。名前はまだ無い。",
+                    "どこで生れたかとんと見当がつかぬ。",
+                    "何でも薄暗いじめじめした所で泣いていた。",
+                    "吾輩はここで始めて人間というものを見た。",
+                    "しかもあとで聞くとそれは書生であった。",
+                ]
+            ):
+                vc.drawString(440 - idx * 42, 630, line)
+            vc.showPage()
+            vc.save()
+            vert_scan_pdf = root / "vert_scan.pdf"
+            _rasterize_pdf_to_scanned_pdf(vbuf.getvalue(), vert_scan_pdf)
+
+            # Build rasterized horizontal doc scan PDF (zero embedded text)
+            hbuf = io.BytesIO()
+            hc = canvas.Canvas(hbuf, pagesize=(500, 700))
+            hc.setFont("HeiseiKakuGo-W5", 16)
+            for idx, line in enumerate(
+                [
+                    "吾輩は猫である。名前はまだ無い。",
+                    "どこで生れたかとんと見当がつかぬ。",
+                    "何でも薄暗いじめじめした所で泣いていた。",
+                    "吾輩はここで始めて人間というものを見た。",
+                    "しかもあとで聞くとそれは書生であった。",
+                ]
+            ):
+                hc.drawString(50, 620 - idx * 36, line)
+            hc.showPage()
+            hc.save()
+            horiz_scan_pdf = root / "horiz_scan.pdf"
+            _rasterize_pdf_to_scanned_pdf(hbuf.getvalue(), horiz_scan_pdf)
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                v_prep = svc.prepare_input_file(str(vert_scan_pdf))
+                self.assertEqual(
+                    v_prep["document_analysis"]["detected_direction"],
+                    "vertical",
+                )
+                self.assertEqual(
+                    v_prep["document_analysis"]["recommended_writing_direction"],
+                    "vertical",
+                )
+
+                h_prep = svc.prepare_input_file(str(horiz_scan_pdf))
+                self.assertEqual(
+                    h_prep["document_analysis"]["detected_direction"],
+                    "horizontal",
+                )
+                self.assertEqual(
+                    h_prep["document_analysis"]["recommended_writing_direction"],
+                    "horizontal",
+                )
+
+                # Verify _apply_writing_direction_to_ocr_page fixes backwards left-to-right XML lines
+                backwards_xml = (
+                    '<PAGE IMAGENAME="p1.png" WIDTH="1000" HEIGHT="1400">'
+                    '<TEXTBLOCK CONF="0.99">'
+                    '<LINE TYPE="本文" X="200" Y="100" WIDTH="36" HEIGHT="800" CONF="0.98" ORDER="0" STRING="三行目（左）"/>'
+                    '<LINE TYPE="本文" X="500" Y="100" WIDTH="36" HEIGHT="800" CONF="0.98" ORDER="1" STRING="二行目（中央）"/>'
+                    '<LINE TYPE="本文" X="800" Y="100" WIDTH="36" HEIGHT="800" CONF="0.98" ORDER="2" STRING="一行目（右）"/>'
+                    "</TEXTBLOCK></PAGE>"
+                )
+                reordered = svc._apply_writing_direction_to_ocr_page(
+                    {
+                        "page_xml": backwards_xml,
+                        "text": "三行目（左）\n二行目（中央）\n一行目（右）",
+                        "json_lines": [],
+                        "text_layer_lines": [],
+                        "markdown_styles": {},
+                    },
+                    img=None,
+                    effective_direction="vertical",
+                )
+                self.assertEqual(
+                    reordered["text"],
+                    "一行目（右）\n二行目（中央）\n三行目（左）",
+                )
+                self.assertEqual(
+                    [ln["text"] for ln in reordered["json_lines"]],
+                    ["一行目（右）", "二行目（中央）", "三行目（左）"],
+                )
+            finally:
+                svc.cleanup()
+
     @unittest.skipUnless(
         os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
         "Set NDLOCR_RUN_MODEL_TESTS=1 to run full real-ONNX mixed PDF test",

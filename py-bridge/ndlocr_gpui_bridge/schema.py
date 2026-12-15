@@ -90,6 +90,22 @@ _EXTRA_TRANSLATIONS = {
         "ja": "ヘッダー・フッター・ページ番号を本文から分離（Wordはヘッダー/フッターに反映）",
         "en": "Separate headers, footers & page numbers (map to Word header/footer)",
     },
+    "writing_direction_label": {
+        "ja": "文書の書字方向（縦書き／横書き）",
+        "en": "Document writing direction",
+    },
+    "writing_direction_auto": {
+        "ja": "自動判別（推奨）",
+        "en": "Auto-detect (recommended)",
+    },
+    "writing_direction_vertical": {
+        "ja": "縦書き（右→左）",
+        "en": "Vertical (right-to-left)",
+    },
+    "writing_direction_horizontal": {
+        "ja": "横書き（左→右）",
+        "en": "Horizontal (left-to-right)",
+    },
     "loading_models": {
         "ja": "OCRモデルを読み込み中…",
         "en": "Loading OCR models…",
@@ -138,6 +154,16 @@ def build_settings_schema(
     t = build_translations(langcode)
 
     additional_fields = [
+        {
+            "key": "writing_direction",
+            "type": "select",
+            "label": t["writing_direction_label"],
+            "options": [
+                {"value": "auto", "label": t["writing_direction_auto"]},
+                {"value": "vertical", "label": t["writing_direction_vertical"]},
+                {"value": "horizontal", "label": t["writing_direction_horizontal"]},
+            ],
+        },
         {
             "key": "strip_headers_footers",
             "type": "bool",

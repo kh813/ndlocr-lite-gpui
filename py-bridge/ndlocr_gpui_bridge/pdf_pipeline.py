@@ -462,11 +462,141 @@ def _extract_embedded_text_blocks(
     return full_text, sort_blocks_reading_order(blocks)
 
 
-def sort_blocks_reading_order(blocks: Sequence[TextBlock]) -> List[TextBlock]:
-    """Sort text blocks in natural reading order (top-to-bottom bands, then left-to-right)."""
+def _infer_blocks_vertical(blocks: Sequence[TextBlock]) -> bool:
+    """Heuristically decide whether a page's TextBlocks are predominantly vertical."""
+    vert_chars = 0
+    horiz_chars = 0
+    for b in blocks:
+        n = _non_ws_count(b.text)
+        if n <= 0:
+            continue
+        w = max(b.x1 - b.x0, 0.5)
+        h = max(b.y1 - b.y0, 0.5)
+        if b.is_vertical or (h >= w * 1.45 and n >= 2):
+            vert_chars += n
+        elif w >= h * 1.45 and n >= 2:
+            horiz_chars += n
+    if (vert_chars + horiz_chars) >= 4:
+        return vert_chars > horiz_chars
+
+    # Single-glyph vertical PDFs (square per-char rects stacked in columns)
+    if len(blocks) >= 4:
+        widths = sorted(max(b.x1 - b.x0, 1.0) for b in blocks)
+        heights = sorted(max(b.y1 - b.y0, 1.0) for b in blocks)
+        med_w = widths[len(widths) // 2]
+        med_h = heights[len(heights) // 2]
+        sample = blocks[:200]
+        v_links = 0
+        h_links = 0
+        for i, a in enumerate(sample):
+            ax, ay = (a.x0 + a.x1) * 0.5, (a.y0 + a.y1) * 0.5
+            has_v = False
+            has_h = False
+            for j, b in enumerate(sample):
+                if i == j:
+                    continue
+                bx, by = (b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5
+                if abs(bx - ax) <= med_w * 0.45 and 0.3 * med_h <= (by - ay) <= med_h * 2.2:
+                    has_v = True
+                if abs(by - ay) <= med_h * 0.45 and 0.3 * med_w <= (bx - ax) <= med_w * 2.2:
+                    has_h = True
+                if has_v and has_h:
+                    break
+            if has_v and not has_h:
+                v_links += 1
+            elif has_h and not has_v:
+                h_links += 1
+        if (v_links + h_links) >= 4:
+            return v_links > h_links
+    return False
+
+
+def _merge_vertical_column_fragments(
+    column: List[TextBlock], median_w: float
+) -> List[TextBlock]:
+    """Merge vertically stacked single-glyph/fragment embedded blocks in the same column."""
+    if len(column) <= 1:
+        return column
+    # Only merge when fragments look like per-character / tiny embedded pieces
+    short_count = sum(
+        1 for b in column if b.source == "embedded" and _non_ws_count(b.text) <= 2
+    )
+    if short_count < 2:
+        return column
+
+    max_gap = max(median_w * 1.45, 6.0)
+    merged: List[TextBlock] = [column[0]]
+    for blk in column[1:]:
+        prev = merged[-1]
+        gap = blk.y0 - prev.y1
+        if (
+            prev.source == "embedded"
+            and blk.source == "embedded"
+            and gap <= max_gap
+            and blk.y0 >= prev.y0 - median_w * 0.4
+            and (_non_ws_count(blk.text) <= 2 or _non_ws_count(prev.text) <= 2 or prev.is_vertical)
+        ):
+            merged[-1] = TextBlock(
+                x0=min(prev.x0, blk.x0),
+                y0=min(prev.y0, blk.y0),
+                x1=max(prev.x1, blk.x1),
+                y1=max(prev.y1, blk.y1),
+                text=prev.text + blk.text,
+                source=prev.source,
+                is_vertical=True,
+                confidence=min(prev.confidence, blk.confidence),
+            )
+        else:
+            merged.append(blk)
+    return merged
+
+
+def sort_blocks_reading_order(
+    blocks: Sequence[TextBlock],
+    *,
+    writing_direction: str = "auto",
+) -> List[TextBlock]:
+    """Sort text blocks in natural reading order (vertical right-to-left or horizontal left-to-right)."""
     if len(blocks) <= 1:
         return list(blocks)
-    # Use a vertical tolerance derived from median block height so items on the same visual line stay ordered left-to-right.
+
+    direction = str(writing_direction or "auto").strip().lower()
+    if direction == "vertical":
+        use_vertical = True
+    elif direction == "horizontal":
+        use_vertical = False
+    else:
+        use_vertical = _infer_blocks_vertical(blocks)
+
+    if use_vertical:
+        # Group into vertical columns right-to-left, and order top-to-bottom within each column.
+        widths = sorted(max(b.x1 - b.x0, 4.0) for b in blocks)
+        median_w = widths[len(widths) // 2]
+        col_tol = max(4.0, median_w * 0.55)
+
+        ordered = sorted(blocks, key=lambda b: (-((b.x0 + b.x1) * 0.5), b.y0))
+        columns: List[Tuple[float, List[TextBlock]]] = []
+        for blk in ordered:
+            cx = (blk.x0 + blk.x1) * 0.5
+            placed = False
+            for idx, (col_cx, col_items) in enumerate(columns):
+                if abs(cx - col_cx) <= col_tol:
+                    col_items.append(blk)
+                    new_cx = sum((item.x0 + item.x1) * 0.5 for item in col_items) / len(col_items)
+                    columns[idx] = (new_cx, col_items)
+                    placed = True
+                    break
+            if not placed:
+                columns.append((cx, [blk]))
+
+        columns.sort(key=lambda item: -item[0])
+        result: List[TextBlock] = []
+        for _col_cx, col_items in columns:
+            col_items.sort(key=lambda b: b.y0)
+            result.extend(_merge_vertical_column_fragments(col_items, median_w))
+        return result
+
+    # Horizontal: use a vertical tolerance derived from median block height so items on the same visual line stay ordered left-to-right.
     heights = sorted(max(b.y1 - b.y0, 4.0) for b in blocks)
     median_h = heights[len(heights) // 2]
     row_tol = max(4.0, median_h * 0.45)
@@ -479,7 +609,7 @@ def sort_blocks_reading_order(blocks: Sequence[TextBlock]) -> List[TextBlock]:
         else:
             rows.append([blk])
 
-    result: List[TextBlock] = []
+    result = []
     for row in rows:
         row.sort(key=lambda b: b.x0)
         result.extend(row)
@@ -617,9 +747,10 @@ def _blocks_to_page_result(
     ocr_image_count: int = 0,
     ocr_char_count: int = 0,
     text_transform: Optional[Callable[[str], str]] = None,
+    writing_direction: str = "auto",
 ) -> Dict[str, Any]:
     """Convert merged/extracted TextBlocks (in pixel coordinates) to upstream-compatible page_result."""
-    ordered = sort_blocks_reading_order(blocks)
+    ordered = sort_blocks_reading_order(blocks, writing_direction=writing_direction)
     json_lines: List[Dict[str, Any]] = []
     text_layer_lines: List[Dict[str, Any]] = []
     xml_lines: List[str] = []
@@ -701,6 +832,7 @@ def build_embedded_text_page_result(
     page_name: str,
     render_scale: float,
     text_transform: Optional[Callable[[str], str]] = None,
+    writing_direction: str = "auto",
 ) -> Dict[str, Any]:
     """Build an upstream-compatible page_result directly from embedded PDF text (no OCR)."""
     img_w = max(1, int(round(analysis.page_width_pt * render_scale)))
@@ -728,6 +860,7 @@ def build_embedded_text_page_result(
         ocr_image_count=0,
         ocr_char_count=0,
         text_transform=text_transform,
+        writing_direction=writing_direction,
     )
 
 
@@ -741,6 +874,7 @@ def merge_hybrid_page_result(
     ocr_blocks: Sequence[TextBlock],
     ocr_image_count: int,
     text_transform: Optional[Callable[[str], str]] = None,
+    writing_direction: str = "auto",
 ) -> Dict[str, Any]:
     """Combine embedded PDF text blocks with OCR'd image-region blocks in reading order."""
     scale_x = (
@@ -799,6 +933,7 @@ def merge_hybrid_page_result(
         ocr_image_count=ocr_image_count,
         ocr_char_count=ocr_chars,
         text_transform=text_transform,
+        writing_direction=writing_direction,
     )
 
 
