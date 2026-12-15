@@ -99,6 +99,12 @@ impl McpServer {
         if let Some(v) = args.get("table_structure").and_then(Value::as_bool) {
             cfg.insert("table_structure".into(), Value::Bool(v));
         }
+        if let Some(mode) = args.get("pdf_mode").and_then(Value::as_str) {
+            let trimmed = mode.trim();
+            if !trimmed.is_empty() {
+                cfg.insert("pdf_input_mode".into(), Value::String(trimmed.to_string()));
+            }
+        }
         if let Some(save_obj) = args.get("save_outputs").and_then(Value::as_object) {
             for (k, v) in save_obj {
                 cfg.insert(k.clone(), v.clone());
@@ -125,10 +131,16 @@ impl McpServer {
                 }
             };
             if pages.len() > 1 {
+                let strat = page
+                    .strategy
+                    .as_deref()
+                    .map(|s| format!(" [{}]", s))
+                    .unwrap_or_default();
                 chunks.push(format!(
-                    "<!-- Page {} ({}) -->\n{}",
+                    "<!-- Page {} ({}){} -->\n{}",
                     idx + 1,
                     page.display_name,
+                    strat,
                     body
                 ));
             } else {
@@ -200,9 +212,65 @@ impl McpServer {
                             "type": "boolean",
                             "description": "Enable TableCenterNet table structure recognition."
                         },
+                        "pdf_mode": {
+                            "type": "string",
+                            "enum": ["smart", "ocr_only", "text_only"],
+                            "default": "smart",
+                            "description": "For PDF inputs: 'smart' extracts embedded text directly and runs OCR only on embedded images or scanned pages; 'ocr_only' forces full-page OCR; 'text_only' extracts embedded text only."
+                        },
+                        "pages": {
+                            "type": "string",
+                            "description": "Optional 1-based PDF page selection (e.g. '1-3,5')."
+                        },
                         "save_outputs": {
                             "type": "object",
                             "description": "Optional output format flags when output_dir is specified (e.g. {\"txt\": true, \"json\": true, \"markdown\": true, \"xml\": false, \"tei\": false, \"html\": false, \"pdf\": false, \"text_daisy\": false, \"visualize\": false})."
+                        }
+                    },
+                    "required": ["path"]
+                }
+            },
+            {
+                "name": "ocr_pdf",
+                "description": "Extract text from a multi-page or single-page PDF using smart page-by-page classification: Word/digital text pages are extracted directly without OCR, hybrid pages merge embedded text with OCR of embedded figures/images, and scanned pages are OCR'd sequentially with NDLOCR-Lite.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Absolute or relative path to the input PDF file."
+                        },
+                        "pdf_mode": {
+                            "type": "string",
+                            "enum": ["smart", "ocr_only", "text_only"],
+                            "default": "smart",
+                            "description": "Processing strategy: 'smart' (default), 'ocr_only' (force full-page OCR), or 'text_only' (embedded text only, fastest)."
+                        },
+                        "pages": {
+                            "type": "string",
+                            "description": "Optional 1-based page selection (e.g. '1-3,5'). Omit to process all pages sequentially."
+                        },
+                        "output_dir": {
+                            "type": "string",
+                            "description": "Optional directory to persist output files (.txt, .md, .json, .xml, _text.pdf, etc.)."
+                        },
+                        "format": {
+                            "type": "string",
+                            "enum": ["markdown", "text", "both"],
+                            "default": "markdown",
+                            "description": "Output text format returned in the tool response."
+                        },
+                        "character_inclusion": {
+                            "type": "boolean",
+                            "description": "Normalize Japanese character variants and old glyph forms."
+                        },
+                        "table_structure": {
+                            "type": "boolean",
+                            "description": "Enable TableCenterNet table structure recognition on OCR'd pages/figures."
+                        },
+                        "save_outputs": {
+                            "type": "object",
+                            "description": "Optional output format flags when output_dir is specified."
                         }
                     },
                     "required": ["path"]
@@ -235,6 +303,12 @@ impl McpServer {
                         "table_structure": {
                             "type": "boolean",
                             "description": "Enable TableCenterNet table structure recognition."
+                        },
+                        "pdf_mode": {
+                            "type": "string",
+                            "enum": ["smart", "ocr_only", "text_only"],
+                            "default": "smart",
+                            "description": "Processing strategy for PDF files in the directory."
                         },
                         "save_outputs": {
                             "type": "object",
@@ -364,23 +438,31 @@ impl McpServer {
                 serde_json::to_string_pretty(&json!({ "config": updated.config }))
                     .map_err(|e| e.to_string())
             }
-            "ocr_image" => {
+            "ocr_image" | "ocr_pdf" => {
                 let path = args
                     .get("path")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| "Missing required argument `path`".to_string())?;
+                let is_pdf = name == "ocr_pdf" || path.to_ascii_lowercase().ends_with(".pdf");
+                if name == "ocr_pdf" && !path.to_ascii_lowercase().ends_with(".pdf") {
+                    return Err("`ocr_pdf` requires a .pdf file path".to_string());
+                }
                 let format = args
                     .get("format")
                     .and_then(Value::as_str)
                     .unwrap_or("markdown");
+                let pages = args
+                    .get("pages")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
                 let explicit_out = args
                     .get("output_dir")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty());
 
                 let temp_out = if explicit_out.is_none() {
-                    Some(Self::make_temp_output_dir("img")?)
+                    Some(Self::make_temp_output_dir(if is_pdf { "pdf" } else { "img" })?)
                 } else {
                     None
                 };
@@ -389,15 +471,30 @@ impl McpServer {
                     .unwrap_or_else(|| temp_out.as_ref().unwrap().to_string_lossy().to_string());
 
                 let cfg = Self::build_config_override(args, explicit_out.is_none());
-                let client = self.ensure_models()?;
+                // For PDF inputs, avoid eager ONNX model loading so pure embedded-text PDFs finish instantly,
+                // while allowing Python backend to auto-load models on demand for hybrid/scanned pages.
+                let client = if is_pdf {
+                    self.ensure_backend()?
+                } else {
+                    self.ensure_models()?
+                };
                 let prep = client.prepare_input_file(path);
-                let run_res = prep.and_then(|_| client.run_ocr_with_options(&out_dir, Some(cfg)));
+                let run_res = prep.and_then(|_| {
+                    client.run_ocr_with_params(&out_dir, Some(cfg), pages, is_pdf)
+                });
 
                 if let Some(tmp) = temp_out {
                     let _ = fs::remove_dir_all(tmp);
                 }
 
                 let done = run_res?;
+                if is_pdf {
+                    if let Some(summary) = &done.pdf_summary {
+                        if summary.hybrid > 0 || summary.full_ocr > 0 {
+                            self.models_loaded = true;
+                        }
+                    }
+                }
                 let body = Self::format_pages_text(&done.results, format);
                 if let Some(saved_dir) = explicit_out {
                     Ok(format!(
@@ -799,6 +896,7 @@ mod tests {
                 "get_config",
                 "update_config",
                 "ocr_image",
+                "ocr_pdf",
                 "ocr_directory",
                 "ocr_crop",
                 "ocr_screen_capture",
@@ -817,6 +915,8 @@ mod tests {
         let mut server = McpServer::new(vec![]);
         for (tool, args, expected) in [
             ("ocr_image", json!({}), "Missing required argument `path`"),
+            ("ocr_pdf", json!({}), "Missing required argument `path`"),
+            ("ocr_pdf", json!({ "path": "not_a_pdf.png" }), "requires a .pdf file path"),
             ("ocr_directory", json!({ "path": "/tmp" }), "Missing required argument `output_dir`"),
             ("ocr_crop", json!({ "image_path": "a.png", "x": 0 }), "Missing integer argument `y`"),
             ("update_config", json!({}), "Missing required object argument `patch`"),

@@ -98,6 +98,8 @@ def main() -> int:
                 res = service.run_ocr(
                     output_dir=params.get("output_dir"),
                     config_override=params.get("config_override"),
+                    pages=params.get("pages"),
+                    auto_load_models=bool(params.get("auto_load_models", False)),
                 )
             elif method == "run_crop_ocr":
                 res = service.run_crop_ocr(

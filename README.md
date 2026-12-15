@@ -20,7 +20,8 @@
 
 - **最新 macOS（macOS 27 / Apple Silicon）対応**: Flet / Flutter ランタイムを使わず、Rust + GPUI のネイティブアプリとして起動します。
 - **ダブルクリック自動セットアップ**: 初回起動時にプログレスバー付きで `uv`・Python 3.12 `venv`・本家 `ndlocr-lite`（`flet` 除外）・ONNX モデルを自動構築します。
-- **MCP サーバー内蔵（`--mcp`）**: 同じバイナリを Gemini CLI / Claude Code / Claude Desktop / Cursor / Antigravity 等の MCP クライアントに登録し、AI エージェントからローカル日本語 OCR を直接操作できます。
+- **スマート PDF 処理（v0.2.0〜）**: ページ単位で自動判定し、Word 等のテキスト埋め込み PDF は OCR せず瞬時に直接抽出、テキスト＋図表画像のハイブリッドページは画像領域のみ `ndlocr-lite` で OCR して座標順に統合、スキャン PDF は全ページを先頭から一時ファイルへ逐次追記しながら安全に一括文字起こしします。
+- **MCP サーバー内蔵（`--mcp`）**: 同じバイナリを Gemini CLI / Claude Code / Claude Desktop / Cursor / Antigravity 等の MCP クライアントに登録し、AI エージェントからローカル日本語 OCR・スマート PDF 抽出を直接操作できます。
 - **本家 Python 実装を 100% 維持**: DEIMv2 / PARSeq / TableCenterNet / 読み順整序 / TXT・JSON・XML・TEI・Markdown・HTML・透明テキスト付 PDF・Text DAISY 出力はすべて本家パッケージを直接呼び出します。
 - **アプリ内アップデート**: GUI 本体（GitHub Releases）および OCR エンジン本体（PyPI `ndlocr-lite` の `venv` 内更新）の両方をアプリ内から更新できます。
 
@@ -70,15 +71,16 @@ gemini mcp add ndlocr-lite-alt C:\path\to\ndlocr-lite-alt\ndlocr-lite-alt.exe --
 ```
 Windows の場合は `"command": "C:\\path\\to\\ndlocr-lite-alt\\ndlocr-lite-alt.exe"` を指定してください。
 
-### 提供する MCP ツール（全 8 ツール）
+### 提供する MCP ツール（全 9 ツール）
 
 | ツール名 | 概要 |
 |---|---|
 | `get_ocr_status` | NDLOCR-Lite / Alt バージョン、Python `venv` パス、対応拡張子、モデル読込状態を取得 |
 | `get_config` | 現在の設定（`userconf.yaml`）および動的設定スキーマを取得 |
-| `update_config` | 出力形式・PDF 解像度・出力先・言語・表構造・異体字包摂などの設定を更新・保存 |
+| `update_config` | 出力形式・PDF 読み込み方式（`pdf_input_mode`）・PDF 解像度・出力先・言語・表構造・異体字包摂などの設定を更新・保存 |
 | `ocr_image` | 単一の画像ファイルまたは PDF を OCR し、Markdown / プレーンテキストを返却（`output_dir` 指定時は各種形式のファイルも保存） |
-| `ocr_directory` | フォルダ内の画像・PDF を再帰的に一括 OCR して `output_dir` へ出力 |
+| `ocr_pdf` | 単一・複数ページ PDF をスマート判定（`smart` / `ocr_only` / `text_only`）＋ページ範囲指定（`pages`）で高速テキスト抽出・ハイブリッド統合・スキャン OCR |
+| `ocr_directory` | フォルダ内の画像・PDF を再帰的に一括処理して `output_dir` へ出力 |
 | `ocr_crop` | 画像の矩形領域（`x`, `y`, `width`, `height`）を切り抜いて OCR |
 | `ocr_screen_capture` | 現在の画面（全体または指定矩形）をキャプチャして OCR 実行 |
 | `check_updates` | GUI 本体（GitHub Releases）および本家 OCR（PyPI）の最新バージョンを確認 |

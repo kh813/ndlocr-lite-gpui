@@ -40,6 +40,11 @@ class TestSchema(unittest.TestCase):
             for section in schema["sections"]
             for f in section["fields"]
         }
+        self.assertEqual(fields["pdf_input_mode"]["type"], "select")
+        self.assertEqual(
+            [opt["value"] for opt in fields["pdf_input_mode"]["options"]],
+            ["smart", "ocr_only", "text_only"],
+        )
         self.assertEqual(fields["pdf_resolution"]["depends_on"], "pdf")
         self.assertEqual(fields["pdf_viztxt"]["depends_on"], "pdf")
         self.assertEqual(fields["pdf_merge"]["depends_on"], "pdf")

@@ -152,6 +152,7 @@ class TestMcpBinaryE2E(unittest.TestCase):
                         "get_config",
                         "update_config",
                         "ocr_image",
+                        "ocr_pdf",
                         "ocr_directory",
                         "ocr_crop",
                         "ocr_screen_capture",
@@ -203,6 +204,38 @@ class TestMcpBinaryE2E(unittest.TestCase):
                 updated_data = json.loads(cfg_updated["result"]["content"][0]["text"])
                 self.assertTrue(updated_data["config"]["markdown"])
                 self.assertEqual(updated_data["config"]["pdf_resolution"], 350)
+
+                # Fast MCP ocr_pdf on a multi-page embedded-text PDF (works without ONNX models!)
+                from reportlab.pdfgen import canvas as rl_canvas
+
+                pdf_path = Path(tmpdir) / "digital_doc.pdf"
+                c = rl_canvas.Canvas(str(pdf_path), pagesize=(320, 220))
+                for idx in range(1, 3):
+                    c.drawString(30, 140, f"MCP Embedded PDF Page {idx}")
+                    c.showPage()
+                c.save()
+
+                pdf_res = mcp.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 43,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "ocr_pdf",
+                            "arguments": {
+                                "path": str(pdf_path),
+                                "pdf_mode": "smart",
+                                "format": "text",
+                            },
+                        },
+                    }
+                )
+                assert pdf_res is not None
+                self.assertFalse(pdf_res["result"]["isError"], pdf_res)
+                pdf_text = pdf_res["result"]["content"][0]["text"]
+                self.assertIn("MCP Embedded PDF Page 1", pdf_text)
+                self.assertIn("MCP Embedded PDF Page 2", pdf_text)
+                self.assertIn("[embedded_text]", pdf_text)
 
                 # Invalid tool arguments return MCP isError=true without crashing server
                 bad = mcp.send(

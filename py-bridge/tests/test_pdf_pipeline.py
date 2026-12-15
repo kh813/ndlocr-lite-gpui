@@ -1,0 +1,447 @@
+"""Comprehensive unit and E2E tests for v0.2.0 Smart PDF pipeline.
+
+Covers:
+- Page range parser
+- Embedded-text PDF classification and instant extraction without loading ONNX models
+- Hybrid PDF (embedded text + non-overlapping embedded image) selective region OCR & reading-order merge
+- Already-searchable OCR PDF deduplication (must not re-OCR background image)
+- Multi-page scanned PDF sequential temp-file append & atomic finalization
+- pdf_mode overrides (smart / ocr_only / text_only)
+- Real ONNX mixed 3-page PDF E2E (embedded + hybrid + scanned) when NDLOCR_RUN_MODEL_TESTS=1
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from PIL import Image, ImageDraw
+import pypdfium2 as pdfium
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen import canvas
+
+from ndlocr_gpui_bridge.pdf_pipeline import (
+    StreamingPdfOutputWriter,
+    analyze_pdf_page,
+    normalize_pdf_mode,
+    parse_page_selection,
+)
+from ndlocr_gpui_bridge.service import NdlOcrBackendService
+
+
+def _make_sample_png(path: Path, size: tuple[int, int] = (240, 140), label: str = "FIG") -> Path:
+    img = Image.new("RGB", size, color=(245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([8, 8, size[0] - 9, size[1] - 9], outline=(20, 20, 20), width=3)
+    draw.text((24, 50), label, fill=(10, 10, 10))
+    img.save(path)
+    return path
+
+
+class TestPdfPipeline(unittest.TestCase):
+    def test_parse_page_selection_and_mode_normalization(self) -> None:
+        self.assertEqual(parse_page_selection(None, 5), [0, 1, 2, 3, 4])
+        self.assertEqual(parse_page_selection("1-3,5", 5), [0, 1, 2, 4])
+        self.assertEqual(parse_page_selection("2-4, 3, 10", 5), [1, 2, 3])
+        self.assertEqual(parse_page_selection("3-", 5), [2, 3, 4])
+        with self.assertRaises(ValueError):
+            parse_page_selection("0", 5)
+        with self.assertRaises(ValueError):
+            parse_page_selection("4-2", 5)
+        with self.assertRaises(ValueError):
+            parse_page_selection("99", 5)
+
+        self.assertEqual(normalize_pdf_mode("SMART"), "smart")
+        self.assertEqual(normalize_pdf_mode("ocr_only"), "ocr_only")
+        self.assertEqual(normalize_pdf_mode("text_only"), "text_only")
+        self.assertEqual(normalize_pdf_mode("unknown"), "smart")
+
+    def test_embedded_text_multipage_pdf_extracts_without_loading_models(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pdf_path = root / "word_export.pdf"
+            out_dir = root / "out"
+
+            c = canvas.Canvas(str(pdf_path), pagesize=(400, 300))
+            for i in range(1, 4):
+                c.drawString(40, 240, f"Document Title Page {i}")
+                c.drawString(40, 200, f"Embedded paragraph body number {i}.")
+                c.showPage()
+            c.save()
+
+            events: list[tuple[str, dict]] = []
+            svc = NdlOcrBackendService(emit_event=lambda t, p: events.append((t, p)))
+            try:
+                svc.initialize([])
+                svc.prepare_input_file(str(pdf_path))
+                # Models are NOT loaded; auto_load_models=True must still NOT load ONNX for pure text PDFs
+                res = svc.run_ocr(
+                    output_dir=str(out_dir),
+                    config_override={
+                        "pdf_input_mode": "smart",
+                        "pdf_page_output": False,
+                        "txt": True,
+                        "markdown": True,
+                        "json": True,
+                        "xml": True,
+                        "tei": False,
+                        "pdf": False,
+                        "visualize": False,
+                    },
+                    auto_load_models=True,
+                )
+                self.assertFalse(svc._models_ready, "Pure embedded-text PDF must not load ONNX models")
+                self.assertEqual(res["completed"], 3)
+                self.assertEqual(
+                    res["pdf_summary"],
+                    {"embedded_text": 3, "hybrid": 0, "full_ocr": 0},
+                )
+
+                combined_txt = (out_dir / "word_export.txt").read_text(encoding="utf-8")
+                self.assertIn("Document Title Page 1", combined_txt)
+                self.assertIn("Document Title Page 2", combined_txt)
+                self.assertIn("Document Title Page 3", combined_txt)
+                self.assertLess(
+                    combined_txt.index("Document Title Page 1"),
+                    combined_txt.index("Document Title Page 2"),
+                )
+                self.assertLess(
+                    combined_txt.index("Document Title Page 2"),
+                    combined_txt.index("Document Title Page 3"),
+                )
+
+                combined_json = json.loads((out_dir / "word_export.json").read_text(encoding="utf-8"))
+                self.assertEqual(combined_json["pdfinfo"]["page_count"], 3)
+                self.assertEqual(
+                    combined_json["pdfinfo"]["strategy_counts"],
+                    {"embedded_text": 3, "hybrid": 0, "full_ocr": 0},
+                )
+                self.assertTrue((out_dir / "word_export.md").is_file())
+                self.assertTrue((out_dir / "word_export.xml").is_file())
+
+                # Ensure temporary streaming folder was completely cleaned up
+                leftovers = list(out_dir.glob(".ndlocr_tmp_*"))
+                self.assertEqual(leftovers, [])
+
+                # Page subset selection ("1,3")
+                sub_out = root / "out_subset"
+                sub_res = svc.run_ocr(
+                    output_dir=str(sub_out),
+                    pages="1,3",
+                    config_override={
+                        "pdf_input_mode": "smart",
+                        "pdf_page_output": False,
+                        "txt": True,
+                        "tei": False,
+                        "pdf": False,
+                        "visualize": False,
+                    },
+                    auto_load_models=True,
+                )
+                self.assertEqual(sub_res["completed"], 2)
+                sub_txt = (sub_out / "word_export.txt").read_text(encoding="utf-8")
+                self.assertIn("Page 1", sub_txt)
+                self.assertNotIn("Page 2", sub_txt)
+                self.assertIn("Page 3", sub_txt)
+            finally:
+                svc.cleanup()
+
+    def test_hybrid_searchable_and_scanned_classification_and_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fig_png = _make_sample_png(root / "fig.png", (240, 140), "CHART")
+            scan_png = _make_sample_png(root / "scan.png", (400, 500), "SCAN")
+
+            pdf_path = root / "mixed_cases.pdf"
+            c = canvas.Canvas(str(pdf_path), pagesize=(400, 500))
+
+            # Page 0: Pure embedded text
+            c.drawString(40, 440, "Page 1 Pure Embedded Text Document")
+            c.showPage()
+
+            # Page 1: Hybrid (top text + middle non-overlapping figure image + bottom text)
+            c.drawString(40, 440, "Hybrid Top Heading Text")
+            c.drawImage(ImageReader(str(fig_png)), 80, 200, width=220, height=130)
+            c.drawString(40, 80, "Hybrid Bottom Footer Text")
+            c.showPage()
+
+            # Page 2: Already-searchable OCR PDF (full-page scan image + overlapping embedded text)
+            c.drawImage(ImageReader(str(scan_png)), 0, 0, width=400, height=500)
+            c.drawString(40, 300, "Already embedded searchable text layer over full scan image.")
+            c.showPage()
+
+            # Page 3: Pure scanned image page (zero embedded text)
+            c.drawImage(ImageReader(str(scan_png)), 0, 0, width=400, height=500)
+            c.showPage()
+
+            c.save()
+
+            doc = pdfium.PdfDocument(pdf_path.read_bytes())
+            try:
+                p0 = analyze_pdf_page(doc[0], 0, pdf_mode="smart")
+                p1 = analyze_pdf_page(doc[1], 1, pdf_mode="smart")
+                p2 = analyze_pdf_page(doc[2], 2, pdf_mode="smart")
+                p3 = analyze_pdf_page(doc[3], 3, pdf_mode="smart")
+
+                self.assertEqual(p0.strategy, "embedded_text")
+                self.assertEqual(p1.strategy, "hybrid")
+                self.assertEqual(len(p1.candidate_image_regions), 1)
+                self.assertEqual(p2.strategy, "embedded_text")
+                self.assertEqual(p3.strategy, "full_ocr")
+
+                # Mode overrides
+                self.assertEqual(analyze_pdf_page(doc[0], 0, pdf_mode="ocr_only").strategy, "full_ocr")
+                self.assertEqual(analyze_pdf_page(doc[1], 1, pdf_mode="text_only").strategy, "embedded_text")
+                self.assertEqual(analyze_pdf_page(doc[3], 3, pdf_mode="text_only").strategy, "embedded_text")
+            finally:
+                doc.close()
+
+    def test_hybrid_merge_and_sequential_temp_streaming_without_onnx_weights(self) -> None:
+        """Exercises hybrid crop-only OCR merging and multi-page sequential temp appending
+        using a deterministic fake OCR backend so it runs fast on both macOS and Windows CI."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fig_png = _make_sample_png(root / "fig.png", (240, 140), "FIG")
+            scan_png = _make_sample_png(root / "scan.png", (400, 500), "SCAN")
+            pdf_path = root / "hybrid_and_scan.pdf"
+            out_dir = root / "out"
+
+            c = canvas.Canvas(str(pdf_path), pagesize=(400, 500))
+            # Page 1: Hybrid (top text, middle figure, bottom text)
+            c.drawString(40, 440, "TOP_EMBEDDED_HEADER")
+            c.drawImage(ImageReader(str(fig_png)), 80, 200, width=220, height=130)
+            c.drawString(40, 80, "BOTTOM_EMBEDDED_FOOTER")
+            c.showPage()
+            # Page 2: Pure scanned page
+            c.drawImage(ImageReader(str(scan_png)), 0, 0, width=400, height=500)
+            c.showPage()
+            c.save()
+
+            ocr_calls: list[tuple[str, tuple[int, int]]] = []
+
+            from unittest import mock
+
+            def _fake_run_ocr(inputname, img, **kwargs):
+                h, w = img.shape[:2]
+                ocr_calls.append((inputname, (w, h)))
+                if "_img" in inputname:
+                    text = "MIDDLE_FIGURE_OCR_TEXT"
+                else:
+                    text = "SCANNED_PAGE_2_OCR_TEXT"
+                return {
+                    "img_name": inputname,
+                    "img_width": w,
+                    "img_height": h,
+                    "text": text,
+                    "markdown": text,
+                    "markdown_text": text,
+                    "markdown_styles": {},
+                    "text_layer_lines": [
+                        {
+                            "x": 10,
+                            "y": 10,
+                            "width": max(1, w - 20),
+                            "height": 30,
+                            "text": text,
+                            "is_vertical": False,
+                        }
+                    ],
+                    "json_lines": [
+                        {
+                            "boundingBox": [[10, 10], [10, 40], [w - 10, 10], [w - 10, 40]],
+                            "id": 0,
+                            "isVertical": "false",
+                            "text": text,
+                            "isTextline": "true",
+                            "confidence": 0.99,
+                        }
+                    ],
+                    "page_xml": (
+                        f'<PAGE IMAGENAME="{inputname}" WIDTH="{w}" HEIGHT="{h}">'
+                        f'<LINE TYPE="本文" X="10" Y="10" WIDTH="{max(1, w - 20)}" HEIGHT="30" '
+                        f'CONF="0.99" STRING="{text}"/></PAGE>'
+                    ),
+                }
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                svc._load_runtime_modules()
+                svc._models_ready = True
+                svc._table_ready = False
+
+                svc.prepare_input_file(str(pdf_path))
+                with mock.patch.object(svc._ocr, "_run_ocr_on_image_array", side_effect=_fake_run_ocr):
+                    res = svc.run_ocr(
+                        output_dir=str(out_dir),
+                        config_override={
+                            "pdf_input_mode": "smart",
+                            "pdf_page_output": False,
+                            "pdf_resolution": 150,
+                            "txt": True,
+                            "markdown": True,
+                            "json": True,
+                            "xml": True,
+                            "tei": False,
+                            "pdf": True,
+                            "visualize": False,
+                        },
+                    )
+                self.assertTrue((out_dir / "hybrid_and_scan_text.pdf").is_file())
+                self.assertEqual(res["completed"], 2)
+                self.assertEqual(
+                    res["pdf_summary"],
+                    {"embedded_text": 0, "hybrid": 1, "full_ocr": 1},
+                )
+                # Confirm page 1 OCR'd ONLY the cropped figure (smaller than full page 400x500pt @150dpi)
+                self.assertEqual(len(ocr_calls), 2)
+                crop_name, (cw, ch) = ocr_calls[0]
+                full_name, (fw, fh) = ocr_calls[1]
+                self.assertIn("_img01", crop_name)
+                self.assertLess(cw, fw)
+                self.assertLess(ch, fh)
+                self.assertNotIn("_img", full_name)
+
+                # Confirm reading-order merge on Page 1 + sequential Page 2 append
+                p1_text = res["results"][0]["plain_text"]
+                self.assertIn("TOP_EMBEDDED_HEADER", p1_text)
+                self.assertIn("MIDDLE_FIGURE_OCR_TEXT", p1_text)
+                self.assertIn("BOTTOM_EMBEDDED_FOOTER", p1_text)
+                self.assertLess(
+                    p1_text.index("TOP_EMBEDDED_HEADER"),
+                    p1_text.index("MIDDLE_FIGURE_OCR_TEXT"),
+                )
+                self.assertLess(
+                    p1_text.index("MIDDLE_FIGURE_OCR_TEXT"),
+                    p1_text.index("BOTTOM_EMBEDDED_FOOTER"),
+                )
+
+                combined_txt = (out_dir / "hybrid_and_scan.txt").read_text(encoding="utf-8")
+                self.assertLess(
+                    combined_txt.index("BOTTOM_EMBEDDED_FOOTER"),
+                    combined_txt.index("SCANNED_PAGE_2_OCR_TEXT"),
+                )
+                self.assertEqual(list(out_dir.glob(".ndlocr_tmp_*")), [])
+            finally:
+                svc.cleanup()
+
+    def test_streaming_pdf_writer_appends_incrementally_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            writer = StreamingPdfOutputWriter(out_dir, "book")
+            self.assertTrue(writer.staging_dir.is_dir())
+
+            writer.append_page(
+                page_index=0,
+                text="First page",
+                markdown="First page",
+                page_xml='<PAGE IMAGENAME="p1" WIDTH="100" HEIGHT="100"></PAGE>',
+                json_lines=[],
+                page_info={"page_index": 0, "strategy": "full_ocr"},
+                strategy="full_ocr",
+            )
+            self.assertEqual(writer.txt_tmp_path.read_text(encoding="utf-8"), "First page")
+
+            writer.append_page(
+                page_index=1,
+                text="Second page",
+                markdown="Second page",
+                page_xml='<PAGE IMAGENAME="p2" WIDTH="100" HEIGHT="100"></PAGE>',
+                json_lines=[],
+                page_info={"page_index": 1, "strategy": "embedded_text"},
+                strategy="embedded_text",
+            )
+            self.assertEqual(
+                writer.txt_tmp_path.read_text(encoding="utf-8"),
+                "First page\n\nSecond page",
+            )
+
+            writer.finalize(
+                write_txt=True,
+                write_markdown=True,
+                write_xml=True,
+                write_json=True,
+                pdf_path=str(out_dir / "book.pdf"),
+                render_dpi=300.0,
+            )
+            self.assertFalse(writer.staging_dir.exists())
+            self.assertEqual((out_dir / "book.txt").read_text(encoding="utf-8"), "First page\n\nSecond page")
+            self.assertEqual((out_dir / "book.md").read_text(encoding="utf-8"), "First page\n\n---\n\nSecond page")
+            self.assertIn("<OCRDATASET>", (out_dir / "book.xml").read_text(encoding="utf-8"))
+            js = json.loads((out_dir / "book.json").read_text(encoding="utf-8"))
+            self.assertEqual(js["pdfinfo"]["page_strategies"], ["full_ocr", "embedded_text"])
+
+    @unittest.skipUnless(
+        os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
+        "Set NDLOCR_RUN_MODEL_TESTS=1 to run full real-ONNX mixed PDF test",
+    )
+    def test_real_onnx_mixed_embedded_hybrid_and_scanned_pdf(self) -> None:
+        env_sample = os.environ.get("NDLOCR_SAMPLE_IMAGE")
+        sample_img = (
+            Path(env_sample)
+            if env_sample
+            else Path(__file__).resolve().parents[3]
+            / "ndlocr-lite"
+            / "resource"
+            / "yokogaki2026-04-24-103617.png"
+        )
+        if not sample_img.is_file():
+            self.skipTest("Sample image not found")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pdf_path = root / "mixed_real.pdf"
+            out_dir = root / "out"
+
+            c = canvas.Canvas(str(pdf_path), pagesize=(500, 700))
+            # Page 1: Pure embedded text
+            c.drawString(40, 620, "Chapter 1: Digital Word Text Page")
+            c.showPage()
+            # Page 2: Hybrid (embedded header + real Japanese text image + embedded footer)
+            c.drawString(40, 640, "Hybrid Header Text")
+            c.drawImage(ImageReader(str(sample_img)), 40, 220, width=420, height=340, preserveAspectRatio=True)
+            c.drawString(40, 100, "Hybrid Footer Text")
+            c.showPage()
+            # Page 3: Scanned image only
+            c.drawImage(ImageReader(str(sample_img)), 20, 40, width=460, height=620, preserveAspectRatio=True)
+            c.showPage()
+            c.save()
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                svc.prepare_input_file(str(pdf_path))
+                res = svc.run_ocr(
+                    output_dir=str(out_dir),
+                    config_override={
+                        "pdf_input_mode": "smart",
+                        "pdf_page_output": False,
+                        "txt": True,
+                        "markdown": True,
+                        "json": True,
+                        "tei": False,
+                        "pdf": False,
+                        "visualize": False,
+                    },
+                    auto_load_models=True,
+                )
+                self.assertEqual(res["completed"], 3)
+                self.assertEqual(
+                    res["pdf_summary"],
+                    {"embedded_text": 1, "hybrid": 1, "full_ocr": 1},
+                )
+                self.assertIn("Chapter 1: Digital Word Text Page", res["results"][0]["plain_text"])
+                p2 = res["results"][1]["plain_text"]
+                self.assertIn("Hybrid Header Text", p2)
+                self.assertIn("つれづれ", p2)
+                self.assertIn("Hybrid Footer Text", p2)
+                self.assertIn("つれづれ", res["results"][2]["plain_text"])
+            finally:
+                svc.cleanup()
+
+
+if __name__ == "__main__":
+    unittest.main()

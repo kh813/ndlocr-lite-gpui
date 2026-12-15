@@ -45,6 +45,22 @@ _EXTRA_TRANSLATIONS = {
         "ja": "複数ページPDFを入力とする時はTXT/JSON/XML/TEI/HTMLをページ毎に出力する",
         "en": "Output TXT/JSON/XML/TEI/HTML per page for multi-page PDFs",
     },
+    "pdf_input_mode_label": {
+        "ja": "PDFの読み込み方式",
+        "en": "PDF processing mode",
+    },
+    "pdf_input_mode_smart": {
+        "ja": "自動判定（テキスト抽出＋画像領域OCR）",
+        "en": "Smart (extract text + OCR images)",
+    },
+    "pdf_input_mode_ocr_only": {
+        "ja": "全ページOCR（本家互換）",
+        "en": "Full-page OCR (upstream compatible)",
+    },
+    "pdf_input_mode_text_only": {
+        "ja": "埋め込みテキスト抽出のみ（高速）",
+        "en": "Embedded text only (fast)",
+    },
     "output_text_daisy_label": {
         "ja": "テキストDAISY（DAISY 3）",
         "en": "Text DAISY (DAISY 3)",
@@ -141,6 +157,16 @@ def build_settings_schema(
                 "description": t["customize_pdf_explain"],
                 "layout": "column",
                 "fields": [
+                    {
+                        "key": "pdf_input_mode",
+                        "type": "select",
+                        "label": t["pdf_input_mode_label"],
+                        "options": [
+                            {"value": "smart", "label": t["pdf_input_mode_smart"]},
+                            {"value": "ocr_only", "label": t["pdf_input_mode_ocr_only"]},
+                            {"value": "text_only", "label": t["pdf_input_mode_text_only"]},
+                        ],
+                    },
                     {"key": "pdf", "type": "bool", "label": t["output_pdf_label"]},
                     {
                         "key": "pdf_resolution",

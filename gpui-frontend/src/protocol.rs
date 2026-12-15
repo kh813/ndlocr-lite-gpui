@@ -31,6 +31,12 @@ pub struct Capabilities {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SelectOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SettingsField {
     pub key: String,
     #[serde(rename = "type")]
@@ -48,6 +54,8 @@ pub struct SettingsField {
     pub requires_capability: Option<String>,
     #[serde(default)]
     pub indent: bool,
+    #[serde(default)]
+    pub options: Vec<SelectOption>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -119,6 +127,18 @@ pub struct PagePreview {
     pub image_path: String,
     pub plain_text: String,
     pub markdown_text: String,
+    #[serde(default)]
+    pub strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PdfSummary {
+    #[serde(default)]
+    pub embedded_text: usize,
+    #[serde(default)]
+    pub hybrid: usize,
+    #[serde(default)]
+    pub full_ocr: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -129,6 +149,8 @@ pub struct OcrRunResult {
     pub elapsed: f64,
     pub message: String,
     pub results: Vec<PagePreview>,
+    #[serde(default)]
+    pub pdf_summary: Option<PdfSummary>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

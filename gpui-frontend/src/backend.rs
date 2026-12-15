@@ -292,10 +292,28 @@ impl BackendClient {
         output_dir: &str,
         config_override: Option<Map<String, Value>>,
     ) -> Result<OcrRunResult, String> {
+        self.run_ocr_with_params(output_dir, config_override, None, false)
+    }
+
+    pub fn run_ocr_with_params(
+        &self,
+        output_dir: &str,
+        config_override: Option<Map<String, Value>>,
+        pages: Option<&str>,
+        auto_load_models: bool,
+    ) -> Result<OcrRunResult, String> {
         let mut params = Map::new();
         params.insert("output_dir".into(), Value::String(output_dir.to_string()));
         if let Some(cfg) = config_override {
             params.insert("config_override".into(), Value::Object(cfg));
+        }
+        if let Some(p) = pages {
+            if !p.trim().is_empty() {
+                params.insert("pages".into(), Value::String(p.to_string()));
+            }
+        }
+        if auto_load_models {
+            params.insert("auto_load_models".into(), Value::Bool(true));
         }
         self.call("run_ocr", Value::Object(params))
     }

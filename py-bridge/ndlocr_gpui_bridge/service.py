@@ -20,6 +20,15 @@ from uuid import uuid4
 import yaml
 
 from .flet_stub import ensure_flet_stub
+from .pdf_pipeline import (
+    StreamingPdfOutputWriter,
+    analyze_pdf_page,
+    build_embedded_text_page_result,
+    merge_hybrid_page_result,
+    normalize_pdf_mode,
+    ocr_lines_to_page_blocks,
+    parse_page_selection,
+)
 from .schema import (
     SUPPORTED_EXTENSIONS,
     SUPPORTED_LOCALES,
@@ -197,6 +206,7 @@ class NdlOcrBackendService:
             }
         cfg.setdefault("html", False)
         cfg.setdefault("character_inclusion", False)
+        cfg.setdefault("pdf_input_mode", "smart")
         if self._table_feature is not None:
             cfg.update(self._table_feature.default_config())
         return cfg
@@ -301,6 +311,8 @@ class NdlOcrBackendService:
                     patch["pdf_resolution"] = max(72, min(1200, int(patch["pdf_resolution"])))
                 except (TypeError, ValueError):
                     patch["pdf_resolution"] = int(self._config.get("pdf_resolution", 300))
+            if "pdf_input_mode" in patch:
+                patch["pdf_input_mode"] = normalize_pdf_mode(patch["pdf_input_mode"])
             self._config.update(patch)
             self._save_user_config()
         return {"config": dict(self._config)}
@@ -755,15 +767,45 @@ class NdlOcrBackendService:
         self._emit("status", {"message": msg, "busy": True})
         return {"cancel_requested": True, "message": msg}
 
+    def _ensure_models_for_ocr(self, *, auto_load_models: bool) -> None:
+        if self._models_ready:
+            return
+        if auto_load_models:
+            self.load_models()
+            return
+        raise RuntimeError("OCR models are not ready yet.")
+
+    def _render_pdf_page_from_doc(self, pdf_doc: Any, page_index: int, scale: float):
+        page = pdf_doc[page_index]
+        try:
+            bitmap = page.render(scale=scale)
+            pil_img = bitmap.to_pil().convert("RGB")
+            return self._np.array(pil_img)
+        finally:
+            page.close()
+
     def run_ocr(
         self,
         output_dir: Optional[str] = None,
         config_override: Optional[Dict[str, Any]] = None,
+        pages: Optional[str] = None,
+        auto_load_models: bool = False,
     ) -> Dict[str, Any]:
-        if not self._models_ready:
+        cfg = dict(self._config)
+        if isinstance(config_override, dict):
+            cfg.update(config_override)
+        pdf_mode = normalize_pdf_mode(
+            cfg.get("pdf_mode") or cfg.get("pdf_input_mode", "smart")
+        )
+
+        # Preserve strict error when models are not ready and no auto-loading / text-only PDF job applies.
+        can_run_without_models = bool(self._pdf_job_paths) and not self._standalone_image_paths and (
+            auto_load_models or pdf_mode == "text_only"
+        )
+        if not self._models_ready and not can_run_without_models:
             raise RuntimeError("OCR models are not ready yet.")
 
-        outputpath = output_dir or self._config.get("selected_output_path")
+        outputpath = output_dir or cfg.get("selected_output_path")
         if not outputpath:
             raise ValueError("Output directory is not selected.")
         os.makedirs(outputpath, exist_ok=True)
@@ -777,49 +819,52 @@ class NdlOcrBackendService:
         tei_json_list: List[Dict[str, Any]] = []
         pdf_out_paths: List[str] = []
         preview_results: List[Dict[str, Any]] = []
+        pdf_strategy_totals: Dict[str, int] = {
+            "embedded_text": 0,
+            "hybrid": 0,
+            "full_ocr": 0,
+        }
 
+        pdf_page_plans: List[Tuple[str, List[int]]] = []
         total_pages = len(self._standalone_image_paths)
         for pdf_path in self._pdf_job_paths:
+            doc_tmp = self._open_pdf_document(pdf_path)
             try:
-                doc_tmp = self._open_pdf_document(pdf_path)
-                total_pages += len(doc_tmp)
+                page_count = len(doc_tmp)
+            finally:
                 doc_tmp.close()
-            except Exception:
-                total_pages += 1
+            selected_indices = parse_page_selection(pages, page_count)
+            pdf_page_plans.append((pdf_path, selected_indices))
+            total_pages += len(selected_indices)
 
         if total_pages == 0:
             raise ValueError("No input images or PDFs selected.")
 
         completed = 0
         cancelled = False
-        cfg = dict(self._config)
-        if isinstance(config_override, dict):
-            cfg.update(config_override)
         lang = str(cfg.get("langcode", "ja"))
         render_dpi = max(float(cfg.get("pdf_resolution", 300)), 1.0)
         render_scale = render_dpi / 72.0
         table_crop_padding = getattr(self._args, "table_crop_padding", 8)
+        text_transform = self._get_text_transform(cfg)
 
-        # 1. Process PDF documents
-        for pdf_path in self._pdf_job_paths:
+        # 1. Process PDF documents sequentially from page 1 -> end using streaming temp files
+        for pdf_path, selected_indices in pdf_page_plans:
             pdf_path_obj = Path(pdf_path)
             output_stem = pdf_path_obj.stem
             pdf_doc = self._open_pdf_document(str(pdf_path_obj))
+            stream_writer = StreamingPdfOutputWriter(outputpath, output_stem)
             page_results: List[Dict[str, Any]] = []
-            all_json_contents: List[Any] = []
-            page_infos: List[Dict[str, Any]] = []
-            all_text_pages: List[str] = []
-            all_md_pages: List[str] = []
             html_pages: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
-            all_page_xml: List[str] = []
             pdf_completed = True
 
             try:
-                page_count = len(pdf_doc)
+                doc_page_count = len(pdf_doc)
+                plan_len = len(selected_indices)
                 separate_pages = should_output_pdf_pages_separately(
-                    page_count, cfg.get("pdf_page_output", True)
+                    plan_len, cfg.get("pdf_page_output", True)
                 )
-                for page_index in range(page_count):
+                for plan_pos, page_index in enumerate(selected_indices):
                     if self._cancel_event.is_set():
                         pdf_completed = False
                         cancelled = True
@@ -831,47 +876,145 @@ class NdlOcrBackendService:
                             "completed": completed,
                             "total": total_pages,
                             "ratio": completed / max(total_pages, 1),
-                            "message": f"{pdf_path_obj.name} page {page_index + 1}/{page_count}",
+                            "message": f"{pdf_path_obj.name} page {page_index + 1}/{doc_page_count}",
                         },
                     )
-                    img = self._render_pdf_page_array(str(pdf_path_obj), page_index, render_scale)
-                    page_result = self._ocr._run_ocr_on_image_array(
-                        detector=self._detector,
-                        recognizer30=self._recognizer30,
-                        recognizer50=self._recognizer50,
-                        recognizer100=self._recognizer100,
-                        inputname=page_name,
-                        img=img,
-                        outputpath=outputpath,
-                        save_viz=False,
-                        text_transform=self._get_text_transform(cfg),
-                    )
+
+                    page_obj = pdf_doc[page_index]
+                    try:
+                        analysis = analyze_pdf_page(
+                            page_obj, page_index, pdf_mode=pdf_mode
+                        )
+                    finally:
+                        page_obj.close()
+
                     page_tables: List[Dict[str, Any]] = []
-                    if self._should_run_table_structure(cfg=cfg):
-                        page_result, page_tables = self._table_feature.infer(
-                            img, page_result, self._table_recognizer, table_crop_padding
+                    rendered_img = None
+
+                    if analysis.strategy == "embedded_text":
+                        page_result = build_embedded_text_page_result(
+                            analysis,
+                            page_name=page_name,
+                            render_scale=render_scale,
+                            text_transform=text_transform,
                         )
-                        for item in page_tables:
-                            item["page_index"] = page_index
-                        self._table_feature.write_html_files(
-                            pdf_path_obj.name, page_tables, outputpath, output_stem
+                    elif analysis.strategy == "hybrid":
+                        self._ensure_models_for_ocr(auto_load_models=auto_load_models)
+                        rendered_img = self._render_pdf_page_from_doc(
+                            pdf_doc, page_index, render_scale
                         )
+                        img_h, img_w = rendered_img.shape[:2]
+                        ocr_blocks = []
+                        pad_px = 6
+                        for reg_idx, reg in enumerate(analysis.candidate_image_regions):
+                            px0 = max(0, int(round(reg.x0 * render_scale)) - pad_px)
+                            py0 = max(0, int(round(reg.y0 * render_scale)) - pad_px)
+                            px1 = min(img_w, int(round(reg.x1 * render_scale)) + pad_px)
+                            py1 = min(img_h, int(round(reg.y1 * render_scale)) + pad_px)
+                            if (px1 - px0) < 12 or (py1 - py0) < 12:
+                                continue
+                            crop_arr = rendered_img[py0:py1, px0:px1]
+                            crop_name = f"{output_stem}_{page_index + 1:05}_img{reg_idx + 1:02}.png"
+                            crop_res = self._ocr._run_ocr_on_image_array(
+                                detector=self._detector,
+                                recognizer30=self._recognizer30,
+                                recognizer50=self._recognizer50,
+                                recognizer100=self._recognizer100,
+                                inputname=crop_name,
+                                img=crop_arr,
+                                outputpath=outputpath,
+                                save_viz=False,
+                                text_transform=text_transform,
+                            )
+                            if self._should_run_table_structure(cfg=cfg):
+                                crop_res, crop_tables = self._table_feature.infer(
+                                    crop_arr,
+                                    crop_res,
+                                    self._table_recognizer,
+                                    table_crop_padding,
+                                )
+                                for item in crop_tables:
+                                    item["page_index"] = page_index
+                                if crop_tables:
+                                    page_tables.extend(crop_tables)
+                            ocr_blocks.extend(
+                                ocr_lines_to_page_blocks(
+                                    crop_res.get("json_lines") or [],
+                                    offset_x=px0,
+                                    offset_y=py0,
+                                )
+                            )
+                        if page_tables:
+                            self._table_feature.write_html_files(
+                                pdf_path_obj.name, page_tables, outputpath, output_stem
+                            )
+                        page_result = merge_hybrid_page_result(
+                            analysis,
+                            page_name=page_name,
+                            img_width=img_w,
+                            img_height=img_h,
+                            render_scale=render_scale,
+                            ocr_blocks=ocr_blocks,
+                            ocr_image_count=len(analysis.candidate_image_regions),
+                            text_transform=text_transform,
+                        )
+                    else:
+                        self._ensure_models_for_ocr(auto_load_models=auto_load_models)
+                        rendered_img = self._render_pdf_page_from_doc(
+                            pdf_doc, page_index, render_scale
+                        )
+                        page_result = self._ocr._run_ocr_on_image_array(
+                            detector=self._detector,
+                            recognizer30=self._recognizer30,
+                            recognizer50=self._recognizer50,
+                            recognizer100=self._recognizer100,
+                            inputname=page_name,
+                            img=rendered_img,
+                            outputpath=outputpath,
+                            save_viz=False,
+                            text_transform=text_transform,
+                        )
+                        page_result["strategy"] = "full_ocr"
+                        page_result["embedded_char_count"] = analysis.embedded_char_count
+                        page_result["ocr_image_count"] = analysis.total_image_count
+                        if self._should_run_table_structure(cfg=cfg):
+                            page_result, page_tables = self._table_feature.infer(
+                                rendered_img,
+                                page_result,
+                                self._table_recognizer,
+                                table_crop_padding,
+                            )
+                            for item in page_tables:
+                                item["page_index"] = page_index
+                            self._table_feature.write_html_files(
+                                pdf_path_obj.name, page_tables, outputpath, output_stem
+                            )
+
+                    strategy = str(page_result.get("strategy", "full_ocr"))
+                    pdf_strategy_totals[strategy] = pdf_strategy_totals.get(strategy, 0) + 1
 
                     page_results.append(page_result)
-                    all_json_contents.append(page_result["json_lines"])
-                    page_infos.append(
-                        {
-                            "page_index": page_index,
-                            "img_width": page_result["img_width"],
-                            "img_height": page_result["img_height"],
-                            "img_name": page_result["img_name"],
-                        }
-                    )
-                    all_text_pages.append(page_result["text"])
+                    page_info = {
+                        "page_index": page_index,
+                        "img_width": page_result["img_width"],
+                        "img_height": page_result["img_height"],
+                        "img_name": page_result["img_name"],
+                        "strategy": strategy,
+                    }
                     page_md = self._build_gui_markdown(page_result, page_tables)
-                    all_md_pages.append(self._build_output_markdown(page_result, page_tables))
+                    output_md = self._build_output_markdown(page_result, page_tables)
                     html_pages.append((page_result, page_tables))
-                    all_page_xml.append(page_result["page_xml"])
+
+                    # Sequentially append each completed page to temporary files on disk
+                    stream_writer.append_page(
+                        page_index=page_index,
+                        text=page_result["text"],
+                        markdown=output_md,
+                        page_xml=page_result["page_xml"],
+                        json_lines=page_result["json_lines"],
+                        page_info=page_info,
+                        strategy=strategy,
+                    )
 
                     if cfg.get("html", False) and separate_pages:
                         Path(outputpath, f"{output_stem}_{page_index + 1:05}.html").write_text(
@@ -902,10 +1045,10 @@ class NdlOcrBackendService:
                         if completed < len(self._input_preview_paths)
                         else ""
                     )
-                    if cfg.get("visualize", True):
+                    if cfg.get("visualize", True) and rendered_img is not None and self._detector is not None:
                         viz_path = os.path.join(outputpath, f"viz_{page_name}")
                         self._detector.drawxml_detections(
-                            npimg=img,
+                            npimg=rendered_img,
                             xmlstr="<OCRDATASET>\n" + page_result["page_xml"] + "\n</OCRDATASET>",
                             categories=self._categories_org_name_index,
                             outputimgpath=viz_path,
@@ -919,69 +1062,88 @@ class NdlOcrBackendService:
                         "image_path": preview_img_path,
                         "plain_text": page_result["text"],
                         "markdown_text": page_md,
+                        "strategy": strategy,
                     }
                     preview_results.append(item_preview)
                     completed += 1
+                    strategy_tag = {
+                        "embedded_text": "テキスト抽出" if lang == "ja" else "text",
+                        "hybrid": "ハイブリッド" if lang == "ja" else "hybrid",
+                        "full_ocr": "OCR",
+                    }.get(strategy, strategy)
                     self._emit(
                         "ocr_progress",
                         {
                             "completed": completed,
                             "total": total_pages,
                             "ratio": completed / max(total_pages, 1),
-                            "message": f"{pdf_path_obj.name} page {page_index + 1}/{page_count}",
+                            "message": f"{pdf_path_obj.name} page {page_index + 1}/{doc_page_count} [{strategy_tag}]",
                             "page_result": item_preview,
                         },
                     )
+            except Exception:
+                stream_writer.cleanup()
+                raise
             finally:
                 pdf_doc.close()
 
             if not pdf_completed:
+                stream_writer.cleanup()
                 break
 
-            if cfg.get("xml", True) and not separate_pages:
-                Path(outputpath, f"{output_stem}.xml").write_text(
-                    "<OCRDATASET>\n" + "\n".join(all_page_xml) + "\n</OCRDATASET>",
-                    encoding="utf-8",
-                )
-            if cfg.get("txt", True) and not separate_pages:
-                Path(outputpath, f"{output_stem}.txt").write_text(
-                    "\n\n".join(all_text_pages), encoding="utf-8"
-                )
-            if cfg.get("markdown", False):
-                Path(outputpath, f"{output_stem}.md").write_text(
-                    "\n\n---\n\n".join(all_md_pages), encoding="utf-8"
-                )
+            # Atomically finalize combined outputs from sequential temporary files
+            stream_writer.finalize(
+                write_txt=bool(cfg.get("txt", True)) and not separate_pages,
+                write_markdown=bool(cfg.get("markdown", False)),
+                write_xml=bool(cfg.get("xml", True)) and not separate_pages,
+                write_json=bool(cfg.get("json", True)) and not separate_pages,
+                pdf_path=str(pdf_path_obj),
+                render_dpi=render_dpi,
+            )
+
             if cfg.get("html", False) and not separate_pages:
                 Path(outputpath, f"{output_stem}.html").write_text(
                     self._build_output_html(pdf_path_obj.name, html_pages), encoding="utf-8"
                 )
-            if cfg.get("json", True) and not separate_pages:
-                pdf_json_obj = {
-                    "contents": all_json_contents,
-                    "pdfinfo": {
-                        "pdf_path": str(pdf_path_obj),
-                        "pdf_name": pdf_path_obj.name,
-                        "page_count": len(page_results),
-                        "render_dpi": render_dpi,
-                    },
-                    "pages": page_infos,
-                }
-                Path(outputpath, f"{output_stem}.json").write_text(
-                    json.dumps(pdf_json_obj, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
             if cfg.get("pdf", False):
                 out_pdf = os.path.join(outputpath, f"{output_stem}_text.pdf")
-                self._ocr.embed_text_layer_pdf(
-                    input_pdf=str(pdf_path_obj),
-                    output_pdf=out_pdf,
-                    page_results=page_results,
-                    visible_text=bool(cfg.get("pdf_viztxt", False)),
-                )
+                if len(selected_indices) == doc_page_count:
+                    self._ocr.embed_text_layer_pdf(
+                        input_pdf=str(pdf_path_obj),
+                        output_pdf=out_pdf,
+                        page_results=page_results,
+                        visible_text=bool(cfg.get("pdf_viztxt", False)),
+                    )
+                else:
+                    from pypdf import PdfReader, PdfWriter
+
+                    subset_src = os.path.join(
+                        outputpath, f".ndlocr_subset_{output_stem}_{os.getpid()}.pdf"
+                    )
+                    try:
+                        reader = PdfReader(str(pdf_path_obj))
+                        sub_writer = PdfWriter()
+                        for idx in selected_indices:
+                            sub_writer.add_page(reader.pages[idx])
+                        with open(subset_src, "wb") as sf:
+                            sub_writer.write(sf)
+                        self._ocr.embed_text_layer_pdf(
+                            input_pdf=subset_src,
+                            output_pdf=out_pdf,
+                            page_results=page_results,
+                            visible_text=bool(cfg.get("pdf_viztxt", False)),
+                        )
+                    finally:
+                        if os.path.exists(subset_src):
+                            try:
+                                os.remove(subset_src)
+                            except OSError:
+                                pass
                 pdf_out_paths.append(out_pdf)
 
         # 2. Process standalone images
-        if not cancelled:
+        if not cancelled and self._standalone_image_paths:
+            self._ensure_models_for_ocr(auto_load_models=auto_load_models)
             for inputpath in self._standalone_image_paths:
                 if self._cancel_event.is_set():
                     cancelled = True
@@ -1107,14 +1269,35 @@ class NdlOcrBackendService:
 
         # 3. Document-level outputs (TEI, Text DAISY, merged PDF)
         elapsed = time.time() - all_start
+        pdf_total_done = sum(pdf_strategy_totals.values())
+        pdf_breakdown = ""
+        if pdf_total_done > 0:
+            parts = []
+            if pdf_strategy_totals["embedded_text"]:
+                parts.append(
+                    f"テキスト抽出 {pdf_strategy_totals['embedded_text']}"
+                    if lang == "ja"
+                    else f"text {pdf_strategy_totals['embedded_text']}"
+                )
+            if pdf_strategy_totals["hybrid"]:
+                parts.append(
+                    f"ハイブリッド {pdf_strategy_totals['hybrid']}"
+                    if lang == "ja"
+                    else f"hybrid {pdf_strategy_totals['hybrid']}"
+                )
+            if pdf_strategy_totals["full_ocr"]:
+                parts.append(f"OCR {pdf_strategy_totals['full_ocr']}")
+            if parts:
+                pdf_breakdown = " (" + ", ".join(parts) + ")"
+
         if cancelled:
             summary_msg = build_translations(lang)["main_ocr_cancelled"].format(
                 completed=completed, total=total_pages, elapsed=elapsed
             )
         elif lang == "ja":
-            summary_msg = f"{total_pages} 件OCR完了 / 所要時間 {elapsed:.2f} 秒"
+            summary_msg = f"{total_pages} 件処理完了{pdf_breakdown} / 所要時間 {elapsed:.2f} 秒"
         else:
-            summary_msg = f"{total_pages} items completed / Total time {elapsed:.2f} sec"
+            summary_msg = f"{total_pages} items completed{pdf_breakdown} / Total time {elapsed:.2f} sec"
 
         if cfg.get("tei", True) and tei_json_list:
             tei_base = (
@@ -1178,6 +1361,7 @@ class NdlOcrBackendService:
             "elapsed": elapsed,
             "message": summary_msg,
             "results": preview_results,
+            "pdf_summary": pdf_strategy_totals,
         }
 
     # ------------------------------------------------------------------

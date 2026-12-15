@@ -1940,6 +1940,57 @@ impl AppView {
                 }
                 row.into_any_element()
             }
+            "select" => {
+                let current_val = self
+                    .draft_config
+                    .get(&field.key)
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        field
+                            .options
+                            .first()
+                            .map(|o| o.value.clone())
+                            .unwrap_or_default()
+                    });
+                let mut opts_row = div().flex().flex_wrap().items_center().gap_1p5();
+                for opt in &field.options {
+                    let fk = key.clone();
+                    let val = opt.value.clone();
+                    let active = current_val == opt.value;
+                    opts_row = opts_row.child(Self::button(
+                        format!("select-{}-{}", field.key, opt.value),
+                        opt.label.clone(),
+                        enabled,
+                        active,
+                        false,
+                        theme,
+                        move |this, _, cx| {
+                            this.draft_config.insert(fk.clone(), Value::String(val.clone()));
+                            cx.notify();
+                        },
+                        cx,
+                    ));
+                }
+                div()
+                    .pl(indent_px)
+                    .py_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(if enabled {
+                                theme.text
+                            } else {
+                                theme.disabled_text
+                            })
+                            .child(field.label.clone()),
+                    )
+                    .child(opts_row)
+                    .into_any_element()
+            }
             _ => div().into_any_element(),
         }
     }
@@ -4020,6 +4071,7 @@ mod regression_tests {
             depends_on: Some("pdf".into()),
             requires_capability: None,
             indent: true,
+            options: Vec::new(),
         };
         let table_field = SettingsField {
             key: "table_structure".into(),
@@ -4031,6 +4083,7 @@ mod regression_tests {
             depends_on: None,
             requires_capability: Some("table_structure_ready".into()),
             indent: false,
+            options: Vec::new(),
         };
 
         let mut cfg = Map::new();
