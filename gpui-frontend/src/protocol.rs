@@ -151,6 +151,8 @@ pub struct OcrRunResult {
     pub results: Vec<PagePreview>,
     #[serde(default)]
     pub pdf_summary: Option<PdfSummary>,
+    #[serde(default)]
+    pub effective_output_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

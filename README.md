@@ -20,10 +20,10 @@
 
 - **最新 macOS（macOS 27 / Apple Silicon）対応**: Flet / Flutter ランタイムを使わず、Rust + GPUI のネイティブアプリとして起動します。
 - **ダブルクリック自動セットアップ**: 初回起動時にプログレスバー付きで `uv`・Python 3.12 `venv`・本家 `ndlocr-lite`（`flet` 除外）・ONNX モデルを自動構築します。
-- **スマート PDF 処理（v0.2.0〜）**: ページ単位で自動判定し、Word 等のテキスト埋め込み PDF は OCR せず瞬時に直接抽出、テキスト＋図表画像のハイブリッドページは画像領域のみ `ndlocr-lite` で OCR して座標順に統合、スキャン PDF は全ページを先頭から一時ファイルへ逐次追記しながら安全に一括文字起こしします。
+- **スマート PDF 処理 & 統合出力（v0.2.x〜）**: ページ単位で自動判定し、Word 等のテキスト埋め込み PDF は OCR せず即時抽出、ハイブリッドページは画像領域のみ OCR して統合、スキャン PDF は先頭から一時ファイルへ逐次追記します。複数ページ時は元ファイル／フォルダ名のサブフォルダを自動作成し、ページ区切り付きの **Word（`.docx`）・Markdown（`.md`）・テキスト（`.txt`）** 統合ファイルを出力します。
 - **MCP サーバー内蔵（`--mcp`）**: 同じバイナリを Gemini CLI / Claude Code / Claude Desktop / Cursor / Antigravity 等の MCP クライアントに登録し、AI エージェントからローカル日本語 OCR・スマート PDF 抽出を直接操作できます。
 - **本家 Python 実装を 100% 維持**: DEIMv2 / PARSeq / TableCenterNet / 読み順整序 / TXT・JSON・XML・TEI・Markdown・HTML・透明テキスト付 PDF・Text DAISY 出力はすべて本家パッケージを直接呼び出します。
-- **アプリ内アップデート**: GUI 本体（GitHub Releases）および OCR エンジン本体（PyPI `ndlocr-lite` の `venv` 内更新）の両方をアプリ内から更新できます。
+- **ワンクリック自己アップデート（macOS / Windows）**: 新バージョン検知時にバナー通知を表示し、アプリ内から GUI 本体（macOS は自動 quarantine 除去・AppTranslocation 時は `~/Applications` へ恒久配置、Windows は `venv` を保持して差し替え）および本家 OCR エンジンの両方を自動更新できます。
 
 ## 使い方（GUI）
 

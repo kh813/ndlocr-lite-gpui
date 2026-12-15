@@ -15,6 +15,22 @@ SUPPORTED_EXTENSIONS = {
     "pdf": ["pdf"],
 }
 
+# Explicit overrides for NDLOCR-Lite Alt UI copy (without modifying upstream localelabel.py).
+_OVERRIDE_TRANSLATIONS = {
+    "main_file_upload_btn": {
+        "ja": "画像またはPDFを選択する",
+        "en": "Select Image or PDF",
+    },
+    "main_directory_upload_btn": {
+        "ja": "フォルダを選択する",
+        "en": "Select Folder",
+    },
+    "main_explain": {
+        "ja": "文字起こしを行う画像・PDFまたはフォルダ、出力先フォルダを選択してOCRボタンを押してください",
+        "en": "Please select an image, PDF, or folder and an output directory, then click OCR",
+    },
+}
+
 # Supplementary UI labels not yet keyed in upstream localelabel.TRANSLATIONS.
 _EXTRA_TRANSLATIONS = {
     "preview_markdown_switch": {
@@ -28,6 +44,7 @@ _EXTRA_TRANSLATIONS = {
     "output_txt_label": {"ja": "TXT", "en": "TXT"},
     "output_json_label": {"ja": "JSON", "en": "JSON"},
     "output_markdown_label": {"ja": "Markdown（.md）", "en": "Markdown (.md)"},
+    "output_docx_label": {"ja": "Word（.docx）", "en": "Word (.docx)"},
     "output_html_label": {"ja": "HTML（.html）", "en": "HTML (.html)"},
     "output_xml_label": {"ja": "XML", "en": "XML"},
     "output_tei_label": {"ja": "TEI", "en": "TEI"},
@@ -42,8 +59,8 @@ _EXTRA_TRANSLATIONS = {
         "en": "Merge output PDFs into one file",
     },
     "output_pdf_page_output_label": {
-        "ja": "複数ページPDFを入力とする時はTXT/JSON/XML/TEI/HTMLをページ毎に出力する",
-        "en": "Output TXT/JSON/XML/TEI/HTML per page for multi-page PDFs",
+        "ja": "複数ページPDFのページ毎ファイル（TXT/JSON/XML/TEI/HTML）も個別出力する",
+        "en": "Also output per-page files (TXT/JSON/XML/TEI/HTML) for multi-page PDFs",
     },
     "pdf_input_mode_label": {
         "ja": "PDFの読み込み方式",
@@ -102,6 +119,9 @@ def build_translations(langcode: str) -> Dict[str, str]:
     for key, mapping in _EXTRA_TRANSLATIONS.items():
         result.setdefault(key, str(mapping.get(lang) or mapping.get("ja") or key))
 
+    for key, mapping in _OVERRIDE_TRANSLATIONS.items():
+        result[key] = str(mapping.get(lang) or mapping.get("ja") or key)
+
     return result
 
 
@@ -144,8 +164,9 @@ def build_settings_schema(
                 "layout": "grid",
                 "fields": [
                     {"key": "txt", "type": "bool", "label": t["output_txt_label"]},
-                    {"key": "json", "type": "bool", "label": t["output_json_label"]},
                     {"key": "markdown", "type": "bool", "label": t["output_markdown_label"]},
+                    {"key": "docx", "type": "bool", "label": t["output_docx_label"]},
+                    {"key": "json", "type": "bool", "label": t["output_json_label"]},
                     {"key": "html", "type": "bool", "label": t["output_html_label"]},
                     {"key": "xml", "type": "bool", "label": t["output_xml_label"]},
                     {"key": "tei", "type": "bool", "label": t["output_tei_label"]},

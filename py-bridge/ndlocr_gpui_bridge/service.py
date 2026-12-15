@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import yaml
 
+from .docx_writer import write_docx_document
 from .flet_stub import ensure_flet_stub
 from .pdf_pipeline import (
     StreamingPdfOutputWriter,
@@ -116,6 +117,7 @@ class NdlOcrBackendService:
         self._input_preview_paths: List[str] = []
         self._standalone_image_paths: List[str] = []
         self._pdf_job_paths: List[str] = []
+        self._input_source_dir_name: Optional[str] = None
         self._crop_counter = 0
 
         # CLI args & config
@@ -207,6 +209,11 @@ class NdlOcrBackendService:
         cfg.setdefault("html", False)
         cfg.setdefault("character_inclusion", False)
         cfg.setdefault("pdf_input_mode", "smart")
+        # NDLOCR-Lite Alt v0.2.1 defaults: enable merged TXT, Markdown, and Word (.docx)
+        # while keeping per-page split output optional (userconf.yaml still overrides these).
+        cfg["markdown"] = True
+        cfg["docx"] = True
+        cfg["pdf_page_output"] = False
         if self._table_feature is not None:
             cfg.update(self._table_feature.default_config())
         return cfg
@@ -492,6 +499,7 @@ class NdlOcrBackendService:
         self._input_preview_paths.clear()
         self._standalone_image_paths.clear()
         self._pdf_job_paths.clear()
+        self._input_source_dir_name = None
         self._clear_pdf_tmp()
 
         lang = str(self._config.get("langcode", "ja"))
@@ -536,6 +544,7 @@ class NdlOcrBackendService:
         self._input_preview_paths.clear()
         self._standalone_image_paths.clear()
         self._pdf_job_paths.clear()
+        self._input_source_dir_name = Path(target_dir).name or None
         self._clear_pdf_tmp()
 
         lang = str(self._config.get("langcode", "ja"))
@@ -840,6 +849,19 @@ class NdlOcrBackendService:
         if total_pages == 0:
             raise ValueError("No input images or PDFs selected.")
 
+        # Automatically organize multi-page outputs into a subfolder named after the source PDF/folder.
+        if total_pages > 1:
+            subfolder_name: Optional[str] = None
+            if len(pdf_page_plans) == 1 and not self._standalone_image_paths:
+                subfolder_name = Path(pdf_page_plans[0][0]).stem
+            elif self._input_source_dir_name:
+                subfolder_name = self._input_source_dir_name
+            elif len(pdf_page_plans) > 0:
+                subfolder_name = Path(pdf_page_plans[0][0]).stem
+            if subfolder_name:
+                outputpath = os.path.join(outputpath, subfolder_name)
+                os.makedirs(outputpath, exist_ok=True)
+
         completed = 0
         cancelled = False
         lang = str(cfg.get("langcode", "ja"))
@@ -1091,15 +1113,40 @@ class NdlOcrBackendService:
                 stream_writer.cleanup()
                 break
 
-            # Atomically finalize combined outputs from sequential temporary files
+            # Atomically finalize combined outputs from sequential temporary files.
+            # Always write merged .txt / .md / .docx for multi-page PDFs regardless of pdf_page_output.
             stream_writer.finalize(
-                write_txt=bool(cfg.get("txt", True)) and not separate_pages,
+                write_txt=bool(cfg.get("txt", True)),
                 write_markdown=bool(cfg.get("markdown", False)),
                 write_xml=bool(cfg.get("xml", True)) and not separate_pages,
                 write_json=bool(cfg.get("json", True)) and not separate_pages,
                 pdf_path=str(pdf_path_obj),
                 render_dpi=render_dpi,
             )
+
+            if cfg.get("docx", False):
+                docx_pages: List[Dict[str, Any]] = []
+                for p_idx, (p_res, p_tables) in enumerate(html_pages):
+                    orig_page_num = (
+                        selected_indices[p_idx] + 1
+                        if p_idx < len(selected_indices)
+                        else p_idx + 1
+                    )
+                    docx_pages.append(
+                        {
+                            "label": f"{pdf_path_obj.name} — Page {orig_page_num}",
+                            "text": p_res.get("text", ""),
+                            "table_htmls": [
+                                str(t.get("html", ""))
+                                for t in p_tables
+                                if isinstance(t, dict) and t.get("html")
+                            ],
+                        }
+                    )
+                write_docx_document(
+                    Path(outputpath, f"{output_stem}.docx"),
+                    docx_pages,
+                )
 
             if cfg.get("html", False) and not separate_pages:
                 Path(outputpath, f"{output_stem}.html").write_text(
@@ -1142,6 +1189,9 @@ class NdlOcrBackendService:
                 pdf_out_paths.append(out_pdf)
 
         # 2. Process standalone images
+        batch_image_texts: List[str] = []
+        batch_image_mds: List[str] = []
+        batch_image_docx_pages: List[Dict[str, Any]] = []
         if not cancelled and self._standalone_image_paths:
             self._ensure_models_for_ocr(auto_load_models=auto_load_models)
             for inputpath in self._standalone_image_paths:
@@ -1226,11 +1276,41 @@ class NdlOcrBackendService:
                     Path(outputpath, f"{output_stem}.txt").write_text(
                         page_result["text"], encoding="utf-8"
                     )
+                output_md = self._build_output_markdown(page_result, page_tables)
                 if cfg.get("markdown", False):
                     Path(outputpath, f"{output_stem}.md").write_text(
-                        self._build_output_markdown(page_result, page_tables),
+                        output_md,
                         encoding="utf-8",
                     )
+                if cfg.get("docx", False) and len(self._standalone_image_paths) == 1:
+                    write_docx_document(
+                        Path(outputpath, f"{output_stem}.docx"),
+                        [
+                            {
+                                "label": imgname,
+                                "text": page_result["text"],
+                                "table_htmls": [
+                                    str(t.get("html", ""))
+                                    for t in page_tables
+                                    if isinstance(t, dict) and t.get("html")
+                                ],
+                            }
+                        ],
+                        include_page_headers=False,
+                    )
+                batch_image_texts.append(page_result["text"])
+                batch_image_mds.append(output_md)
+                batch_image_docx_pages.append(
+                    {
+                        "label": imgname,
+                        "text": page_result["text"],
+                        "table_htmls": [
+                            str(t.get("html", ""))
+                            for t in page_tables
+                            if isinstance(t, dict) and t.get("html")
+                        ],
+                    }
+                )
                 if cfg.get("html", False):
                     Path(outputpath, f"{output_stem}.html").write_text(
                         self._build_output_html(imgname, [(page_result, page_tables)]),
@@ -1266,6 +1346,23 @@ class NdlOcrBackendService:
                         "page_result": item_preview,
                     },
                 )
+
+            # Merge multi-image folder batches into single combined files (.txt / .md / .docx)
+            if not cancelled and len(batch_image_texts) > 1:
+                batch_stem = self._input_source_dir_name or "merged_ocr"
+                if cfg.get("txt", True):
+                    Path(outputpath, f"{batch_stem}.txt").write_text(
+                        "\n\n".join(batch_image_texts), encoding="utf-8"
+                    )
+                if cfg.get("markdown", False):
+                    Path(outputpath, f"{batch_stem}.md").write_text(
+                        "\n\n---\n\n".join(batch_image_mds), encoding="utf-8"
+                    )
+                if cfg.get("docx", False):
+                    write_docx_document(
+                        Path(outputpath, f"{batch_stem}.docx"),
+                        batch_image_docx_pages,
+                    )
 
         # 3. Document-level outputs (TEI, Text DAISY, merged PDF)
         elapsed = time.time() - all_start
@@ -1362,6 +1459,7 @@ class NdlOcrBackendService:
             "message": summary_msg,
             "results": preview_results,
             "pdf_summary": pdf_strategy_totals,
+            "effective_output_dir": outputpath,
         }
 
     # ------------------------------------------------------------------

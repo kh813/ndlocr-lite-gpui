@@ -128,6 +128,7 @@ pub struct AppView {
     update_logs: VecDeque<String>,
     update_error: Option<String>,
     pending_quit_for_update: bool,
+    update_banner_dismissed: bool,
 
     // Backend-driven metadata & config
     app_version: String,
@@ -150,6 +151,7 @@ pub struct AppView {
 
     // Paths & preview state
     selected_input_path: String,
+    last_effective_output_dir: Option<String>,
     input_preview_paths: Vec<String>,
     has_pdf_jobs: bool,
     preview_results: Vec<PagePreview>,
@@ -219,6 +221,7 @@ impl AppView {
             update_logs: VecDeque::with_capacity(80),
             update_error: None,
             pending_quit_for_update: false,
+            update_banner_dismissed: false,
             app_version: "2.0.0".to_string(),
             locale: "ja".to_string(),
             supported_locales: vec![
@@ -244,6 +247,7 @@ impl AppView {
             progress_ratio: None,
             status_message: String::new(),
             selected_input_path: String::new(),
+            last_effective_output_dir: None,
             input_preview_paths: Vec::new(),
             has_pdf_jobs: false,
             preview_results: Vec::new(),
@@ -663,6 +667,9 @@ impl AppView {
                                 1.0
                             });
                             self.status_message = done.message;
+                            if let Some(eff_dir) = done.effective_output_dir {
+                                self.last_effective_output_dir = Some(eff_dir);
+                            }
                             if !done.results.is_empty() {
                                 self.preview_results = done.results;
                                 self.preview_index = 0;
@@ -773,7 +780,8 @@ impl AppView {
     }
 
     fn can_run_ocr(&self) -> bool {
-        !self.is_locked() && self.capabilities.models_ready && self.has_input() && self.has_output()
+        // Allow clicking OCR even when output directory is unset; start_ocr will prompt for one and run immediately.
+        !self.is_locked() && self.capabilities.models_ready && self.has_input()
     }
 
     fn can_crop_ocr(&self) -> bool {
@@ -823,7 +831,7 @@ impl AppView {
         if self.is_locked() {
             return;
         }
-        let prompt = self.tr("main_file_upload_btn", "Process an Image");
+        let prompt = self.tr("main_file_upload_btn", "Select Image or PDF");
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -888,6 +896,10 @@ impl AppView {
     }
 
     fn select_output_directory(&mut self, cx: &mut Context<Self>) {
+        self.select_output_directory_inner(false, cx);
+    }
+
+    fn select_output_directory_inner(&mut self, run_ocr_after: bool, cx: &mut Context<Self>) {
         if self.is_locked() {
             return;
         }
@@ -907,12 +919,17 @@ impl AppView {
             };
             let dir_str = dir.to_string_lossy().to_string();
             let _ = this.update(cx, |view, cx| {
+                view.last_effective_output_dir = None;
                 view.config
                     .insert("selected_output_path".into(), Value::String(dir_str.clone()));
                 let mut patch = Map::new();
                 patch.insert("selected_output_path".into(), Value::String(dir_str));
                 view.persist_config_patch(patch);
-                cx.notify();
+                if run_ocr_after {
+                    view.start_ocr(cx);
+                } else {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -945,6 +962,8 @@ impl AppView {
             return;
         }
         let Some(output_dir) = self.config_string("selected_output_path") else {
+            // Prompt the user to choose an output directory, then start OCR immediately.
+            self.select_output_directory_inner(true, cx);
             return;
         };
         let Some(client) = self.backend.clone() else {
@@ -3393,7 +3412,20 @@ impl Render for AppView {
                 )
             });
 
-        let open_out_dir = self.config_string("selected_output_path");
+        let open_out_dir = self
+            .last_effective_output_dir
+            .clone()
+            .or_else(|| self.config_string("selected_output_path"));
+        let available_gui_update = if !self.update_banner_dismissed {
+            self.update_check_result
+                .as_ref()
+                .and_then(|r| r.gui.as_ref().ok())
+                .filter(|g| g.has_update && g.asset_url.is_some())
+                .cloned()
+        } else {
+            None
+        };
+        let needs_output_dir = !self.has_output();
 
         let mut root = div()
             .id("ndlocr-root")
@@ -3469,6 +3501,78 @@ impl Render for AppView {
                             .child(format!("Python: {}", self.python_info)),
                     ),
             )
+            // Optional Self-Update Banner when a newer GUI release is detected
+            .when_some(available_gui_update, |d, rel| {
+                let tag = rel.tag_name.clone();
+                let rel_for_btn = rel.clone();
+                let is_ja = self.locale == "ja";
+                d.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(theme.accent)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.accent)
+                                .child(if is_ja {
+                                    format!(
+                                        "新しいバージョン {} が利用可能です（クリックで自動更新・再起動できます）",
+                                        tag
+                                    )
+                                } else {
+                                    format!(
+                                        "New version {} is available (one-click self-update & restart)",
+                                        tag
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Self::button(
+                                    "banner-apply-gui-update",
+                                    if is_ja {
+                                        "今すぐ更新して再起動"
+                                    } else {
+                                        "Update & Restart"
+                                    },
+                                    !self.update_running && !self.ocr_running,
+                                    true,
+                                    false,
+                                    theme,
+                                    move |this, _, cx| {
+                                        this.active_modal = ActiveModal::Update;
+                                        this.start_gui_self_update(rel_for_btn.clone(), cx);
+                                    },
+                                    cx,
+                                ))
+                                .child(Self::button(
+                                    "banner-dismiss-update",
+                                    "×",
+                                    true,
+                                    false,
+                                    false,
+                                    theme,
+                                    |this, _, cx| {
+                                        this.update_banner_dismissed = true;
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        ),
+                )
+            })
             // Section 2: Quick Actions & Capture
             .child(
                 div()
@@ -3516,7 +3620,7 @@ impl Render for AppView {
                     .gap_3()
                     .child(Self::button(
                         "select-file-btn",
-                        self.tr("main_file_upload_btn", "Process an Image"),
+                        self.tr("main_file_upload_btn", "Select Image or PDF"),
                         !locked,
                         false,
                         false,
@@ -3526,7 +3630,7 @@ impl Render for AppView {
                     ))
                     .child(Self::button(
                         "select-dir-btn",
-                        self.tr("main_directory_upload_btn", "Process Images in a Folder"),
+                        self.tr("main_directory_upload_btn", "Select Folder"),
                         !locked,
                         false,
                         false,
@@ -3558,52 +3662,85 @@ impl Render for AppView {
                     .rounded_lg()
                     .bg(theme.surface)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(if needs_output_dir && self.has_input() {
+                        theme.accent
+                    } else {
+                        theme.border
+                    })
                     .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(Self::button(
-                        "select-output-btn",
-                        self.tr("main_directory_output_btn", "Select Output Directory"),
-                        !locked,
-                        false,
-                        false,
-                        theme,
-                        |this, _, cx| this.select_output_directory(cx),
-                        cx,
-                    ))
+                    .flex_col()
+                    .gap_1p5()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_muted)
-                            .child(self.tr("main_output_label", "Output Path:")),
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(Self::button(
+                                "select-output-btn",
+                                self.tr("main_directory_output_btn", "Select Output Directory"),
+                                !locked,
+                                needs_output_dir,
+                                false,
+                                theme,
+                                |this, _, cx| this.select_output_directory(cx),
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_muted)
+                                    .child(self.tr("main_output_label", "Output Path:")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(if needs_output_dir {
+                                        theme.accent
+                                    } else {
+                                        theme.text
+                                    })
+                                    .truncate()
+                                    .child(output_dir_display),
+                            )
+                            .when_some(open_out_dir, |d, dir_to_open| {
+                                d.child(Self::button(
+                                    "open-output-folder",
+                                    if self.locale == "ja" {
+                                        "フォルダを開く"
+                                    } else {
+                                        "Open Folder"
+                                    },
+                                    true,
+                                    false,
+                                    false,
+                                    theme,
+                                    move |_, _, _| {
+                                        let _ = open::that(&dir_to_open);
+                                    },
+                                    cx,
+                                ))
+                            }),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .text_color(theme.text)
-                            .truncate()
-                            .child(output_dir_display),
-                    )
-                    .when_some(open_out_dir, |d, dir_to_open| {
-                        d.child(Self::button(
-                            "open-output-folder",
-                            if self.locale == "ja" {
-                                "フォルダを開く"
-                            } else {
-                                "Open Folder"
-                            },
-                            true,
-                            false,
-                            false,
-                            theme,
-                            move |_, _, _| {
-                                let _ = open::that(&dir_to_open);
-                            },
-                            cx,
-                        ))
+                    .when(needs_output_dir, |d| {
+                        let is_ja = self.locale == "ja";
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.accent)
+                                .child(if is_ja {
+                                    if self.has_input() {
+                                        "出力先フォルダが未選択です。上のボタンで出力先を指定するか、OCR ボタンを押すと保存先を選択してそのまま実行できます。"
+                                    } else {
+                                        "出力先フォルダを選択してください（未選択のまま OCR を押した場合も保存先ダイアログが開きます）。"
+                                    }
+                                } else if self.has_input() {
+                                    "Output folder is not selected yet. Choose an output folder above, or press OCR to pick one and start immediately."
+                                } else {
+                                    "Please select an output folder (pressing OCR without one will also prompt you to choose it)."
+                                }),
+                        )
                     }),
             )
             // Section 5: Step 3 Execution Controls & Status

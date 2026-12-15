@@ -1,6 +1,8 @@
-use crate::bootstrap::{ensure_uv, filter_upstream_requirements, find_py_bridge_source};
+use crate::bootstrap::{
+    copy_dir_recursive_writable, ensure_uv, filter_upstream_requirements, find_py_bridge_source,
+};
 #[allow(unused_imports)]
-use crate::venv::{resolve_app_base_dir, resolve_bundle_resources_dir};
+use crate::venv::{resolve_app_base_dir, resolve_bundle_resources_dir, user_app_support_dir};
 use serde_json::Value;
 use std::env;
 use std::fs;
@@ -324,8 +326,8 @@ fn run_streamed_step(
 }
 
 /// Build the detached macOS helper script that waits for the current PID to exit,
-/// atomically swaps the `.app` bundle (with rollback on error), clears quarantine,
-/// and relaunches the updated app while keeping the sibling `venv/` untouched.
+/// atomically installs/replaces the `.app` bundle (with rollback on error), clears quarantine,
+/// and relaunches the updated app while keeping `venv/` untouched.
 #[allow(dead_code)]
 pub fn build_macos_replace_script(
     pid: u32,
@@ -352,33 +354,290 @@ while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 100 ]; do
   i=$((i + 1))
 done
 
-mv "$TARGET" "$BACKUP"
+mkdir -p "$(dirname "$TARGET")"
+if [ -e "$TARGET" ]; then
+  mv "$TARGET" "$BACKUP"
+fi
 if mv "$NEW_APP" "$TARGET"; then
   xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
   rm -rf "$BACKUP" "$STAGE"
   open "$TARGET"
 else
-  mv "$BACKUP" "$TARGET" || true
+  if [ -e "$BACKUP" ]; then
+    mv "$BACKUP" "$TARGET" || true
+  fi
   exit 1
 fi
 "#
     )
 }
 
-/// Download the latest macOS `.app` release archive, update bundled `py-bridge` in `venv` if present,
-/// and schedule detached replacement + relaunch. Caller must quit the app upon `Ok(())`.
+/// Resolve where macOS self-update should place the updated `.app`:
+/// - If running from a writable `.app` bundle (not AppTranslocation / read-only DMG): replace in-place.
+/// - Otherwise (e.g. AppTranslocation from Downloads or read-only `/Applications`): install permanently
+///   into `~/Applications/ndlocr-lite-alt.app` so Gatekeeper prompts never recur on future updates.
+#[allow(dead_code)]
+pub fn resolve_macos_update_target(exe_path: &Path) -> Result<(PathBuf, bool), String> {
+    if let Some(current_app) = current_macos_app_bundle(exe_path) {
+        let s = current_app.to_string_lossy();
+        let is_readonly_mount = s.contains("AppTranslocation") || s.starts_with("/Volumes/");
+        if !is_readonly_mount {
+            if let Some(parent_dir) = current_app.parent() {
+                let probe = parent_dir.join(format!(".ndlocr_update_probe_{}", std::process::id()));
+                if fs::write(&probe, b"ok").is_ok() {
+                    let _ = fs::remove_file(&probe);
+                    return Ok((current_app, false));
+                }
+            }
+        }
+    }
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME environment variable is not set.".to_string())?;
+    let user_apps = home.join("Applications");
+    fs::create_dir_all(&user_apps)
+        .map_err(|e| format!("Failed to create {}: {}", user_apps.display(), e))?;
+    Ok((user_apps.join("ndlocr-lite-alt.app"), true))
+}
+
+/// Build the detached Windows PowerShell updater script that waits for the current PID to exit,
+/// replaces the release files (keeping sibling `venv\` intact), cleans staging, and relaunches.
+#[allow(dead_code)]
+pub fn build_windows_replace_script(
+    pid: u32,
+    target_dir: &Path,
+    new_dir: &Path,
+    exe_name: &str,
+    staging_root: &Path,
+) -> String {
+    let target = target_dir.to_string_lossy().replace('\'', "''");
+    let src = new_dir.to_string_lossy().replace('\'', "''");
+    let stage = staging_root.to_string_lossy().replace('\'', "''");
+    let exe = exe_name.replace('\'', "''");
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$pidToWait = {pid}
+$targetDir = '{target}'
+$sourceDir = '{src}'
+$stageDir = '{stage}'
+$exeName = '{exe}'
+
+for ($i = 0; $i -lt 120; $i++) {{
+    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}
+    Start-Sleep -Milliseconds 100
+}}
+
+New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+Get-ChildItem -Path $sourceDir -Force | ForEach-Object {{
+    if ($_.Name -ieq 'venv') {{ return }}
+    $dest = Join-Path $targetDir $_.Name
+    if ($_.PSIsContainer) {{
+        if (Test-Path $dest) {{ Remove-Item -Recurse -Force $dest }}
+        Copy-Item -Recurse -Force $_.FullName $dest
+    }} else {{
+        Copy-Item -Force $_.FullName $dest
+    }}
+}}
+
+$newExe = Join-Path $targetDir $exeName
+if (Test-Path $newExe) {{
+    Start-Process -FilePath $newExe -WorkingDirectory $targetDir
+}}
+Start-Sleep -Milliseconds 300
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stageDir
+"#
+    )
+}
+
+#[allow(dead_code)]
+fn find_extracted_windows_bundle_dir(extract_dir: &Path) -> Option<PathBuf> {
+    let exe_name = "ndlocr-lite-alt.exe";
+    if extract_dir.join(exe_name).is_file() {
+        return Some(extract_dir.to_path_buf());
+    }
+    if let Ok(entries) = fs::read_dir(extract_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join(exe_name).is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn refresh_py_bridge_in_venv(
+    venv_python: &Path,
+    new_bridge_src: &Path,
+    stage_root: &Path,
+    tx: &mpsc::Sender<UpdateProgress>,
+) {
+    if !venv_python.is_file() || !new_bridge_src.join("pyproject.toml").is_file() {
+        return;
+    }
+    emit(
+        tx,
+        0.82,
+        "Python ブリッジを更新中…",
+        Some("Updating ndlocr-gpui-bridge in existing venv…".into()),
+    );
+    let bridge_stage = stage_root.join("py-bridge-stage");
+    let _ = fs::remove_dir_all(&bridge_stage);
+    if copy_dir_recursive_writable(new_bridge_src, &bridge_stage).is_err() {
+        return;
+    }
+    let (dummy_tx, _) = mpsc::channel();
+    if let Ok(uv) = ensure_uv(venv_python.parent().unwrap_or(venv_python), &dummy_tx) {
+        let mut br_cmd = Command::new(&uv);
+        br_cmd
+            .args(["pip", "install", "--reinstall", "--python"])
+            .arg(venv_python)
+            .arg("--no-deps")
+            .arg(&bridge_stage);
+        let _ = run_streamed_step(br_cmd, 0.82, 0.92, "Python ブリッジを更新中…", tx);
+    }
+    let _ = fs::remove_dir_all(&bridge_stage);
+}
+
+/// Download the latest release archive (macOS `.app` or Windows `.zip`), update bundled `py-bridge`
+/// in the existing `venv`, and schedule detached replacement + relaunch. Caller must quit upon `Ok(())`.
 pub fn download_and_schedule_gui_update(
     release: &GuiReleaseInfo,
     venv_python: Option<&Path>,
     tx: mpsc::Sender<UpdateProgress>,
 ) -> Result<(), String> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
         let _ = (release, venv_python, tx);
         return Err(
-            "In-app GUI self-update is currently supported on macOS .app bundles. Please download the latest release from GitHub."
+            "In-app GUI self-update is currently supported on macOS and Windows. Please download the latest release from GitHub."
                 .to_string(),
         );
+    }
+
+    #[cfg(windows)]
+    {
+        let asset_url = release.asset_url.as_deref().ok_or_else(|| {
+            format!(
+                "No Windows asset ({}) found in release {}.",
+                expected_asset_suffix(),
+                release.tag_name
+            )
+        })?;
+        let exe_path = env::current_exe().map_err(|e| e.to_string())?;
+        let target_dir = resolve_app_base_dir(&exe_path);
+        let exe_name = exe_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ndlocr-lite-alt.exe")
+            .to_string();
+
+        let probe = target_dir.join(format!(".ndlocr_update_probe_{}", std::process::id()));
+        fs::write(&probe, b"ok").map_err(|_| {
+            format!(
+                "Cannot write to {} to update {}. Move the app to a writable folder or update manually.",
+                target_dir.display(),
+                exe_name
+            )
+        })?;
+        let _ = fs::remove_file(&probe);
+
+        let stage_root = user_app_support_dir()
+            .join("tmp")
+            .join(format!("gui-update-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stage_root);
+        fs::create_dir_all(&stage_root).map_err(|e| e.to_string())?;
+        let archive_path = stage_root.join("release.zip");
+        let extract_dir = stage_root.join("extracted");
+        fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
+
+        emit(
+            &tx,
+            0.08,
+            &format!("{} をダウンロード中…", release.tag_name),
+            Some(format!("Downloading {}", asset_url)),
+        );
+        let mut dl_cmd = Command::new("powershell");
+        dl_cmd.args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "Invoke-WebRequest -UseBasicParsing -Uri '{}' -OutFile '{}'",
+                asset_url.replace('\'', "''"),
+                archive_path.to_string_lossy().replace('\'', "''")
+            ),
+        ]);
+        run_streamed_step(
+            dl_cmd,
+            0.10,
+            0.65,
+            &format!("{} をダウンロード中…", release.tag_name),
+            &tx,
+        )?;
+
+        emit(
+            &tx,
+            0.68,
+            "アーカイブを展開中…",
+            Some("Extracting release archive…".into()),
+        );
+        let mut unzip_cmd = Command::new("powershell");
+        unzip_cmd.args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "Expand-Archive -Force -Path '{}' -DestinationPath '{}'",
+                archive_path.to_string_lossy().replace('\'', "''"),
+                extract_dir.to_string_lossy().replace('\'', "''")
+            ),
+        ]);
+        run_streamed_step(unzip_cmd, 0.68, 0.80, "アーカイブを展開中…", &tx)?;
+
+        let new_bundle_dir = find_extracted_windows_bundle_dir(&extract_dir).ok_or_else(|| {
+            "Downloaded archive did not contain ndlocr-lite-alt.exe.".to_string()
+        })?;
+
+        if let Some(py) = venv_python {
+            refresh_py_bridge_in_venv(py, &new_bundle_dir.join("py-bridge"), &stage_root, &tx);
+        }
+
+        emit(
+            &tx,
+            0.96,
+            "アプリを差し替えて再起動します…",
+            Some(format!("Replacing {} and relaunching…", target_dir.display())),
+        );
+        let script_path = stage_root.join("apply_update.ps1");
+        let script_body = build_windows_replace_script(
+            std::process::id(),
+            &target_dir,
+            &new_bundle_dir,
+            &exe_name,
+            &stage_root,
+        );
+        fs::write(&script_path, script_body).map_err(|e| e.to_string())?;
+
+        let mut helper = Command::new("powershell");
+        helper
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+            ])
+            .arg(&script_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        helper
+            .spawn()
+            .map_err(|e| format!("Failed to launch update helper: {}", e))?;
+
+        emit(&tx, 1.0, "再起動しています…", None);
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -391,24 +650,11 @@ pub fn download_and_schedule_gui_update(
             )
         })?;
         let exe_path = env::current_exe().map_err(|e| e.to_string())?;
-        let target_app = current_macos_app_bundle(&exe_path).ok_or_else(|| {
-            "Self-update requires running from ndlocr-lite-alt.app bundle (not cargo run)."
-                .to_string()
-        })?;
-        let parent_dir = resolve_app_base_dir(&exe_path);
+        let (target_app, relocated_to_user_apps) = resolve_macos_update_target(&exe_path)?;
 
-        // Verify target parent directory is writable before downloading
-        let probe = parent_dir.join(format!(".ndlocr_update_probe_{}", std::process::id()));
-        fs::write(&probe, b"ok").map_err(|_| {
-            format!(
-                "Cannot write to {} to replace ndlocr-lite.app. Move the app to a writable folder or update manually.",
-                parent_dir.display()
-            )
-        })?;
-        let _ = fs::remove_file(&probe);
-
-        let stage_root =
-            env::temp_dir().join(format!("ndlocr-gui-update-{}", std::process::id()));
+        let stage_root = user_app_support_dir()
+            .join("tmp")
+            .join(format!("gui-update-{}", std::process::id()));
         let _ = fs::remove_dir_all(&stage_root);
         fs::create_dir_all(&stage_root).map_err(|e| e.to_string())?;
         let archive_path = stage_root.join("release.tar.gz");
@@ -449,35 +695,26 @@ pub fn download_and_schedule_gui_update(
             "Downloaded archive did not contain a valid .app bundle.".to_string()
         })?;
 
-        // 3. Also refresh ndlocr-gpui-bridge in existing venv if bundled inside the new .app
+        // 3. Also refresh ndlocr-gpui-bridge in existing venv via writable staging copy
         if let Some(py) = venv_python {
             let new_bridge = new_app.join("Contents").join("Resources").join("py-bridge");
-            if py.is_file() && new_bridge.join("pyproject.toml").is_file() {
-                emit(
-                    &tx,
-                    0.82,
-                    "Python ブリッジを更新中…",
-                    Some("Updating ndlocr-gpui-bridge in existing venv…".into()),
-                );
-                let (dummy_tx, _) = mpsc::channel();
-                if let Ok(uv) = ensure_uv(py.parent().unwrap_or(py), &dummy_tx) {
-                    let mut br_cmd = Command::new(&uv);
-                    br_cmd
-                        .args(["pip", "install", "--python"])
-                        .arg(py)
-                        .arg("--no-deps")
-                        .arg(&new_bridge);
-                    let _ = run_streamed_step(br_cmd, 0.82, 0.92, "Python ブリッジを更新中…", &tx);
-                }
-            }
+            refresh_py_bridge_in_venv(py, &new_bridge, &stage_root, &tx);
         }
 
         // 4. Write & spawn detached replacement script
+        let replace_msg = if relocated_to_user_apps {
+            format!(
+                "{} へ配置して再起動します…",
+                target_app.display()
+            )
+        } else {
+            "アプリを差し替えて再起動します…".to_string()
+        };
         emit(
             &tx,
             0.96,
-            "アプリを差し替えて再起動します…",
-            Some(format!("Replacing {} and relaunching…", target_app.display())),
+            &replace_msg,
+            Some(format!("Installing to {} and relaunching…", target_app.display())),
         );
         let script_path = stage_root.join("apply_update.sh");
         let script_body =
@@ -650,13 +887,40 @@ mod tests {
     fn macos_replace_script_contains_rollback_and_quarantine_clear() {
         let script = build_macos_replace_script(
             12345,
-            Path::new("/Applications/ndlocr-lite.app"),
-            Path::new("/tmp/stage/ndlocr-lite.app"),
+            Path::new("/Applications/ndlocr-lite-alt.app"),
+            Path::new("/tmp/stage/ndlocr-lite-alt.app"),
             Path::new("/tmp/stage"),
         );
         assert!(script.contains("PID=\"12345\""));
+        assert!(script.contains("mkdir -p \"$(dirname \"$TARGET\")\""));
         assert!(script.contains("xattr -dr com.apple.quarantine"));
         assert!(script.contains("mv \"$BACKUP\" \"$TARGET\""));
         assert!(script.contains("open \"$TARGET\""));
+    }
+
+    #[test]
+    fn windows_replace_script_waits_for_pid_preserves_venv_and_relaunches() {
+        let script = build_windows_replace_script(
+            4242,
+            Path::new(r"C:\Apps\ndlocr-lite-alt"),
+            Path::new(r"C:\Temp\stage\extracted\ndlocr-lite-alt"),
+            "ndlocr-lite-alt.exe",
+            Path::new(r"C:\Temp\stage"),
+        );
+        assert!(script.contains("$pidToWait = 4242"));
+        assert!(script.contains("if ($_.Name -ieq 'venv')"));
+        assert!(script.contains("Start-Process -FilePath $newExe"));
+        assert!(script.contains("ndlocr-lite-alt.exe"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_translocated_update_relocates_to_user_applications() {
+        let exe = Path::new(
+            "/private/var/folders/qn/test/T/AppTranslocation/ABC/d/ndlocr-lite-alt.app/Contents/MacOS/ndlocr-lite-alt",
+        );
+        let (target, relocated) = resolve_macos_update_target(exe).expect("resolve target");
+        assert!(relocated);
+        assert!(target.ends_with("Applications/ndlocr-lite-alt.app"));
     }
 }

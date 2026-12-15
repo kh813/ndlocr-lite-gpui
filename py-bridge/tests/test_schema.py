@@ -29,6 +29,10 @@ class TestSchema(unittest.TestCase):
             self.assertTrue(ja.get(key), f"Missing ja key: {key}")
             self.assertTrue(en.get(key), f"Missing en key: {key}")
         self.assertNotEqual(ja["main_explain"], en["main_explain"])
+        self.assertEqual(ja["main_file_upload_btn"], "画像またはPDFを選択する")
+        self.assertEqual(en["main_file_upload_btn"], "Select Image or PDF")
+        self.assertEqual(ja["main_directory_upload_btn"], "フォルダを選択する")
+        self.assertEqual(en["main_directory_upload_btn"], "Select Folder")
 
     def test_settings_schema_structure_and_dependencies(self) -> None:
         schema = build_settings_schema("ja", has_table_structure_feature=True)
@@ -40,6 +44,8 @@ class TestSchema(unittest.TestCase):
             for section in schema["sections"]
             for f in section["fields"]
         }
+        self.assertIn("docx", fields)
+        self.assertEqual(fields["docx"]["type"], "bool")
         self.assertEqual(fields["pdf_input_mode"]["type"], "select")
         self.assertEqual(
             [opt["value"] for opt in fields["pdf_input_mode"]["options"]],

@@ -85,6 +85,7 @@ impl McpServer {
                 "xml",
                 "tei",
                 "markdown",
+                "docx",
                 "html",
                 "pdf",
                 "text_daisy",
@@ -497,9 +498,13 @@ impl McpServer {
                 }
                 let body = Self::format_pages_text(&done.results, format);
                 if let Some(saved_dir) = explicit_out {
+                    let actual_dir = done
+                        .effective_output_dir
+                        .as_deref()
+                        .unwrap_or(saved_dir);
                     Ok(format!(
                         "{}\n\n[Saved outputs to: {} | {}]",
-                        body, saved_dir, done.message
+                        body, actual_dir, done.message
                     ))
                 } else {
                     Ok(body)

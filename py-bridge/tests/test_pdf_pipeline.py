@@ -17,12 +17,15 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
+import zipfile
 
 from PIL import Image, ImageDraw
 import pypdfium2 as pdfium
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
+from ndlocr_gpui_bridge.docx_writer import write_docx_document
 from ndlocr_gpui_bridge.pdf_pipeline import (
     StreamingPdfOutputWriter,
     analyze_pdf_page,
@@ -85,6 +88,7 @@ class TestPdfPipeline(unittest.TestCase):
                         "pdf_page_output": False,
                         "txt": True,
                         "markdown": True,
+                        "docx": True,
                         "json": True,
                         "xml": True,
                         "tei": False,
@@ -100,7 +104,10 @@ class TestPdfPipeline(unittest.TestCase):
                     {"embedded_text": 3, "hybrid": 0, "full_ocr": 0},
                 )
 
-                combined_txt = (out_dir / "word_export.txt").read_text(encoding="utf-8")
+                # Multi-page PDF automatically creates subfolder <out_dir>/<stem>/
+                eff_dir = out_dir / "word_export"
+                self.assertEqual(Path(res["effective_output_dir"]), eff_dir)
+                combined_txt = (eff_dir / "word_export.txt").read_text(encoding="utf-8")
                 self.assertIn("Document Title Page 1", combined_txt)
                 self.assertIn("Document Title Page 2", combined_txt)
                 self.assertIn("Document Title Page 3", combined_txt)
@@ -113,20 +120,28 @@ class TestPdfPipeline(unittest.TestCase):
                     combined_txt.index("Document Title Page 3"),
                 )
 
-                combined_json = json.loads((out_dir / "word_export.json").read_text(encoding="utf-8"))
+                combined_json = json.loads((eff_dir / "word_export.json").read_text(encoding="utf-8"))
                 self.assertEqual(combined_json["pdfinfo"]["page_count"], 3)
                 self.assertEqual(
                     combined_json["pdfinfo"]["strategy_counts"],
                     {"embedded_text": 3, "hybrid": 0, "full_ocr": 0},
                 )
-                self.assertTrue((out_dir / "word_export.md").is_file())
-                self.assertTrue((out_dir / "word_export.xml").is_file())
+                self.assertTrue((eff_dir / "word_export.md").is_file())
+                self.assertTrue((eff_dir / "word_export.xml").is_file())
+                docx_path = eff_dir / "word_export.docx"
+                self.assertTrue(docx_path.is_file())
+                with zipfile.ZipFile(docx_path, "r") as zf:
+                    doc_xml = zf.read("word/document.xml").decode("utf-8")
+                    self.assertIn("Document Title Page 1", doc_xml)
+                    self.assertIn("Document Title Page 3", doc_xml)
+                    # 3 pages -> 2 Word page breaks
+                    self.assertEqual(doc_xml.count('w:type="page"'), 2)
 
                 # Ensure temporary streaming folder was completely cleaned up
-                leftovers = list(out_dir.glob(".ndlocr_tmp_*"))
+                leftovers = list(eff_dir.glob(".ndlocr_tmp_*"))
                 self.assertEqual(leftovers, [])
 
-                # Page subset selection ("1,3")
+                # Page subset selection ("1,3") -> 2 pages -> subfolder word_export
                 sub_out = root / "out_subset"
                 sub_res = svc.run_ocr(
                     output_dir=str(sub_out),
@@ -142,10 +157,32 @@ class TestPdfPipeline(unittest.TestCase):
                     auto_load_models=True,
                 )
                 self.assertEqual(sub_res["completed"], 2)
-                sub_txt = (sub_out / "word_export.txt").read_text(encoding="utf-8")
+                sub_txt = (sub_out / "word_export" / "word_export.txt").read_text(encoding="utf-8")
                 self.assertIn("Page 1", sub_txt)
                 self.assertNotIn("Page 2", sub_txt)
                 self.assertIn("Page 3", sub_txt)
+
+                # Single-page selection ("2") -> 1 page -> outputs directly to sub1_out (NO subfolder!)
+                sub1_out = root / "out_single"
+                sub1_res = svc.run_ocr(
+                    output_dir=str(sub1_out),
+                    pages="2",
+                    config_override={
+                        "pdf_input_mode": "smart",
+                        "pdf_page_output": False,
+                        "txt": True,
+                        "docx": True,
+                        "tei": False,
+                        "pdf": False,
+                        "visualize": False,
+                    },
+                    auto_load_models=True,
+                )
+                self.assertEqual(sub1_res["completed"], 1)
+                self.assertEqual(Path(sub1_res["effective_output_dir"]), sub1_out)
+                self.assertTrue((sub1_out / "word_export.txt").is_file())
+                self.assertTrue((sub1_out / "word_export.docx").is_file())
+                self.assertFalse((sub1_out / "word_export").is_dir())
             finally:
                 svc.cleanup()
 
@@ -283,6 +320,7 @@ class TestPdfPipeline(unittest.TestCase):
                             "pdf_resolution": 150,
                             "txt": True,
                             "markdown": True,
+                            "docx": True,
                             "json": True,
                             "xml": True,
                             "tei": False,
@@ -290,7 +328,10 @@ class TestPdfPipeline(unittest.TestCase):
                             "visualize": False,
                         },
                     )
-                self.assertTrue((out_dir / "hybrid_and_scan_text.pdf").is_file())
+                eff_dir = out_dir / "hybrid_and_scan"
+                self.assertEqual(Path(res["effective_output_dir"]), eff_dir)
+                self.assertTrue((eff_dir / "hybrid_and_scan_text.pdf").is_file())
+                self.assertTrue((eff_dir / "hybrid_and_scan.docx").is_file())
                 self.assertEqual(res["completed"], 2)
                 self.assertEqual(
                     res["pdf_summary"],
@@ -319,12 +360,108 @@ class TestPdfPipeline(unittest.TestCase):
                     p1_text.index("BOTTOM_EMBEDDED_FOOTER"),
                 )
 
-                combined_txt = (out_dir / "hybrid_and_scan.txt").read_text(encoding="utf-8")
+                combined_txt = (eff_dir / "hybrid_and_scan.txt").read_text(encoding="utf-8")
                 self.assertLess(
                     combined_txt.index("BOTTOM_EMBEDDED_FOOTER"),
                     combined_txt.index("SCANNED_PAGE_2_OCR_TEXT"),
                 )
-                self.assertEqual(list(out_dir.glob(".ndlocr_tmp_*")), [])
+                self.assertEqual(list(eff_dir.glob(".ndlocr_tmp_*")), [])
+            finally:
+                svc.cleanup()
+
+    def test_docx_writer_ooxml_validity_page_breaks_and_tables(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "report.docx"
+            write_docx_document(
+                target,
+                [
+                    {
+                        "label": "Page 1",
+                        "text": "第1ページの本文\n2行目 <test> & 'quote'",
+                        "table_htmls": ["<table><tr><th>項目</th><th>値</th></tr><tr><td>A</td><td>100</td></tr></table>"],
+                    },
+                    {
+                        "label": "Page 2",
+                        "text": "第2ページの本文",
+                        "table_htmls": [],
+                    },
+                ],
+            )
+            self.assertTrue(target.is_file())
+            with zipfile.ZipFile(target, "r") as zf:
+                names = set(zf.namelist())
+                self.assertTrue(
+                    {"[Content_Types].xml", "_rels/.rels", "word/document.xml", "word/styles.xml"}.issubset(names)
+                )
+                xml_bytes = zf.read("word/document.xml")
+                # Must parse cleanly as well-formed XML
+                ET.fromstring(xml_bytes)
+                xml_str = xml_bytes.decode("utf-8")
+                self.assertIn("第1ページの本文", xml_str)
+                self.assertIn("第2ページの本文", xml_str)
+                self.assertIn("<w:tbl>", xml_str)
+                self.assertIn("100", xml_str)
+                self.assertEqual(xml_str.count('w:type="page"'), 1)
+
+    def test_multi_image_directory_creates_subfolder_and_merged_docx_md_txt(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            src_dir = root / "スキャン束"
+            src_dir.mkdir()
+            _make_sample_png(src_dir / "p01.png", (160, 120), "P1")
+            _make_sample_png(src_dir / "p02.png", (160, 120), "P2")
+            out_dir = root / "out"
+
+            def _fake_ocr(inputname, img, **kwargs):
+                h, w = img.shape[:2]
+                txt = f"OCR_OF_{inputname}"
+                return {
+                    "img_name": inputname,
+                    "img_width": w,
+                    "img_height": h,
+                    "text": txt,
+                    "markdown": txt,
+                    "markdown_text": txt,
+                    "markdown_styles": {},
+                    "text_layer_lines": [],
+                    "json_lines": [],
+                    "page_xml": f'<PAGE IMAGENAME="{inputname}" WIDTH="{w}" HEIGHT="{h}"></PAGE>',
+                }
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                svc._load_runtime_modules()
+                svc._models_ready = True
+                svc._table_ready = False
+                svc.prepare_input_directory(str(src_dir))
+                with mock.patch.object(svc._ocr, "_run_ocr_on_image_array", side_effect=_fake_ocr):
+                    res = svc.run_ocr(
+                        output_dir=str(out_dir),
+                        config_override={
+                            "txt": True,
+                            "markdown": True,
+                            "docx": True,
+                            "tei": False,
+                            "pdf": False,
+                            "visualize": False,
+                        },
+                    )
+                eff_dir = out_dir / "スキャン束"
+                self.assertEqual(Path(res["effective_output_dir"]), eff_dir)
+                merged_txt = (eff_dir / "スキャン束.txt").read_text(encoding="utf-8")
+                self.assertIn("OCR_OF_p01.png", merged_txt)
+                self.assertIn("OCR_OF_p02.png", merged_txt)
+                self.assertTrue((eff_dir / "スキャン束.md").is_file())
+                docx_path = eff_dir / "スキャン束.docx"
+                self.assertTrue(docx_path.is_file())
+                with zipfile.ZipFile(docx_path, "r") as zf:
+                    xml_str = zf.read("word/document.xml").decode("utf-8")
+                    self.assertIn("OCR_OF_p01.png", xml_str)
+                    self.assertIn("OCR_OF_p02.png", xml_str)
+                    self.assertEqual(xml_str.count('w:type="page"'), 1)
             finally:
                 svc.cleanup()
 
