@@ -2024,6 +2024,36 @@ class TestPdfPipeline(unittest.TestCase):
         self.assertGreater(float(np.mean(cleaned[qy : qy + 21 * mod, qx : qx + 21 * mod])), 250.0)
         self.assertLess(int(cleaned[1040, 740, 0]), 90)
 
+        # Regression guard: OpenCV QRCodeDetector must NEVER falsely mask Japanese kanji text
+        # (e.g. `御請求書` / `株式会社テスト商事 御中` which have nested box radicals like 日/口/田).
+        import pypdfium2 as pdfium
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+
+        pdfmetrics.registerFont(UnicodeCIDFont("HeiseiKakuGo-W5"))
+        with tempfile.TemporaryDirectory() as tmp_qr:
+            kanji_pdf = Path(tmp_qr) / "kanji_no_qr.pdf"
+            ck = canvas.Canvas(str(kanji_pdf), pagesize=(420, 220))
+            ck.setFont("HeiseiKakuGo-W5", 18)
+            ck.drawString(50, 140, "御請求書")
+            ck.setFont("HeiseiKakuGo-W5", 13)
+            ck.drawString(50, 90, "株式会社テスト商事 御中")
+            ck.showPage()
+            ck.save()
+            kdoc = pdfium.PdfDocument(kanji_pdf.read_bytes())
+            try:
+                kpg = kdoc[0]
+                try:
+                    k_arr = np.asarray(kpg.render(scale=2.5).to_pil().convert("RGB"))
+                finally:
+                    kpg.close()
+            finally:
+                kdoc.close()
+            k_masked, k_info = mask_qr_and_stamps(k_arr)
+            self.assertEqual(k_info["qr_count"], 0)
+            self.assertEqual(k_info["gray_stamp_count"], 0)
+            self.assertEqual(int(np.sum(k_arr[:, :, 0] < 100)), int(np.sum(k_masked[:, :, 0] < 100)))
+
     def test_wide_spaced_footer_and_cjk_tracking_re_recognition_unit(self) -> None:
         """Verify wide-gap splitting (corporate registry footer) and CJK wide-tracking
         compaction (`御　請　求　書`, `商　号`) while strictly leaving normal CJK kerning
@@ -2256,6 +2286,592 @@ class TestPdfPipeline(unittest.TestCase):
                 self.assertIn("1/3", lines[0])
                 self.assertEqual(lines[1], "御請求書")
                 self.assertEqual(lines[2], "商号")
+            finally:
+                svc.cleanup()
+
+    def test_exif_orientation_auto_transpose_preview_and_loading(self) -> None:
+        """Verify EXIF-rotated JPEGs (e.g. iPhone portrait photos with Orientation=6) are
+        auto-transposed upright for preview, document_analysis, and OCR loading, while
+        normal images without rotation keep their original path untouched."""
+        from PIL import Image, ImageDraw
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+
+            # Create an upright portrait document (500x760) with clear horizontal text bars
+            upright = Image.new("RGB", (500, 760), (255, 255, 255))
+            draw = ImageDraw.Draw(upright)
+            for row_y in range(80, 680, 48):
+                draw.rectangle((60, row_y, 440, row_y + 18), fill=(20, 20, 20))
+
+            # Store rotated 90 deg CCW pixels (760x500) + EXIF Orientation=6 (rotate 90 CW on display)
+            rotated_pixels = upright.rotate(90, expand=True)
+            self.assertEqual(rotated_pixels.size, (760, 500))
+            exif = rotated_pixels.getexif()
+            exif[274] = 6  # Orientation: Rotate 90 CW
+            exif_jpg = root / "iphone_portrait.jpg"
+            rotated_pixels.save(str(exif_jpg), format="JPEG", exif=exif.tobytes())
+
+            # Normal PNG without EXIF rotation
+            normal_png = root / "normal.png"
+            upright.save(str(normal_png), format="PNG")
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                prep_exif = svc.prepare_input_file(str(exif_jpg))
+                # Preview must be a normalized upright JPEG copy (W=500, H=760)
+                self.assertEqual(len(prep_exif["preview_paths"]), 1)
+                self.assertNotEqual(prep_exif["preview_paths"][0], str(exif_jpg.resolve()))
+                with Image.open(prep_exif["preview_paths"][0]) as pv:
+                    self.assertEqual(pv.size, (500, 760))
+                # Loaded RGB array for OCR must also be upright (H=760, W=500)
+                arr = svc._load_rgb_image_array(str(exif_jpg))
+                self.assertEqual(arr.shape[:2], (760, 500))
+                # Document analyzer must detect horizontal text (NOT misclassify as vertical!)
+                self.assertEqual(
+                    prep_exif["document_analysis"]["detected_direction"],
+                    "horizontal",
+                )
+
+                # Normal image without EXIF rotation must keep exact original path
+                prep_norm = svc.prepare_input_file(str(normal_png))
+                self.assertEqual(prep_norm["preview_paths"], [str(normal_png.resolve())])
+            finally:
+                svc.cleanup()
+
+    def test_auto_deskew_straightens_tilted_ruled_table_and_plain_text_preserves_straight(
+        self,
+    ) -> None:
+        """Verify auto-deskew corrects both tilted ruled tables (Hough signal) and tilted
+        plain-text scans (projection-variance signal), while leaving straight 0-deg scans untouched."""
+        import cv2
+        import numpy as np
+        from ndlocr_gpui_bridge.scan_preprocess import (
+            build_scanned_ruled_table_layout,
+            deskew_scan_image,
+            estimate_scan_skew_angle,
+        )
+
+        h, w = 1200, 900
+        # 1. Straight ruled table (must stay untouched with angle == 0.0)
+        straight_tbl = np.full((h, w, 3), 255, dtype=np.uint8)
+        for y in (160, 260, 420, 580, 960):
+            cv2.line(straight_tbl, (80, y), (820, y), (20, 20, 20), 3)
+        for x in (80, 280, 820):
+            cv2.line(straight_tbl, (x, 160), (x, 960), (20, 20, 20), 3)
+
+        out_same, ang0 = deskew_scan_image(straight_tbl)
+        self.assertEqual(ang0, 0.0)
+        self.assertIs(out_same, straight_tbl)
+
+        # 2. Tilt the ruled table by +2.8 deg clockwise (OpenCV angle=-2.8 rotates CW)
+        mat_cw = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), -2.8, 1.0)
+        tilted_tbl = cv2.warpAffine(
+            straight_tbl,
+            mat_cw,
+            (w, h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(255, 255, 255),
+        )
+        detected_deg = estimate_scan_skew_angle(tilted_tbl)
+        self.assertGreaterEqual(detected_deg, 2.2)
+        self.assertLessEqual(detected_deg, 3.4)
+
+        deskewed_tbl, applied_deg = deskew_scan_image(tilted_tbl)
+        self.assertGreaterEqual(applied_deg, 2.2)
+        self.assertEqual(deskewed_tbl.shape, tilted_tbl.shape)
+        # Residual angle after deskew must be < 0.4 deg
+        self.assertLess(abs(estimate_scan_skew_angle(deskewed_tbl)), 0.4)
+
+        # Verify OpenCV ruled-table reconstruction succeeds cleanly on the deskewed image!
+        page_xml = (
+            f'<PAGE IMAGENAME="deskew.png" WIDTH="{w}" HEIGHT="{h}">'
+            '<LINE TYPE="本文" ORDER="0" X="110" Y="195" WIDTH="120" HEIGHT="28" CONF="0.99" STRING="項目"/>'
+            '<LINE TYPE="本文" ORDER="1" X="320" Y="195" WIDTH="200" HEIGHT="28" CONF="0.99" STRING="内容"/>'
+            '<LINE TYPE="本文" ORDER="2" X="110" Y="320" WIDTH="100" HEIGHT="28" CONF="0.99" STRING="商号"/>'
+            '<LINE TYPE="本文" ORDER="3" X="320" Y="320" WIDTH="240" HEIGHT="28" CONF="0.99" STRING="株式会社テスト"/>'
+            '<LINE TYPE="本文" ORDER="4" X="110" Y="485" WIDTH="100" HEIGHT="28" CONF="0.99" STRING="本店"/>'
+            '<LINE TYPE="本文" ORDER="5" X="320" Y="485" WIDTH="260" HEIGHT="28" CONF="0.99" STRING="東京都千代田区"/>'
+            '<LINE TYPE="本文" ORDER="6" X="110" Y="740" WIDTH="100" HEIGHT="28" CONF="0.99" STRING="目的"/>'
+            '<LINE TYPE="本文" ORDER="7" X="320" Y="740" WIDTH="260" HEIGHT="28" CONF="0.99" STRING="ソフトウェア開発"/>'
+            "</PAGE>"
+        )
+        ruled = build_scanned_ruled_table_layout(deskewed_tbl, {"page_xml": page_xml, "text": ""})
+        self.assertIsNotNone(ruled)
+        assert ruled is not None
+        elems, _md, _plain, tbl_cnt = ruled
+        self.assertEqual(tbl_cnt, 1)
+        tbl_elem = [e for e in elems if e["type"] == "table"][0]
+        self.assertEqual(tbl_elem["row_count"], 4)
+        self.assertEqual(tbl_elem["col_count"], 2)
+
+        # 3. Plain-text-only scan (no long rules) tilted by -2.5 deg CCW (Signal B fallback)
+        plain_doc = np.full((1000, 800, 3), 255, dtype=np.uint8)
+        for row_y in range(110, 890, 44):
+            for col_x in range(90, 690, 26):
+                cv2.rectangle(
+                    plain_doc, (col_x, row_y), (col_x + 18, row_y + 18), (20, 20, 20), -1
+                )
+        mat_ccw = cv2.getRotationMatrix2D((400.0, 500.0), 2.5, 1.0)
+        tilted_plain = cv2.warpAffine(
+            plain_doc,
+            mat_ccw,
+            (800, 1000),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(255, 255, 255),
+        )
+        plain_deg = estimate_scan_skew_angle(tilted_plain)
+        self.assertLessEqual(plain_deg, -1.8)
+        self.assertGreaterEqual(plain_deg, -3.2)
+
+    def test_low_res_upscale_and_exact_coordinate_restoration(self) -> None:
+        """Verify small/low-res screenshots upscale for crisp OCR and map all returned
+        coordinates accurately back to original pixel space, while 300-DPI pages stay untouched."""
+        import numpy as np
+        from PIL import Image, ImageDraw, ImageFont
+        from ndlocr_gpui_bridge.scan_preprocess import (
+            prepare_upscaled_for_ocr,
+            scale_page_result_coordinates,
+        )
+
+        # 1. Tiny screenshot (480x160) with small ~11px glyphs
+        pil = Image.new("RGB", (480, 160), (255, 255, 255))
+        draw = ImageDraw.Draw(pil)
+        font = ImageFont.load_default(size=12)
+        draw.text((24, 36), "Small screenshot line one 12345", fill=(15, 15, 15), font=font)
+        draw.text((24, 88), "Small screenshot line two 67890", fill=(15, 15, 15), font=font)
+        small_arr = np.array(pil)
+
+        up_img, scale = prepare_upscaled_for_ocr(small_arr)
+        self.assertGreaterEqual(scale, 1.5)
+        self.assertEqual(up_img.shape[1], int(round(480 * scale)))
+        self.assertEqual(up_img.shape[0], int(round(160 * scale)))
+
+        # Simulate OCR result returned in upscaled coordinates and verify exact restoration
+        up_w, up_h = up_img.shape[1], up_img.shape[0]
+        sx0, sy0, sw, sh = int(round(24 * scale)), int(round(36 * scale)), int(round(220 * scale)), int(round(18 * scale))
+        mock_res = {
+            "img_width": up_w,
+            "img_height": up_h,
+            "page_xml": (
+                f'<PAGE IMAGENAME="cap.png" WIDTH="{up_w}" HEIGHT="{up_h}">'
+                f'<LINE TYPE="本文" ORDER="0" X="{sx0}" Y="{sy0}" WIDTH="{sw}" HEIGHT="{sh}" CONF="0.99" STRING="Small screenshot line one"/>'
+                "</PAGE>"
+            ),
+            "json_lines": [
+                {
+                    "id": 1,
+                    "boundingBox": [[sx0, sy0], [sx0, sy0 + sh], [sx0 + sw, sy0], [sx0 + sw, sy0 + sh]],
+                    "text": "Small screenshot line one",
+                }
+            ],
+            "text_layer_lines": [
+                {"x": sx0, "y": sy0, "width": sw, "height": sh, "text": "Small screenshot line one"}
+            ],
+            "text": "Small screenshot line one",
+        }
+        restored = scale_page_result_coordinates(mock_res, orig_w=480, orig_h=160, scale=scale)
+        self.assertEqual(restored["img_width"], 480)
+        self.assertEqual(restored["img_height"], 160)
+        ln_el = ET.fromstring(restored["page_xml"]).find(".//LINE")
+        self.assertIsNotNone(ln_el)
+        assert ln_el is not None
+        self.assertAlmostEqual(int(ln_el.get("X") or 0), 24, delta=1)
+        self.assertAlmostEqual(int(ln_el.get("Y") or 0), 36, delta=1)
+        self.assertAlmostEqual(int(ln_el.get("WIDTH") or 0), 220, delta=2)
+        self.assertAlmostEqual(int(ln_el.get("HEIGHT") or 0), 18, delta=1)
+        self.assertAlmostEqual(restored["text_layer_lines"][0]["width"], 220, delta=2)
+
+        # 2. High-res 300-DPI page (2400x3200) must stay untouched (scale == 1.0)
+        big_arr = np.full((2400, 1900, 3), 255, dtype=np.uint8)
+        same_big, big_scale = prepare_upscaled_for_ocr(big_arr)
+        self.assertEqual(big_scale, 1.0)
+        self.assertIs(same_big, big_arr)
+
+    def test_ultra_long_line_auto_split_prevents_parseq_truncation(self) -> None:
+        """Verify horizontal lines exceeding ~85 chars are automatically split at clean
+        inter-glyph gaps and seamlessly re-joined without artificial mid-word spaces."""
+        import numpy as np
+        from ndlocr_gpui_bridge.scan_preprocess import re_recognize_wide_spaced_lines
+
+        h, w = 220, 2600
+        img = np.full((h, w, 3), 255, dtype=np.uint8)
+
+        # Line 1 (Y=20..62): 100 tightly-spaced Japanese glyphs (gw=20, gap=4 -> 2400px wide!)
+        for i in range(100):
+            gx = 40 + i * 24
+            img[28:54, gx : gx + 20] = 20
+            img[32:50, gx + 4 : gx + 16] = 255
+            img[39:43, gx : gx + 20] = 20
+
+        # Line 2 (Y=110..152): Normal 20-char Japanese line (must NOT trigger split!)
+        for i in range(20):
+            gx = 40 + i * 24
+            img[118:144, gx : gx + 20] = 20
+            img[122:140, gx + 4 : gx + 16] = 255
+
+        page_xml = (
+            f'<PAGE IMAGENAME="longline.png" WIDTH="{w}" HEIGHT="{h}">'
+            '<LINE TYPE="本文" ORDER="0" X="30" Y="20" WIDTH="2430" HEIGHT="42" CONF="0.90" STRING="truncated_at_95_chars"/>'
+            '<LINE TYPE="本文" ORDER="1" X="30" Y="110" WIDTH="500" HEIGHT="42" CONF="0.99" STRING="通常の長さの日本語文章です"/>'
+            "</PAGE>"
+        )
+        calls: List[int] = []
+        outputs = iter(["前半五十文字の規約条文テキスト", "後半五十文字の規約条文テキスト末尾"])
+
+        class _MockRec:
+            def read(self, crop):
+                calls.append(crop.shape[1])
+                return next(outputs)
+
+        mock_rec = _MockRec()
+        res = re_recognize_wide_spaced_lines(
+            {"page_xml": page_xml, "text": "", "json_lines": [], "text_layer_lines": []},
+            img,
+            recognizer30=mock_rec,
+            recognizer50=mock_rec,
+            recognizer100=mock_rec,
+        )
+        # Exactly 2 chunk calls for Line 1, 0 calls for normal Line 2
+        self.assertEqual(len(calls), 2)
+        lines = res["text"].splitlines()
+        self.assertEqual(
+            lines,
+            [
+                "前半五十文字の規約条文テキスト後半五十文字の規約条文テキスト末尾",
+                "通常の長さの日本語文章です",
+            ],
+        )
+
+    def test_watermark_auto_detection_distinguishes_certificate_from_clean_and_photo(self) -> None:
+        """Verify document_analyzer auto-detects full-page pale security watermarks
+        (法務局 / 複写) while rejecting clean B&W scans, single red stamps, and color photos."""
+        import cv2
+        import numpy as np
+        from PIL import Image
+        from ndlocr_gpui_bridge.document_analyzer import detect_watermark_from_rgb_array
+
+        # 1. Certificate with pale-green distributed security watermark -> True
+        cert = np.full((900, 700, 3), 255, dtype=np.uint8)
+        for y in range(40, 860, 44):
+            cv2.line(cert, (30, y), (670, y + 14), (165, 212, 174), 4)
+        for x in range(60, 640, 80):
+            for y in range(70, 830, 120):
+                cv2.circle(cert, (x, y), 18, (170, 215, 178), 3)
+        cv2.rectangle(cert, (60, 120), (640, 760), (20, 20, 20), 2)
+        has_wm, score = detect_watermark_from_rgb_array(cert, np)
+        self.assertTrue(has_wm)
+        self.assertGreater(score, 0.08)
+
+        # 2. Clean B&W scan -> False
+        clean_bw = np.full((900, 700, 3), 255, dtype=np.uint8)
+        cv2.rectangle(clean_bw, (60, 120), (640, 760), (20, 20, 20), 2)
+        self.assertFalse(detect_watermark_from_rgb_array(clean_bw, np)[0])
+
+        # 3. Clean invoice with a single localized red stamp in bottom-right -> False
+        with_stamp = clean_bw.copy()
+        cv2.rectangle(with_stamp, (520, 660), (620, 750), (210, 65, 65), 5)
+        self.assertFalse(detect_watermark_from_rgb_array(with_stamp, np)[0])
+
+        # 4. Vivid full-color photograph / dark poster -> False
+        photo = np.full((900, 700, 3), (40, 120, 210), dtype=np.uint8)
+        cv2.circle(photo, (350, 450), 220, (230, 180, 30), -1)
+        self.assertFalse(detect_watermark_from_rgb_array(photo, np)[0])
+
+        # 5. End-to-end prepare_input_file exposes watermark_detected in document_analysis
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_path = Path(tmpdir) / "registry_wm.png"
+            Image.fromarray(cert).save(str(img_path))
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                prep = svc.prepare_input_file(str(img_path))
+                da = prep["document_analysis"]
+                self.assertTrue(da["watermark_detected"])
+                self.assertTrue(da["recommended_remove_watermark"])
+                self.assertIn("透かし検出", da["summary_ja"])
+            finally:
+                svc.cleanup()
+
+    @unittest.skipUnless(
+        os.environ.get("NDLOCR_RUN_MODEL_TESTS") == "1",
+        "Set NDLOCR_RUN_MODEL_TESTS=1 to run full all-in-one real-ONNX regression benchmark",
+    )
+    def test_real_onnx_all_in_one_corporate_registry_and_exif_pipeline(self) -> None:
+        """Full-pipeline real-ONNX integration & regression benchmark exercising ALL accuracy
+        features simultaneously without mutual interference:
+        1. 2-page scanned 履歴事項全部証明書 PDF with:
+           - Pale-green distributed watermark (auto-detected + cleaned)
+           - 2.0-deg scan tilt (auto-deskewed)
+           - Ruled grid table with `rowspan=2`, wide-spaced `商　号`, floating 抹消下線
+           - Dashed pseudo-separator `ーーーーーーーー` (must not hallucinate)
+           - QR code + crimson red seal overlapping black text on page 2
+           - Wide multi-column repeating footer (`整理番号 今12345  *下線...  1/2` & `2/2`)
+             extracted cleanly into Word native footer & Markdown frontmatter!
+        2. EXIF-rotated (Orientation=6) JPEG with real Japanese text (`御請求書`).
+        """
+        import cv2
+        import numpy as np
+        import pypdfium2 as pdfium
+        from PIL import Image
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+
+        pdfmetrics.registerFont(UnicodeCIDFont("HeiseiKakuGo-W5"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            out_dir = root / "out"
+
+            # Helper: render clean Japanese vector PDF page -> raster RGB image, then inject scan artifacts
+            def _make_registry_page(page_num: int) -> np.ndarray:
+                tmp_pdf = root / f"vec_p{page_num}.pdf"
+                c = canvas.Canvas(str(tmp_pdf), pagesize=(595, 842))
+                c.setFont("HeiseiKakuGo-W5", 16)
+                c.drawCentredString(297.5, 780, "履歴事項全部証明書")
+
+                c.setFont("HeiseiKakuGo-W5", 11)
+                if page_num == 1:
+                    c.drawString(62, 710, "会社法人等番号")
+                    c.drawString(200, 710, "0100-01-123456")
+                    # Wide-spaced 2-char label `商　号` centered in left rowspan=2 cell
+                    c.drawString(75, 610, "商")
+                    c.drawString(112, 610, "号")
+                    c.drawString(200, 648, "株式会社旧サンプル")
+                    c.drawString(200, 578, "株式会社新サンプル")
+                    c.drawString(62, 430, "役員に関する事項")
+                    c.drawString(200, 480, "取締役 山田太郎")
+                    c.drawString(200, 415, "代表取締役 佐藤花子")
+                    c.drawString(200, 355, "令和1年10月1日就任")
+                else:
+                    c.drawString(62, 690, "資本金の額")
+                    c.drawString(200, 690, "金1000万円")
+                    c.drawString(62, 560, "発行可能株式総数")
+                    c.drawString(200, 560, "10000株")
+                    # Certification text at bottom (with red seal overlapping right side)
+                    c.drawString(62, 240, "これは登記簿に記録されている事項の全部を証明した書面である。")
+                    c.drawString(62, 205, "東京法務局 登記官 鈴木一郎")
+
+                # Wide multi-column repeating footer on BOTH pages
+                c.setFont("HeiseiKakuGo-W5", 9.5)
+                c.drawString(42, 42, "整理番号 今12345")
+                note = "*下線のあるものは抹消事項であることを示す"
+                nx = 175.0
+                for ch in note:
+                    c.drawString(nx, 42, ch)
+                    nx += 12.6
+                c.drawString(520, 42, f"{page_num}/2")
+                c.showPage()
+                c.save()
+
+                doc = pdfium.PdfDocument(tmp_pdf.read_bytes())
+                try:
+                    pg = doc[0]
+                    try:
+                        img = np.asarray(pg.render(scale=2.5).to_pil().convert("RGB")).copy()
+                    finally:
+                        pg.close()
+                finally:
+                    doc.close()
+
+                ih, iw = img.shape[:2]
+                # Overlay pale-green 法務局-style watermark across background (only on white pixels)
+                wm_layer = np.full_like(img, 255)
+                for wy in range(30, ih - 30, 56):
+                    cv2.line(wm_layer, (30, wy), (iw - 30, wy + 18), (168, 214, 176), 4)
+                for wx in range(80, iw - 80, 120):
+                    for wy in range(90, ih - 90, 150):
+                        cv2.circle(wm_layer, (wx, wy), 22, (172, 218, 180), 3)
+                is_white = (img[:, :, 0] > 235) & (img[:, :, 1] > 235) & (img[:, :, 2] > 235)
+                img[is_white] = wm_layer[is_white]
+
+                # Draw crisp black ruled grid tables (coordinates in 2.5x PDF pixels, Y from top = (842 - pdf_y)*2.5)
+                black = (18, 18, 18)
+                x_l, x_m, x_r = int(48 * 2.5), int(182 * 2.5), int(548 * 2.5)
+                if page_num == 1:
+                    ys = [int((842 - py) * 2.5) for py in (745, 685, 540, 310)]
+                    for yy in ys:
+                        cv2.line(img, (x_l, yy), (x_r, yy), black, 3)
+                    # Right-column-only interior divider between old & new name -> rowspan=2 on 商号!
+                    y_mid = int((842 - 615) * 2.5)
+                    cv2.line(img, (x_m, y_mid), (x_r, y_mid), black, 3)
+                    for xx in (x_l, x_m, x_r):
+                        cv2.line(img, (xx, ys[0]), (xx, ys[-1]), black, 3)
+                    # Floating 抹消下線 under 株式会社旧サンプル (must NOT split rows!)
+                    y_ul = int((842 - 640) * 2.5)
+                    cv2.line(img, (int(196 * 2.5), y_ul), (int(330 * 2.5), y_ul), black, 2)
+                    # Dashed pseudo-separator `ーーーーーーーー` inside 役員 cell (must NOT hallucinate!)
+                    y_dash = int((842 - 448) * 2.5)
+                    for dx in range(int(198 * 2.5), int(420 * 2.5), 24):
+                        cv2.rectangle(img, (dx, y_dash), (dx + 16, y_dash + 3), black, -1)
+                else:
+                    ys = [int((842 - py) * 2.5) for py in (735, 645, 515)]
+                    for yy in ys:
+                        cv2.line(img, (x_l, yy), (x_r, yy), black, 3)
+                    for xx in (x_l, x_m, x_r):
+                        cv2.line(img, (xx, ys[0]), (xx, ys[-1]), black, 3)
+                    # Add QR code at bottom-left above footer
+                    mod = 6
+                    qx, qy = 140, ih - 360
+                    for fx, fy in ((qx, qy), (qx + 14 * mod, qy), (qx, qy + 14 * mod)):
+                        cv2.rectangle(img, (fx, fy), (fx + 7 * mod - 1, fy + 7 * mod - 1), black, -1)
+                        cv2.rectangle(img, (fx + mod, fy + mod), (fx + 6 * mod - 1, fy + 6 * mod - 1), (255, 255, 255), -1)
+                        cv2.rectangle(img, (fx + 2 * mod, fy + 2 * mod), (fx + 5 * mod - 1, fy + 5 * mod - 1), black, -1)
+                    for mr in range(21):
+                        for mc in range(21):
+                            if (mr < 8 and mc < 8) or (mr < 8 and mc >= 13) or (mr >= 13 and mc < 8):
+                                continue
+                            if (mr * 7 + mc * 13) % 2 == 0:
+                                cv2.rectangle(img, (qx + mc * mod, qy + mr * mod), (qx + (mc + 1) * mod - 1, qy + (mr + 1) * mod - 1), black, -1)
+                    # Add crimson official seal overlapping the end of `東京法務局 登記官 鈴木一郎`
+                    sy0 = int((842 - 228) * 2.5)
+                    sx0 = int(195 * 2.5)
+                    crimson = (178, 32, 30)
+                    seal_mask = np.zeros((ih, iw), dtype=np.uint8)
+                    cv2.rectangle(seal_mask, (sx0, sy0), (sx0 + 115, sy0 + 115), 255, 5)
+                    for lx in range(sx0 + 18, sx0 + 104, 18):
+                        cv2.line(seal_mask, (lx, sy0 + 14), (lx, sy0 + 100), 255, 3)
+                    # Stamp ink sits over white paper without erasing black text pixels
+                    stamp_on_white = (seal_mask > 0) & (img[:, :, 0] > 140)
+                    img[stamp_on_white] = crimson
+
+                # Apply realistic 2.0-degree clockwise scan skew!
+                rot_m = cv2.getRotationMatrix2D((iw * 0.5, ih * 0.5), -2.0, 1.0)
+                img = cv2.warpAffine(
+                    img,
+                    rot_m,
+                    (iw, ih),
+                    flags=cv2.INTER_CUBIC,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=(255, 255, 255),
+                )
+                return img
+
+            # Assemble the 2 scanned raster pages into a scanned PDF (zero embedded text)
+            p1_png = root / "scan_p1.png"
+            p2_png = root / "scan_p2.png"
+            Image.fromarray(_make_registry_page(1)).save(str(p1_png))
+            Image.fromarray(_make_registry_page(2)).save(str(p2_png))
+
+            scan_pdf = root / "registry_all_in_one.pdf"
+            c_pdf = canvas.Canvas(str(scan_pdf), pagesize=(595, 842))
+            c_pdf.drawImage(ImageReader(str(p1_png)), 0, 0, width=595, height=842)
+            c_pdf.showPage()
+            c_pdf.drawImage(ImageReader(str(p2_png)), 0, 0, width=595, height=842)
+            c_pdf.showPage()
+            c_pdf.save()
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                prep = svc.prepare_input_file(str(scan_pdf))
+                # Auto-analyzer must detect watermark on the scanned registry PDF
+                self.assertTrue(prep["document_analysis"]["watermark_detected"])
+
+                res = svc.run_ocr(
+                    output_dir=str(out_dir),
+                    config_override={
+                        "pdf_input_mode": "smart",
+                        "pdf_resolution": 200,
+                        "remove_watermark": True,
+                        "exclude_qr_and_stamps": True,
+                        "auto_deskew": True,
+                        "table_structure": True,
+                        "strip_headers_footers": True,
+                        "txt": True,
+                        "markdown": True,
+                        "docx": True,
+                        "json": False,
+                        "xml": False,
+                        "tei": False,
+                        "pdf": False,
+                        "visualize": False,
+                    },
+                    auto_load_models=True,
+                )
+                self.assertEqual(res["completed"], 2)
+                self.assertEqual(res["pdf_summary"]["full_ocr"], 2)
+
+                eff = Path(res["effective_output_dir"])
+                md = (eff / "registry_all_in_one.md").read_text(encoding="utf-8")
+                txt = (eff / "registry_all_in_one.txt").read_text(encoding="utf-8")
+                docx_path = eff / "registry_all_in_one.docx"
+                self.assertTrue(docx_path.is_file())
+
+                # Key content accuracy checks across both pages
+                self.assertIn("履歴事項全部証明書", md)
+                self.assertIn("0100-01-123456", md)
+                self.assertIn("商号", md)
+                self.assertIn("株式会社新サンプル", md)
+                self.assertIn("佐藤花子", md)
+                self.assertIn("1000万円", md)
+                self.assertIn("東京法務局", md)
+                # Repeating footer extracted into Markdown frontmatter & Word native footer
+                self.assertIn("footer:", md)
+                self.assertIn("整理番号", md)
+                # No separator hallucination
+                self.assertNotIn("TO TO", txt)
+
+                with zipfile.ZipFile(docx_path, "r") as zf:
+                    doc_xml = zf.read("word/document.xml").decode("utf-8")
+                    footer_xml = (
+                        zf.read("word/footer1.xml").decode("utf-8")
+                        if "word/footer1.xml" in zf.namelist()
+                        else ""
+                    )
+                # Deskew + ruled-table grid must produce native Word rowspan (<w:vMerge>)
+                self.assertIn('<w:vMerge w:val="restart"/>', doc_xml)
+                self.assertIn("株式会社新サンプル", doc_xml)
+                self.assertIn("整理番号", footer_xml)
+                self.assertIn("下線のあるものは抹消事項であることを示す", footer_xml)
+
+                # Part 2: EXIF-rotated (Orientation=6) Japanese JPEG must read cleanly via real ONNX!
+                inv_pdf = root / "exif_inv.pdf"
+                ci = canvas.Canvas(str(inv_pdf), pagesize=(420, 220))
+                ci.setFont("HeiseiKakuGo-W5", 18)
+                ci.drawString(50, 140, "御請求書")
+                ci.setFont("HeiseiKakuGo-W5", 13)
+                ci.drawString(50, 90, "株式会社テスト商事 御中")
+                ci.showPage()
+                ci.save()
+
+                idoc = pdfium.PdfDocument(inv_pdf.read_bytes())
+                try:
+                    ipg = idoc[0]
+                    try:
+                        inv_pil = ipg.render(scale=2.5).to_pil().convert("RGB")
+                    finally:
+                        ipg.close()
+                finally:
+                    idoc.close()
+
+                rot_inv = inv_pil.rotate(90, expand=True)
+                inv_exif = rot_inv.getexif()
+                inv_exif[274] = 6
+                inv_jpg = root / "rotated_invoice.jpg"
+                rot_inv.save(str(inv_jpg), format="JPEG", exif=inv_exif.tobytes())
+
+                svc.prepare_input_file(str(inv_jpg))
+                res_exif = svc.run_ocr(
+                    output_dir=str(root / "out_exif"),
+                    config_override={
+                        "txt": True,
+                        "markdown": False,
+                        "docx": False,
+                        "json": False,
+                        "xml": False,
+                        "tei": False,
+                        "pdf": False,
+                        "visualize": False,
+                    },
+                    auto_load_models=True,
+                )
+                exif_txt = res_exif["results"][0]["plain_text"]
+                self.assertIn("御請求書", exif_txt)
+                self.assertIn("株式会社テスト商事", exif_txt)
             finally:
                 svc.cleanup()
 

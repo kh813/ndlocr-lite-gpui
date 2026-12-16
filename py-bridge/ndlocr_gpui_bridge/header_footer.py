@@ -223,7 +223,7 @@ def extract_headers_footers(
 
             role: Optional[str] = None
             if ltype == "柱":
-                role = "header"
+                role = "footer" if y_ratio >= 0.5 else "header"
             elif ltype == "ノンブル":
                 role = "page_number"
             elif (y_ratio <= _TOP_MARGIN_RATIO or y_ratio >= _BOTTOM_MARGIN_RATIO) and is_page_number_text(txt):

@@ -4416,16 +4416,28 @@ impl Render for AppView {
                             ))
                             .child(Self::button(
                                 "quick-toggle-watermark",
-                                if is_ja {
-                                    if remove_wm {
-                                        "透かし除去: ON"
+                                {
+                                    let wm_rec = has_input
+                                        && self
+                                            .document_analysis
+                                            .as_ref()
+                                            .map(|a| a.watermark_detected)
+                                            .unwrap_or(false);
+                                    if is_ja {
+                                        if remove_wm {
+                                            "透かし除去: ON"
+                                        } else if wm_rec {
+                                            "透かし除去: OFF (推奨)"
+                                        } else {
+                                            "透かし除去: OFF"
+                                        }
+                                    } else if remove_wm {
+                                        "Watermark: ON"
+                                    } else if wm_rec {
+                                        "Watermark: OFF (Rec)"
                                     } else {
-                                        "透かし除去: OFF"
+                                        "Watermark: OFF"
                                     }
-                                } else if remove_wm {
-                                    "Watermark: ON"
-                                } else {
-                                    "Watermark: OFF"
                                 },
                                 quick_enabled,
                                 remove_wm,

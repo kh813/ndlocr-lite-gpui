@@ -102,6 +102,10 @@ _EXTRA_TRANSLATIONS = {
         "ja": "QRコード・印鑑を文字起こし対象から除外する（推奨）",
         "en": "Exclude QR codes and stamps from OCR (recommended)",
     },
+    "auto_deskew_label": {
+        "ja": "スキャン画像の傾きを自動補正する（斜めスキャン・罫線表向け・推奨）",
+        "en": "Auto-deskew slightly tilted scans (improves ruled tables & OCR, recommended)",
+    },
     "writing_direction_label": {
         "ja": "文書の書字方向（縦書き／横書き）",
         "en": "Document writing direction",
@@ -216,6 +220,11 @@ def build_settings_schema(
             "key": "exclude_qr_and_stamps",
             "type": "bool",
             "label": t["exclude_qr_and_stamps_label"],
+        },
+        {
+            "key": "auto_deskew",
+            "type": "bool",
+            "label": t["auto_deskew_label"],
         },
         {
             "key": "text_daisy",

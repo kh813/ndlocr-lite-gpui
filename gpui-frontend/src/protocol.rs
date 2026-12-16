@@ -133,6 +133,10 @@ pub struct DocumentAnalysis {
     #[serde(default)]
     pub recommended_pdf_mode: String,
     #[serde(default)]
+    pub watermark_detected: bool,
+    #[serde(default)]
+    pub watermark_pages: usize,
+    #[serde(default)]
     pub pdf_strategy_counts: PdfSummary,
     #[serde(default)]
     pub summary_ja: String,
@@ -297,5 +301,31 @@ mod tests {
         );
         assert_eq!(parsed.settings_schema.sections.len(), 1);
         assert_eq!(parsed.settings_schema.sections[0].fields.len(), 2);
+    }
+
+    #[test]
+    fn document_analysis_deserializes_watermark_flags_with_defaults() {
+        let with_wm = serde_json::json!({
+            "total_pages": 2,
+            "scanned_pages": 2,
+            "detected_direction": "horizontal",
+            "watermark_detected": true,
+            "watermark_pages": 2,
+            "summary_ja": "自動判別: 横書き / 透かし検出（透かし除去推奨）"
+        });
+        let parsed: DocumentAnalysis =
+            serde_json::from_value(with_wm).expect("DocumentAnalysis with watermark fields");
+        assert!(parsed.watermark_detected);
+        assert_eq!(parsed.watermark_pages, 2);
+
+        let legacy = serde_json::json!({
+            "total_pages": 1,
+            "scanned_pages": 1,
+            "detected_direction": "vertical"
+        });
+        let parsed_legacy: DocumentAnalysis =
+            serde_json::from_value(legacy).expect("legacy DocumentAnalysis without watermark");
+        assert!(!parsed_legacy.watermark_detected);
+        assert_eq!(parsed_legacy.watermark_pages, 0);
     }
 }

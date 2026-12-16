@@ -141,6 +141,48 @@ def _detect_qr_boxes(gray: np.ndarray) -> List[Tuple[int, int, int, int]]:
 
     boxes: List[Tuple[int, int, int, int]] = []
 
+    def _is_plausible_qr_roi(bx0: int, by0: int, bx1: int, by1: int) -> bool:
+        """Verify a candidate QR box actually has dense 2D QR module structure and 3 corner
+        finder patterns, rejecting OpenCV `QRCodeDetector.detect()` false positives on kanji."""
+        roi = gray[by0:by1, bx0:bx1]
+        rh, rw = roi.shape[:2]
+        if rh < 24 or rw < 24:
+            return False
+        bg = float(np.percentile(roi, 90))
+        if bg < 80.0:
+            return False
+        thr = min(bg - 26.0, 200.0)
+        dark = roi < thr
+        overall = float(dark.mean())
+        if not (0.24 <= overall <= 0.80):
+            return False
+        # Every quadrant of a real QR code carries dense modules (unlike sparse text lines)
+        mh, mw = rh // 2, rw // 2
+        quads = (
+            dark[:mh, :mw],
+            dark[:mh, mw:],
+            dark[mh:, :mw],
+            dark[mh:, mw:],
+        )
+        if min(float(q.mean()) for q in quads) < 0.16:
+            return False
+        # At least 3 of the 4 outer corners (32% x 32%) must have strong finder-pattern density
+        ch, cw = max(6, int(round(rh * 0.32))), max(6, int(round(rw * 0.32)))
+        corners = (
+            dark[:ch, :cw],
+            dark[:ch, rw - cw :],
+            dark[rh - ch :, :cw],
+            dark[rh - ch :, rw - cw :],
+        )
+        dense_corners = sum(1 for c in corners if float(c.mean()) >= 0.28)
+        if dense_corners < 3:
+            return False
+        # Must exhibit frequent dark/light transitions along BOTH axes
+        d_i8 = dark.astype(np.int8)
+        h_trans = float(np.mean(np.abs(np.diff(d_i8, axis=1))))
+        v_trans = float(np.mean(np.abs(np.diff(d_i8, axis=0))))
+        return min(h_trans, v_trans) >= 0.04
+
     def _add_poly_box(pts: np.ndarray) -> None:
         xs = pts[:, 0]
         ys = pts[:, 1]
@@ -151,13 +193,17 @@ def _detect_qr_boxes(gray: np.ndarray) -> List[Tuple[int, int, int, int]]:
             return
         if not (0.60 <= (bw / max(bh, 1.0)) <= 1.67):
             return
+        ix0, iy0 = max(0, int(math.floor(bx0))), max(0, int(math.floor(by0)))
+        ix1, iy1 = min(w, int(math.ceil(bx1))), min(h, int(math.ceil(by1)))
+        if not _is_plausible_qr_roi(ix0, iy0, ix1, iy1):
+            return
         pad = max(6, int(round(max(bw, bh) * 0.08)))
         boxes.append(
             (
-                max(0, int(math.floor(bx0)) - pad),
-                max(0, int(math.floor(by0)) - pad),
-                min(w, int(math.ceil(bx1)) + pad),
-                min(h, int(math.ceil(by1)) + pad),
+                max(0, ix0 - pad),
+                max(0, iy0 - pad),
+                min(w, ix1 + pad),
+                min(h, iy1 + pad),
             )
         )
 
@@ -493,17 +539,396 @@ def mask_qr_and_stamps(
     )
 
 
+def _weighted_median(values: Sequence[float], weights: Sequence[float]) -> float:
+    pairs = sorted(zip(values, weights), key=lambda p: p[0])
+    total = sum(w for _, w in pairs)
+    if total <= 0.0:
+        return 0.0
+    acc = 0.0
+    half = total * 0.5
+    for val, w in pairs:
+        acc += w
+        if acc >= half:
+            return float(val)
+    return float(pairs[-1][0])
+
+
+def estimate_scan_skew_angle(
+    img_rgb: np.ndarray,
+    *,
+    min_angle_deg: float = 0.35,
+    max_angle_deg: float = 8.0,
+) -> float:
+    """Estimate fine clockwise scan skew angle in degrees (`+` means image is tilted CW,
+    so rotating by `-angle` in OpenCV CCW / `+angle` in `getRotationMatrix2D` straightens it).
+
+    Returns `0.0` for already-straight pages (`|angle| < min_angle_deg`), blank pages,
+    or ambiguous images so clean scans are never degraded.
+    """
+    if img_rgb is None or img_rgb.ndim < 2:
+        return 0.0
+
+    import cv2
+
+    if img_rgb.ndim == 3:
+        gray = cv2.cvtColor(img_rgb[:, :, :3], cv2.COLOR_RGB2GRAY)
+    else:
+        gray = img_rgb
+    h, w = gray.shape[:2]
+    if h < 120 or w < 120:
+        return 0.0
+
+    # Downsample large pages for fast, deterministic skew detection (~15ms)
+    scale = min(1.0, 1400.0 / float(max(h, w)))
+    if scale < 0.99:
+        work = cv2.resize(
+            gray,
+            (max(64, int(round(w * scale))), max(64, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        work = gray
+    wh, ww = work.shape[:2]
+
+    # Trim 4% border to exclude dark scanner edges
+    mx, my = max(4, int(ww * 0.04)), max(4, int(wh * 0.04))
+    roi = work[my : wh - my, mx : ww - mx]
+    rh, rw = roi.shape[:2]
+    if rh < 80 or rw < 80:
+        return 0.0
+
+    bg = float(np.percentile(roi, 90))
+    if bg < 80.0:
+        return 0.0
+    thresh = min(bg - 28.0, 210.0)
+    if bg >= 220.0:
+        thresh = max(thresh, 175.0)
+    ink = (roi < thresh).astype(np.uint8) * 255
+    if int(np.count_nonzero(ink)) < 200:
+        return 0.0
+
+    # Signal A: Long straight lines (table rules, form borders, underlined headings)
+    edges = cv2.Canny(roi, 60, 160, apertureSize=3)
+    min_line_len = max(80, int(round(min(rw, rh) * 0.14)))
+    lines = cv2.HoughLinesP(
+        edges,
+        rho=1,
+        theta=math.pi / 720.0,  # 0.25 deg resolution
+        threshold=60,
+        minLineLength=min_line_len,
+        maxLineGap=max(6, int(round(min(rw, rh) * 0.012))),
+    )
+    if lines is not None and len(lines) >= 4:
+        angles: List[float] = []
+        weights: List[float] = []
+        for seg in lines[:, 0, :]:
+            x1, y1, x2, y2 = float(seg[0]), float(seg[1]), float(seg[2]), float(seg[3])
+            dx = x2 - x1
+            dy = y2 - y1
+            length = math.hypot(dx, dy)
+            if length < min_line_len:
+                continue
+            deg = math.degrees(math.atan2(dy, dx))
+            # Fold to [-90, 90)
+            while deg >= 90.0:
+                deg -= 180.0
+            while deg < -90.0:
+                deg += 180.0
+            # Map near-horizontal or near-vertical lines into [-max_angle, +max_angle]
+            if abs(deg) <= max_angle_deg + 0.5:
+                angles.append(deg)
+                weights.append(length)
+            elif abs(abs(deg) - 90.0) <= max_angle_deg + 0.5:
+                v_deg = deg - 90.0 if deg > 0 else deg + 90.0
+                angles.append(v_deg)
+                weights.append(length)
+
+        if len(angles) >= 4:
+            med = _weighted_median(angles, weights)
+            inliers = [
+                (a, wt) for a, wt in zip(angles, weights) if abs(a - med) <= 1.2
+            ]
+            if len(inliers) >= 4 and (sum(wt for _, wt in inliers) / max(sum(weights), 1.0)) >= 0.55:
+                refined = _weighted_median(
+                    [a for a, _ in inliers], [wt for _, wt in inliers]
+                )
+                if min_angle_deg <= abs(refined) <= max_angle_deg:
+                    return round(refined, 3)
+                if abs(refined) < min_angle_deg:
+                    return 0.0
+
+    # Signal B: Projection-profile variance sweep (handles plain-text scans without rules)
+    p_scale = min(1.0, 480.0 / float(max(rh, rw)))
+    small = cv2.resize(
+        ink,
+        (max(48, int(round(rw * p_scale))), max(48, int(round(rh * p_scale)))),
+        interpolation=cv2.INTER_AREA,
+    )
+    sh, sw = small.shape[:2]
+    center = (sw * 0.5, sh * 0.5)
+
+    def _proj_score(deg: float) -> float:
+        if abs(deg) < 1e-4:
+            rot = small
+        else:
+            mat = cv2.getRotationMatrix2D(center, deg, 1.0)
+            rot = cv2.warpAffine(
+                small, mat, (sw, sh), flags=cv2.INTER_LINEAR, borderValue=0
+            )
+        arr = rot.astype(np.float32) * (1.0 / 255.0)
+        return max(float(np.var(arr.mean(axis=1))), float(np.var(arr.mean(axis=0))))
+
+    base_score = _proj_score(0.0)
+    if base_score <= 1e-6:
+        return 0.0
+
+    best_deg = 0.0
+    best_score = base_score
+    # Coarse search: -8.0 .. +8.0 deg step 0.5
+    steps = int(round(max_angle_deg * 2))
+    for k in range(-steps, steps + 1):
+        deg = k * 0.5
+        sc = _proj_score(deg)
+        if sc > best_score:
+            best_score = sc
+            best_deg = deg
+
+    if best_score < base_score * 1.08 or abs(best_deg) < min_angle_deg * 0.5:
+        return 0.0
+
+    # Fine search: best_deg - 0.5 .. +0.5 step 0.1
+    coarse_best = best_deg
+    for dk in range(-5, 6):
+        deg = coarse_best + dk * 0.1
+        if abs(deg) > max_angle_deg:
+            continue
+        sc = _proj_score(deg)
+        if sc > best_score:
+            best_score = sc
+            best_deg = deg
+
+    if best_score >= base_score * 1.10 and min_angle_deg <= abs(best_deg) <= max_angle_deg:
+        return round(best_deg, 3)
+    return 0.0
+
+
+def deskew_scan_image(
+    img_rgb: np.ndarray,
+    *,
+    min_angle_deg: float = 0.35,
+    max_angle_deg: float = 8.0,
+) -> Tuple[np.ndarray, float]:
+    """Automatically straighten slightly skewed scans (`0.35° <= |angle| <= 8.0°`).
+
+    Returns `(deskewed_img, applied_angle_deg)`. Straight images are returned untouched
+    with `applied_angle_deg == 0.0`.
+    """
+    if img_rgb is None or img_rgb.ndim < 2:
+        return (img_rgb, 0.0)
+
+    angle = estimate_scan_skew_angle(
+        img_rgb, min_angle_deg=min_angle_deg, max_angle_deg=max_angle_deg
+    )
+    if abs(angle) < min_angle_deg:
+        return (img_rgb, 0.0)
+
+    import cv2
+
+    h, w = img_rgb.shape[:2]
+    center = (w * 0.5, h * 0.5)
+    # In image coords (+Y down), clockwise tilt `dy/dx > 0` gives positive `angle`.
+    # OpenCV `getRotationMatrix2D(center, +angle, 1.0)` rotates counter-clockwise by `angle`,
+    # which directly removes clockwise tilt!
+    mat = cv2.getRotationMatrix2D(center, angle, 1.0)
+    if img_rgb.ndim == 3:
+        bg_vals = tuple(int(v) for v in np.percentile(img_rgb[:, :, :3], 90, axis=(0, 1)))
+    else:
+        bg_vals = (int(np.percentile(img_rgb, 90)),)
+    rotated = cv2.warpAffine(
+        img_rgb,
+        mat,
+        (w, h),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=bg_vals,
+    )
+    return (rotated, angle)
+
+
+def prepare_upscaled_for_ocr(
+    img_rgb: np.ndarray,
+    *,
+    max_dim_cap: int = 2800,
+) -> Tuple[np.ndarray, float]:
+    """Upscale low-resolution screenshots / small crops so DEIMv2 and PARSeq receive
+    crisp ~28-36px tall characters, returning `(ocr_img, scale_factor)`.
+
+    High-resolution pages (`max(h, w) > 1800` or glyphs already >= 18px tall) are returned
+    untouched with `scale_factor == 1.0`.
+    """
+    if img_rgb is None or img_rgb.ndim < 2:
+        return (img_rgb, 1.0)
+    h, w = img_rgb.shape[:2]
+    max_dim = max(h, w)
+    min_dim = min(h, w)
+    if min_dim < 20 or max_dim > 1800:
+        return (img_rgb, 1.0)
+
+    import cv2
+
+    gray = cv2.cvtColor(img_rgb[:, :, :3], cv2.COLOR_RGB2GRAY) if img_rgb.ndim == 3 else img_rgb
+    bg = float(np.percentile(gray, 90))
+    if bg < 60.0:
+        return (img_rgb, 1.0)
+    thresh = min(bg - 26.0, 210.0)
+    if bg >= 220.0:
+        thresh = max(thresh, 175.0)
+    ink = (gray < thresh).astype(np.uint8)
+    n_lbl, _labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    glyph_heights: List[float] = []
+    for idx in range(1, n_lbl):
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        bw = int(stats[idx, cv2.CC_STAT_WIDTH])
+        bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        if area < 6 or bh < 5 or bh > int(h * 0.45) or bw > int(w * 0.45):
+            continue
+        if bw > bh * 6:
+            continue  # skip thin horizontal rules
+        glyph_heights.append(float(bh))
+
+    if len(glyph_heights) >= 1:
+        med_gh = float(np.median(glyph_heights))
+        if med_gh >= 18.0:
+            return (img_rgb, 1.0)
+        desired_scale = 28.0 / max(med_gh, 10.0)
+    else:
+        # No clear components detected: only upscale genuinely tiny crops
+        if max_dim >= 400:
+            return (img_rgb, 1.0)
+        desired_scale = 2.0
+
+    scale = min(2.0, max(1.5, desired_scale))
+    if max_dim * scale > max_dim_cap:
+        scale = float(max_dim_cap) / float(max_dim)
+    if scale < 1.25:
+        return (img_rgb, 1.0)
+
+    new_w = max(w + 1, int(round(w * scale)))
+    new_h = max(h + 1, int(round(h * scale)))
+    actual_scale = float(new_w) / float(w)
+    up = cv2.resize(img_rgb, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+    # Very gentle unsharp mask to preserve crisp kanji stroke edges without ringing
+    blurred = cv2.GaussianBlur(up, (0, 0), sigmaX=1.0)
+    sharpened = cv2.addWeighted(up, 1.22, blurred, -0.22, 0)
+    return (sharpened, actual_scale)
+
+
+def scale_page_result_coordinates(
+    page_result: Dict[str, Any],
+    *,
+    orig_w: int,
+    orig_h: int,
+    scale: float,
+) -> Dict[str, Any]:
+    """Scale OCR coordinates (`page_xml`, `json_lines`, `text_layer_lines`, `img_width/height`)
+    back from an upscaled OCR image to the exact original `(orig_w, orig_h)` pixel dimensions."""
+    if scale <= 1.01:
+        return page_result
+
+    inv = 1.0 / float(scale)
+    updated = dict(page_result)
+    updated["img_width"] = int(orig_w)
+    updated["img_height"] = int(orig_h)
+
+    def _sx(v: float) -> int:
+        return max(0, min(orig_w, int(round(v * inv))))
+
+    def _sy(v: float) -> int:
+        return max(0, min(orig_h, int(round(v * inv))))
+
+    page_xml = str(updated.get("page_xml") or "")
+    if page_xml:
+        try:
+            page_elem = ET.fromstring(page_xml)
+            page_elem.set("WIDTH", str(int(orig_w)))
+            page_elem.set("HEIGHT", str(int(orig_h)))
+            for el in page_elem.iter():
+                if el is page_elem:
+                    continue
+                if "X" in el.attrib and "WIDTH" in el.attrib:
+                    try:
+                        x0 = _sx(float(el.get("X") or 0))
+                        x1 = _sx(float(el.get("X") or 0) + float(el.get("WIDTH") or 0))
+                        el.set("X", str(x0))
+                        el.set("WIDTH", str(max(1, x1 - x0)))
+                    except ValueError:
+                        pass
+                if "Y" in el.attrib and "HEIGHT" in el.attrib:
+                    try:
+                        y0 = _sy(float(el.get("Y") or 0))
+                        y1 = _sy(float(el.get("Y") or 0) + float(el.get("HEIGHT") or 0))
+                        el.set("Y", str(y0))
+                        el.set("HEIGHT", str(max(1, y1 - y0)))
+                    except ValueError:
+                        pass
+            updated["page_xml"] = ET.tostring(page_elem, encoding="unicode")
+        except ET.ParseError:
+            pass
+
+    new_json_lines: List[Dict[str, Any]] = []
+    for item in updated.get("json_lines") or []:
+        row = dict(item)
+        bbox = row.get("boundingBox")
+        if isinstance(bbox, list):
+            row["boundingBox"] = [
+                [_sx(float(pt[0])), _sy(float(pt[1]))]
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2
+                else pt
+                for pt in bbox
+            ]
+        new_json_lines.append(row)
+    updated["json_lines"] = new_json_lines
+
+    new_text_layer: List[Dict[str, Any]] = []
+    for item in updated.get("text_layer_lines") or []:
+        row = dict(item)
+        if "x" in row:
+            x0 = _sx(float(row["x"]))
+            w_key = "width" if "width" in row else ("w" if "w" in row else None)
+            if w_key is not None:
+                x1 = _sx(float(row["x"]) + float(row[w_key]))
+                row["width"] = max(1, x1 - x0)
+                if w_key != "width":
+                    row.pop(w_key, None)
+            row["x"] = x0
+        if "y" in row:
+            y0 = _sy(float(row["y"]))
+            h_key = "height" if "height" in row else ("h" if "h" in row else None)
+            if h_key is not None:
+                y1 = _sy(float(row["y"]) + float(row[h_key]))
+                row["height"] = max(1, y1 - y0)
+                if h_key != "height":
+                    row.pop(h_key, None)
+            row["y"] = y0
+        new_text_layer.append(row)
+    updated["text_layer_lines"] = new_text_layer
+    return updated
+
+
 def preprocess_scan_image(
     img_rgb: np.ndarray,
     *,
     remove_watermark: bool = False,
     exclude_qr_and_stamps: bool = True,
+    auto_deskew: bool = True,
 ) -> np.ndarray:
     """Run pre-OCR scan cleaning in optimal order:
     1. Mask QR codes & red/vermilion/grayscale stamps while RGB color is intact.
     2. Optionally remove security watermarks / background patterns.
     3. Re-check QR & monochrome stamps on the watermark-cleaned image so QR codes or seals
        previously obscured by pale green security patterns are also reliably masked.
+    4. Automatically deskew slightly tilted scans (`0.35° <= |angle| <= 8.0°`) so table
+       grid rules and DEIMv2 line boxes stay cleanly aligned.
     """
     if img_rgb is None or img_rgb.ndim < 2:
         return img_rgb
@@ -514,6 +939,8 @@ def preprocess_scan_image(
         out = clean_scan_watermark(out)
         if exclude_qr_and_stamps:
             out, _ = mask_qr_and_stamps(out)
+    if auto_deskew:
+        out, _ = deskew_scan_image(out)
     return out
 
 
@@ -843,11 +1270,10 @@ def _compact_wide_tracked_cjk_crop(
 
     if len(glyphs) == 2:
         # Conservative 2-character CJK label check (e.g. `商　号`, `本　店`, `合　計`):
-        # both glyphs must be near-square CJK characters and the gap must be clearly wide
-        # yet below the multi-column split threshold.
-        if not all(0.72 * ink_h <= gw <= 1.42 * ink_h for gw in g_widths):
+        # both glyphs must be near-square CJK characters and the gap must be clearly wide.
+        if not all(0.68 * ink_h <= gw <= 1.45 * ink_h for gw in g_widths):
             return None
-        if not (max(ink_h * 0.52, 9.0) <= gaps[0] < max(ink_h * 1.80, 26.0)):
+        if not (max(ink_h * 0.50, 9.0) <= gaps[0] <= max(ink_h * 3.20, 48.0)):
             return None
     else:
         # 3+ glyphs: ensure clusters are single-character CJK-sized (Latin words are 2..6x ink_h)
@@ -965,6 +1391,15 @@ def _prepare_wide_spaced_line_crops(
                 est_chars = float(compacted.shape[1]) / max(ink_h * 0.85, 1.0)
                 return [(compacted, est_chars)]
 
+    # Case A2: 2-character wide-spaced CJK label (e.g. `商　　号`, `本　　店`, `目　　的`)
+    # must be checked BEFORE multi-column splitting because registry left-column headers
+    # frequently place 2 kanji 2.0..3.0 * ink_h apart.
+    if len(all_glyphs) == 2:
+        compacted_2 = _compact_wide_tracked_cjk_crop(crop_rgb, body_ink, ink_h)
+        if compacted_2 is not None:
+            est_chars = float(compacted_2.shape[1]) / max(ink_h * 0.85, 1.0)
+            return [(compacted_2, est_chars)]
+
     # Case B: Split on wide multi-column gaps (e.g. registry footer:
     # `整理番号 今12345       *下線のあるものは抹消事項であることを示す          1/3`)
     split_gap = max(26, int(round(ink_h * 1.80)))
@@ -1004,6 +1439,114 @@ def _prepare_wide_spaced_line_crops(
     return None
 
 
+def _split_ultra_long_line_crops(
+    crop_rgb: np.ndarray,
+    crop_gray: np.ndarray,
+    *,
+    orig_text_len: int = 0,
+    max_chunk_chars: float = 62.0,
+) -> Optional[List[Tuple[np.ndarray, float, str]]]:
+    """Split an ultra-long single horizontal line (> ~82 estimated chars or >= 88 recognized chars)
+    into clean chunks at inter-glyph whitespace near target cut points so PARSeq `recognizer100`
+    never silently truncates the end of the line.
+
+    Returns `(sub_crop_rgb, est_chars, join_sep_before)` where `join_sep_before` is `""` for
+    tight Japanese intra-line cuts and `" "` when cutting across a word-sized space.
+    """
+    ch, cw = crop_gray.shape[:2]
+    if cw < 240 or ch < 10 or cw < ch * 4.0:
+        return None
+
+    bg = float(np.percentile(crop_gray, 90))
+    if bg < 80.0:
+        return None
+    thresh = min(bg - 26.0, 210.0)
+    if bg >= 220.0:
+        thresh = max(thresh, 175.0)
+    ink = crop_gray < thresh
+    row_cov = ink.mean(axis=1)
+    y_top = 0
+    while y_top < min(3, ch // 4) and row_cov[y_top] >= 0.80:
+        y_top += 1
+    y_bot = ch
+    while y_bot > max(ch - 3, (ch * 3) // 4) and row_cov[y_bot - 1] >= 0.80:
+        y_bot -= 1
+    if (y_bot - y_top) < 8:
+        return None
+
+    body_ink = ink[y_top:y_bot, :]
+    row_counts = body_ink.sum(axis=1)
+    active_rows = np.where(row_counts >= 2)[0]
+    if active_rows.size < 6:
+        return None
+    ink_h = float(min(int(active_rows[-1] - active_rows[0] + 1), ch))
+    if ink_h < 8.0:
+        return None
+
+    est_total_chars = float(cw) / max(ink_h * 0.85, 1.0)
+    if est_total_chars < 82.0 and orig_text_len < 88:
+        return None
+
+    runs = _extract_x_runs(body_ink.any(axis=0))
+    if len(runs) < 6:
+        return None
+
+    n_chunks = max(2, int(math.ceil(max(est_total_chars, float(orig_text_len)) / max_chunk_chars)))
+    # Choose cut gaps closest to ideal evenly spaced X coordinates
+    cuts: List[Tuple[int, int]] = []  # (cut_x, gap_width)
+    x_start = runs[0][0]
+    x_end = runs[-1][1]
+    span = max(1, x_end - x_start)
+
+    for ci in range(1, n_chunks):
+        target_x = x_start + span * (ci / float(n_chunks))
+        window = span * (0.20 / float(n_chunks)) + ink_h * 2.5
+        best_candidate: Optional[Tuple[float, int, int]] = None
+        for r_idx in range(len(runs) - 1):
+            g_left = runs[r_idx][1] + 1
+            g_right = runs[r_idx + 1][0] - 1
+            gap_w = g_right - g_left + 1
+            if gap_w < 1:
+                continue
+            mid_x = (g_left + g_right) * 0.5
+            dist = abs(mid_x - target_x)
+            if dist > window:
+                continue
+            # Prefer wider clean gaps close to target_x
+            score = gap_w * 2.5 - (dist / max(ink_h, 1.0)) * 0.8
+            if best_candidate is None or score > best_candidate[0]:
+                best_candidate = (score, int(round(mid_x)), gap_w)
+        if best_candidate is not None:
+            cut_x, gap_w = best_candidate[1], best_candidate[2]
+            if not cuts or cut_x > cuts[-1][0] + int(ink_h * 3):
+                cuts.append((cut_x, gap_w))
+
+    if not cuts:
+        return None
+
+    pad = max(3, int(round(ink_h * 0.16)))
+    bounds: List[Tuple[int, int, str]] = []
+    prev_x = 0
+    for idx, (cut_x, gap_w) in enumerate(cuts):
+        sep = "" if idx == 0 else (" " if cuts[idx - 1][1] >= max(5, int(round(ink_h * 0.34))) else "")
+        bounds.append((prev_x, cut_x, sep))
+        prev_x = cut_x
+    last_sep = " " if cuts[-1][1] >= max(5, int(round(ink_h * 0.34))) else ""
+    bounds.append((prev_x, cw, last_sep))
+
+    out_chunks: List[Tuple[np.ndarray, float, str]] = []
+    for bx0, bx1, sep in bounds:
+        cx0 = max(0, bx0 - (pad if bx0 > 0 else 0))
+        cx1 = min(cw, bx1 + (pad if bx1 < cw else 0))
+        if (cx1 - cx0) < int(ink_h * 1.5):
+            continue
+        sub = np.ascontiguousarray(crop_rgb[:, cx0:cx1])
+        est_c = float(sub.shape[1]) / max(ink_h * 0.85, 1.0)
+        out_chunks.append((sub, est_c, sep))
+
+    return out_chunks if len(out_chunks) >= 2 else None
+
+
 def re_recognize_wide_spaced_lines(
     page_result: Dict[str, Any],
     img_rgb: Optional[np.ndarray],
@@ -1014,9 +1557,10 @@ def re_recognize_wide_spaced_lines(
     text_transform: Optional[Any] = None,
     markdown_builder: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Re-recognize horizontal OCR lines that suffer from wide multi-column gaps
-    (e.g. corporate registry footers `整理番号 今xxxxx   *下線のあるものは...   1/3`)
-    or wide Japanese inter-character tracking (`御　請　求　書`, `商　号`).
+    """Re-recognize horizontal OCR lines that suffer from:
+    1. Wide multi-column gaps (e.g. corporate registry footers `整理番号 今xxxxx  *下線...  1/3`),
+    2. Wide Japanese inter-character tracking (`御　請　求　書`, `商　号`), or
+    3. Ultra-long dense lines (> ~85 chars) that risk PARSeq `recognizer100` tail truncation.
 
     Normal lines and Western/Latin prose are skipped untouched with zero extra inference cost.
     """
@@ -1045,34 +1589,32 @@ def re_recognize_wide_spaced_lines(
     img_h, img_w = gray.shape[:2]
     changed = False
 
-    for el in page_elem.findall(".//LINE"):
-        if str(el.get("IS_VERTICAL") or "").lower() == "true":
-            continue
-        try:
-            x = float(el.get("X") or 0)
-            y = float(el.get("Y") or 0)
-            w = float(el.get("WIDTH") or 0)
-            h = float(el.get("HEIGHT") or 0)
-        except ValueError:
-            continue
-        if w < 40.0 or h < 10.0 or w < h * 1.4:
-            continue
+    def _recognize_crop_with_enhancements(
+        c_rgb: np.ndarray,
+        c_gray: np.ndarray,
+        *,
+        old_text: str = "",
+        force_direct: bool = False,
+    ) -> Optional[str]:
+        prepared_wide = _prepare_wide_spaced_line_crops(c_rgb, c_gray)
+        prepared_items: Optional[List[Tuple[np.ndarray, float, str]]] = None
+        if prepared_wide:
+            prepared_items = [
+                (sub, est, "" if idx == 0 else "  ")
+                for idx, (sub, est) in enumerate(prepared_wide)
+            ]
+        else:
+            prepared_items = _split_ultra_long_line_crops(
+                c_rgb, c_gray, orig_text_len=len(old_text.strip())
+            )
+        if not prepared_items:
+            if not force_direct:
+                return None
+            est_c = float(c_rgb.shape[1]) / max(float(c_rgb.shape[0]) * 0.85, 1.0)
+            prepared_items = [(c_rgb, est_c, "")]
 
-        x0 = max(0, int(math.floor(x)))
-        y0 = max(0, int(math.floor(y)))
-        x1 = min(img_w, int(math.ceil(x + w)))
-        y1 = min(img_h, int(math.ceil(y + h)))
-        if (x1 - x0) < 40 or (y1 - y0) < 10:
-            continue
-
-        crop_rgb = rgb[y0:y1, x0:x1]
-        crop_gray = gray[y0:y1, x0:x1]
-        prepared = _prepare_wide_spaced_line_crops(crop_rgb, crop_gray)
-        if not prepared:
-            continue
-
-        parts: List[str] = []
-        for sub_crop, est_chars in prepared:
+        pieces: List[Tuple[str, str]] = []
+        for sub_crop, est_chars, sep_before in prepared_items:
             rec = _select_best_recognizer(
                 est_chars, recognizer30, recognizer50, recognizer100
             )
@@ -1086,15 +1628,100 @@ def re_recognize_wide_spaced_lines(
             if seg_txt:
                 if text_transform is not None:
                     seg_txt = text_transform(seg_txt)
-                parts.append(seg_txt)
+                pieces.append((sep_before, seg_txt))
 
-        if not parts:
+        if not pieces:
+            return None
+        return "".join(
+            (sep if idx > 0 else "") + txt for idx, (sep, txt) in enumerate(pieces)
+        )
+
+    # 1. Re-recognize existing horizontal <LINE> elements with wide gaps / tracking / >85 chars
+    existing_boxes: List[Tuple[float, float, float, float]] = []
+    for el in page_elem.findall(".//LINE"):
+        try:
+            x = float(el.get("X") or 0)
+            y = float(el.get("Y") or 0)
+            w = float(el.get("WIDTH") or 0)
+            h = float(el.get("HEIGHT") or 0)
+        except ValueError:
+            continue
+        existing_boxes.append((x, y, x + w, y + h))
+        if str(el.get("IS_VERTICAL") or "").lower() == "true":
+            continue
+        if w < 40.0 or h < 10.0 or w < h * 1.4:
             continue
 
-        new_text = "  ".join(parts)
+        x0 = max(0, int(math.floor(x)))
+        y0 = max(0, int(math.floor(y)))
+        x1 = min(img_w, int(math.ceil(x + w)))
+        y1 = min(img_h, int(math.ceil(y + h)))
+        if (x1 - x0) < 40 or (y1 - y0) < 10:
+            continue
+
+        crop_rgb = rgb[y0:y1, x0:x1]
+        crop_gray = gray[y0:y1, x0:x1]
         old_text = str(el.get("STRING") or "")
+        new_text = _recognize_crop_with_enhancements(
+            crop_rgb, crop_gray, old_text=old_text, force_direct=False
+        )
         if new_text and new_text != old_text:
             el.set("STRING", new_text)
+            changed = True
+
+    # 2. Recover orphan <BLOCK TYPE="柱"> / <BLOCK TYPE="ノンブル"> that upstream DEIMv2
+    #    emitted without any child <LINE> (so upstream PARSeq never read those footers/headers!).
+    for blk in list(page_elem.findall(".//BLOCK")):
+        btype = str(blk.get("TYPE") or "")
+        if btype not in ("柱", "ノンブル"):
+            continue
+        if blk.find(".//LINE") is not None:
+            continue
+        try:
+            bx = float(blk.get("X") or 0)
+            by = float(blk.get("Y") or 0)
+            bw = float(blk.get("WIDTH") or 0)
+            bh = float(blk.get("HEIGHT") or 0)
+        except ValueError:
+            continue
+        if bw < 10.0 or bh < 10.0 or bh > bw * 2.5:
+            continue
+        # Skip if an existing <LINE> already covers this block
+        b_area = max(bw * bh, 1.0)
+        overlapped = False
+        for ex0, ey0, ex1, ey1 in existing_boxes:
+            ix = max(0.0, min(bx + bw, ex1) - max(bx, ex0))
+            iy = max(0.0, min(by + bh, ey1) - max(by, ey0))
+            if (ix * iy) / b_area >= 0.25:
+                overlapped = True
+                break
+        if overlapped:
+            continue
+
+        pad = 4
+        x0 = max(0, int(math.floor(bx)) - pad)
+        y0 = max(0, int(math.floor(by)) - pad)
+        x1 = min(img_w, int(math.ceil(bx + bw)) + pad)
+        y1 = min(img_h, int(math.ceil(by + bh)) + pad)
+        if (x1 - x0) < 10 or (y1 - y0) < 10:
+            continue
+        crop_rgb = rgb[y0:y1, x0:x1]
+        crop_gray = gray[y0:y1, x0:x1]
+        if _is_horizontal_separator_crop(gray, float(x0), float(y0), float(x1 - x0), float(y1 - y0), max(bh, 18.0)):
+            continue
+        rec_txt = _recognize_crop_with_enhancements(
+            crop_rgb, crop_gray, old_text="", force_direct=True
+        )
+        if rec_txt:
+            ln_el = ET.SubElement(blk, "LINE")
+            ln_el.set("TYPE", btype)
+            ln_el.set("X", str(int(round(bx))))
+            ln_el.set("Y", str(int(round(by))))
+            ln_el.set("WIDTH", str(int(round(bw))))
+            ln_el.set("HEIGHT", str(int(round(bh))))
+            ln_el.set("CONF", str(blk.get("CONF") or "0.80"))
+            ln_el.set("STRING", rec_txt)
+            existing_boxes.append((bx, by, bx + bw, by + bh))
             changed = True
 
     if not changed:
@@ -1416,12 +2043,174 @@ def _detect_cell_align(lines: Sequence[_OcrLineItem], cx0: float, cx1: float) ->
     return "left"
 
 
+def _recover_missed_cell_lines(
+    img_rgb: np.ndarray,
+    gray: np.ndarray,
+    cx0: float,
+    cy0: float,
+    cx1: float,
+    cy1: float,
+    existing_lines: Sequence[_OcrLineItem],
+    *,
+    recognizer30: Any = None,
+    recognizer50: Any = None,
+    recognizer100: Any = None,
+    text_transform: Optional[Any] = None,
+) -> List[_OcrLineItem]:
+    """Detect and OCR printed text lines inside a ruled table cell that upstream DEIMv2
+    missed (e.g. when DEIMv2 misclassified a large bordered table as `<BLOCK TYPE="図版">`).
+
+    Strictly preserves existing DEIMv2 lines (no duplicates) and filters out cancellation
+    underlines (抹消下線) and dashed separators (`ーーーーーーーー`).
+    """
+    if recognizer30 is None and recognizer50 is None and recognizer100 is None:
+        return []
+    ih, iw = gray.shape[:2]
+    pad_x = max(6, int(round((cx1 - cx0) * 0.015)))
+    pad_y = max(6, int(round((cy1 - cy0) * 0.02)))
+    ix0 = max(0, int(math.ceil(cx0)) + pad_x)
+    iy0 = max(0, int(math.ceil(cy0)) + pad_y)
+    ix1 = min(iw, int(math.floor(cx1)) - pad_x)
+    iy1 = min(ih, int(math.floor(cy1)) - pad_y)
+    if (ix1 - ix0) < 20 or (iy1 - iy0) < 16:
+        return []
+
+    cell_gray = gray[iy0:iy1, ix0:ix1]
+    bg = float(np.percentile(cell_gray, 90))
+    if bg < 80.0:
+        return []
+    thresh = min(bg - 28.0, 210.0)
+    if bg >= 220.0:
+        thresh = max(thresh, 175.0)
+    ink = cell_gray < thresh
+    if int(ink.sum()) < 28:
+        return []
+
+    # Group dark rows into horizontal text bands
+    row_counts = ink.sum(axis=1)
+    y_runs = _extract_x_runs(row_counts >= 3)
+    y_bands = _merge_x_runs(y_runs, max_gap=4)
+
+    recovered: List[_OcrLineItem] = []
+    for by0_rel, by1_rel in y_bands:
+        band_h = by1_rel - by0_rel + 1
+        if band_h < 10:
+            continue
+        band_ink = ink[by0_rel : by1_rel + 1, :]
+        if int(band_ink.sum()) < 24:
+            continue
+
+        x_runs = _extract_x_runs(band_ink.any(axis=0))
+        if not x_runs:
+            continue
+        bx0_rel = x_runs[0][0]
+        bx1_rel = x_runs[-1][1]
+        band_w = bx1_rel - bx0_rel + 1
+        if band_w < 10:
+            continue
+
+        abs_y0 = float(iy0 + by0_rel)
+        abs_y1 = float(iy0 + by1_rel + 1)
+        abs_x0 = float(ix0 + bx0_rel)
+        abs_x1 = float(ix0 + bx1_rel + 1)
+
+        # Skip bands already covered by an existing DEIMv2 OCR line
+        already_covered = False
+        for ex in existing_lines:
+            ov_y = max(0.0, min(abs_y1, ex.y1) - max(abs_y0, ex.y0))
+            ov_x = max(0.0, min(abs_x1, ex.x1) - max(abs_x0, ex.x0))
+            if ov_y >= band_h * 0.40 and ov_x >= min(band_w, ex.x1 - ex.x0) * 0.35:
+                already_covered = True
+                break
+        if already_covered:
+            continue
+
+        # Skip cancellation underlines (抹消下線) & dashed separators (`ーーーーーーーー`)
+        if _is_horizontal_separator_crop(
+            gray,
+            abs_x0,
+            abs_y0,
+            band_w,
+            band_h,
+            max(float(band_h), 22.0),
+        ):
+            continue
+
+        cpad_y = max(4, int(round(band_h * 0.22)))
+        cpad_x = max(6, int(round(band_h * 0.25)))
+        rx0 = max(ix0, int(math.floor(abs_x0)) - cpad_x)
+        ry0 = max(iy0, int(math.floor(abs_y0)) - cpad_y)
+        rx1 = min(ix1, int(math.ceil(abs_x1)) + cpad_x)
+        ry1 = min(iy1, int(math.ceil(abs_y1)) + cpad_y)
+        if (rx1 - rx0) < 12 or (ry1 - ry0) < 10:
+            continue
+
+        crop_rgb = np.ascontiguousarray(img_rgb[ry0:ry1, rx0:rx1, :3])
+        crop_gray = gray[ry0:ry1, rx0:rx1]
+
+        prepared_wide = _prepare_wide_spaced_line_crops(crop_rgb, crop_gray)
+        if prepared_wide:
+            items = [
+                (sub, est, "" if idx == 0 else "  ")
+                for idx, (sub, est) in enumerate(prepared_wide)
+            ]
+        else:
+            long_items = _split_ultra_long_line_crops(crop_rgb, crop_gray)
+            if long_items:
+                items = long_items
+            else:
+                est_c = float(crop_rgb.shape[1]) / max(float(band_h) * 0.85, 1.0)
+                items = [(crop_rgb, est_c, "")]
+
+        pieces: List[Tuple[str, str]] = []
+        for sub_crop, est_chars, sep_before in items:
+            rec = _select_best_recognizer(
+                est_chars, recognizer30, recognizer50, recognizer100
+            )
+            if rec is None:
+                continue
+            safe_crop = _ensure_horizontal_parseq_aspect(sub_crop)
+            try:
+                seg_txt = str(rec.read(np.ascontiguousarray(safe_crop)) or "").strip()
+            except Exception:
+                seg_txt = ""
+            if seg_txt:
+                if text_transform is not None:
+                    seg_txt = text_transform(seg_txt)
+                pieces.append((sep_before, seg_txt))
+
+        if pieces:
+            txt = "".join(
+                (sep if idx > 0 else "") + t for idx, (sep, t) in enumerate(pieces)
+            )
+            if txt.strip():
+                recovered.append(
+                    _OcrLineItem(
+                        x0=abs_x0,
+                        y0=abs_y0,
+                        x1=abs_x1,
+                        y1=abs_y1,
+                        text=txt,
+                        line_type="本文",
+                    )
+                )
+
+    return recovered
+
+
 def _build_grid_table(
     comp_h: Sequence[_RuleSeg],
     comp_v: Sequence[_RuleSeg],
     lines: Sequence[_OcrLineItem],
     img_w: float,
     img_h: float,
+    *,
+    img_rgb: Optional[np.ndarray] = None,
+    gray: Optional[np.ndarray] = None,
+    recognizer30: Any = None,
+    recognizer50: Any = None,
+    recognizer100: Any = None,
+    text_transform: Optional[Any] = None,
 ) -> Optional[Tuple[Dict[str, Any], set]]:
     """Build a single HTML/Markdown ruled table with exact rowspan & colspan."""
     tx0 = min(r.x0 for r in comp_h + comp_v)
@@ -1465,13 +2254,14 @@ def _build_grid_table(
     if num_rows * num_cols > 600:
         return None
 
+    has_rec = recognizer30 is not None or recognizer50 is not None or recognizer100 is not None
     inside_indices = {
         idx
         for idx, ln in enumerate(lines)
         if (tx0 - grid_tol) <= ln.cx <= (tx1 + grid_tol)
         and (ty0 - grid_tol) <= ln.cy <= (ty1 + grid_tol)
     }
-    if len(inside_indices) < 2:
+    if len(inside_indices) < 2 and not has_rec:
         return None
 
     visited = [[False] * num_cols for _ in range(num_rows)]
@@ -1516,6 +2306,22 @@ def _build_grid_table(
                 if (cx0 - 4.0) <= lines[idx].cx <= (cx1 + 4.0)
                 and (cy0 - 4.0) <= lines[idx].cy <= (cy1 + 4.0)
             ]
+            if has_rec and img_rgb is not None and gray is not None:
+                missed = _recover_missed_cell_lines(
+                    img_rgb,
+                    gray,
+                    cx0,
+                    cy0,
+                    cx1,
+                    cy1,
+                    c_lines,
+                    recognizer30=recognizer30,
+                    recognizer50=recognizer50,
+                    recognizer100=recognizer100,
+                    text_transform=text_transform,
+                )
+                if missed:
+                    c_lines.extend(missed)
             # Sort lines inside cell top-to-bottom, merging same-row items left-to-right
             c_lines.sort(key=lambda b: (b.cy, b.x0))
             align = _detect_cell_align(c_lines, cx0, cx1)
@@ -1603,6 +2409,11 @@ def _build_grid_table(
 def build_scanned_ruled_table_layout(
     img_rgb: np.ndarray,
     page_result: Dict[str, Any],
+    *,
+    recognizer30: Any = None,
+    recognizer50: Any = None,
+    recognizer100: Any = None,
+    text_transform: Optional[Any] = None,
 ) -> Optional[Tuple[List[Dict[str, Any]], str, str, int]]:
     """Detect ruled grid tables directly on a scanned image and build structured layout outputs.
 
@@ -1614,8 +2425,18 @@ def build_scanned_ruled_table_layout(
         return None
     img_h, img_w = float(img_rgb.shape[0]), float(img_rgb.shape[1])
     lines = _extract_ocr_lines_from_page_result(page_result)
-    if len(lines) < 2:
+    has_rec = recognizer30 is not None or recognizer50 is not None or recognizer100 is not None
+    if len(lines) < 2 and not has_rec:
         return None
+
+    import cv2
+
+    gray = (
+        cv2.cvtColor(img_rgb[:, :, :3], cv2.COLOR_RGB2GRAY)
+        if img_rgb.ndim == 3
+        else img_rgb
+    )
+    rgb3 = img_rgb[:, :, :3] if img_rgb.ndim == 3 else np.stack([gray, gray, gray], axis=-1)
 
     h_rules, v_rules = _extract_image_rule_segments(img_rgb)
     if len(h_rules) < 2 or len(v_rules) < 2:
@@ -1658,7 +2479,19 @@ def build_scanned_ruled_table_layout(
                     stack.append(nxt)
         if len(ch) < 2 or len(cv) < 2:
             continue
-        built = _build_grid_table(ch, cv, lines, img_w, img_h)
+        built = _build_grid_table(
+            ch,
+            cv,
+            lines,
+            img_w,
+            img_h,
+            img_rgb=rgb3,
+            gray=gray,
+            recognizer30=recognizer30,
+            recognizer50=recognizer50,
+            recognizer100=recognizer100,
+            text_transform=text_transform,
+        )
         if built is not None:
             tbl, used = built
             tables.append(tbl)

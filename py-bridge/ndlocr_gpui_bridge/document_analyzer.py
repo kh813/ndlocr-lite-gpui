@@ -178,6 +178,72 @@ def detect_direction_from_grayscale_array(gray: Any, np_mod: Any) -> Tuple[str, 
     return ("mixed", 0.5)
 
 
+def detect_watermark_from_rgb_array(rgb: Any, np_mod: Any) -> Tuple[bool, float]:
+    """Detect full-page pale pastel security watermarks / copy-guard patterns
+    (e.g. pale green/blue/cyan 「法務局」「複写」 backgrounds on official certificates).
+
+    Strictly rejects:
+      - Clean B&W scans or digital documents
+      - Localized corner logos or red stamps (requires pastel pattern distributed across >= 4 of 3x3 cells)
+      - Full-color photographs / brochures (requires white paper background >= 30% and low vivid saturation)
+    """
+    arr = np_mod.asarray(rgb)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return (False, 0.0)
+    h, w = arr.shape[:2]
+    if h < 48 or w < 48:
+        return (False, 0.0)
+
+    my, mx = max(2, int(h * 0.06)), max(2, int(w * 0.06))
+    roi = arr[my : h - my, mx : w - mx, :3].astype(np_mod.int16)
+    rh, rw = roi.shape[:2]
+    if rh < 30 or rw < 30:
+        return (False, 0.0)
+
+    r = roi[:, :, 0]
+    g = roi[:, :, 1]
+    b = roi[:, :, 2]
+    max_ch = np_mod.maximum(np_mod.maximum(r, g), b)
+    min_ch = np_mod.minimum(np_mod.minimum(r, g), b)
+    chroma = max_ch - min_ch
+
+    # Must look like a document page with substantial white/light paper and low vivid photo area
+    white_ratio = float(((min_ch >= 220) | ((max_ch >= 235) & (chroma <= 18))).mean())
+    if white_ratio < 0.30:
+        return (False, 0.0)
+    vivid_ratio = float((chroma > 110).mean())
+    if vivid_ratio > 0.12:
+        return (False, 0.0)
+
+    # Pale pastel security pattern band (e.g. pale green (155..215, 195..240, 160..215))
+    pastel = (
+        (max_ch >= 145)
+        & (min_ch >= 95)
+        & (min_ch <= 238)
+        & (chroma >= 14)
+        & (chroma <= 98)
+    )
+    pastel_ratio = float(pastel.mean())
+    if not (0.03 <= pastel_ratio <= 0.65):
+        return (False, 0.0)
+
+    # Must be spatially distributed across the page (>= 4 cells of a 3x3 grid)
+    distributed_cells = 0
+    for gy in range(3):
+        y0 = (gy * rh) // 3
+        y1 = ((gy + 1) * rh) // 3
+        for gx in range(3):
+            x0 = (gx * rw) // 3
+            x1 = ((gx + 1) * rw) // 3
+            cell = pastel[y0:y1, x0:x1]
+            if cell.size > 0 and float(cell.mean()) >= 0.015:
+                distributed_cells += 1
+
+    if distributed_cells < 4:
+        return (False, 0.0)
+    return (True, round(min(1.0, pastel_ratio * 3.0), 3))
+
+
 def analyze_document(
     *,
     pdf_paths: Sequence[str],
@@ -193,6 +259,7 @@ def analyze_document(
     horizontal_pages = 0
     mixed_pages = 0
     unknown_pages = 0
+    watermark_pages = 0
     pdf_strategy_counts: Dict[str, int] = {
         "embedded_text": 0,
         "hybrid": 0,
@@ -230,6 +297,9 @@ def analyze_document(
             "unknown_pages": 0,
             "recommended_writing_direction": "auto",
             "recommended_pdf_mode": "smart",
+            "watermark_detected": False,
+            "watermark_pages": 0,
+            "recommended_remove_watermark": False,
             "pdf_strategy_counts": pdf_strategy_counts,
             "summary_ja": "文書が読み込まれていません",
             "summary_en": "No document loaded",
@@ -259,22 +329,27 @@ def analyze_document(
                         pdf_strategy_counts.get(analysis.strategy, 0) + 1
                     )
                     direction, _conf = ("unknown", 0.0)
+                    rgb_thumb = None
                     if analysis.embedded_blocks:
                         direction, _conf = detect_direction_from_embedded_blocks(analysis)
-                    if direction == "unknown":
+                    if direction == "unknown" or analysis.strategy in ("full_ocr", "hybrid"):
                         # Use already-rendered preview if available, else render low-DPI thumbnail
                         preview_idx = preview_cursor + idx
-                        gray = None
                         if 0 <= preview_idx < len(preview_paths) and Path(preview_paths[preview_idx]).is_file():
                             try:
                                 with pil_image_mod.open(preview_paths[preview_idx]) as pim:
-                                    gray = np_mod.asarray(pim.convert("L"))
+                                    rgb_thumb = np_mod.asarray(pim.convert("RGB"))
                             except Exception:
-                                gray = None
-                        if gray is None:
+                                rgb_thumb = None
+                        if rgb_thumb is None:
                             bmp = page.render(scale=96.0 / 72.0)
-                            gray = np_mod.asarray(bmp.to_pil().convert("L"))
-                        direction, _conf = detect_direction_from_grayscale_array(gray, np_mod)
+                            rgb_thumb = np_mod.asarray(bmp.to_pil().convert("RGB"))
+                        if direction == "unknown":
+                            direction, _conf = detect_direction_from_grayscale_array(rgb_thumb, np_mod)
+                        if analysis.strategy in ("full_ocr", "hybrid"):
+                            has_wm, _wm_sc = detect_watermark_from_rgb_array(rgb_thumb, np_mod)
+                            if has_wm:
+                                watermark_pages += 1
                 finally:
                     page.close()
 
@@ -297,13 +372,19 @@ def analyze_document(
             scanned_pages += 1
             direction = "unknown"
             try:
+                from PIL import ImageOps
+
                 with pil_image_mod.open(image_paths[idx]) as pim:
+                    pim = ImageOps.exif_transpose(pim)
                     # Downsample very large images for fast scanning
                     if max(pim.size) > 1200:
                         pim = pim.copy()
                         pim.thumbnail((1200, 1200))
-                    gray = np_mod.asarray(pim.convert("L"))
-                direction, _conf = detect_direction_from_grayscale_array(gray, np_mod)
+                    rgb_thumb = np_mod.asarray(pim.convert("RGB"))
+                direction, _conf = detect_direction_from_grayscale_array(rgb_thumb, np_mod)
+                has_wm, _wm_sc = detect_watermark_from_rgb_array(rgb_thumb, np_mod)
+                if has_wm:
+                    watermark_pages += 1
             except Exception:
                 direction = "unknown"
 
@@ -370,6 +451,11 @@ def analyze_document(
         pdf_parts_en.append(f"{len(image_paths)} image(s)")
         recommended_pdf_mode = "smart"
 
+    watermark_detected = watermark_pages > 0
+    if watermark_detected:
+        pdf_parts_ja.append("透かし検出（透かし除去推奨）")
+        pdf_parts_en.append("Watermark detected")
+
     if detected in ("vertical", "horizontal"):
         match_cnt = vertical_pages if detected == "vertical" else horizontal_pages
         pct = int(round(confidence * 100))
@@ -390,6 +476,9 @@ def analyze_document(
         "unknown_pages": unknown_pages,
         "recommended_writing_direction": recommended_dir,
         "recommended_pdf_mode": recommended_pdf_mode,
+        "watermark_detected": watermark_detected,
+        "watermark_pages": watermark_pages,
+        "recommended_remove_watermark": watermark_detected,
         "pdf_strategy_counts": pdf_strategy_counts,
         "summary_ja": summary_ja,
         "summary_en": summary_en,

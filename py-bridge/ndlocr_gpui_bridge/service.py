@@ -28,8 +28,10 @@ from .pdf_layout import build_digital_pdf_layout
 from .scan_preprocess import (
     build_scanned_ruled_table_layout,
     filter_pseudo_separator_lines,
+    prepare_upscaled_for_ocr,
     preprocess_scan_image,
     re_recognize_wide_spaced_lines,
+    scale_page_result_coordinates,
 )
 from .ruby_processor import (
     apply_ruby_to_page_result,
@@ -236,6 +238,7 @@ class NdlOcrBackendService:
         cfg.setdefault("preserve_layout", True)
         cfg.setdefault("remove_watermark", False)
         cfg.setdefault("exclude_qr_and_stamps", True)
+        cfg.setdefault("auto_deskew", True)
         if self._table_feature is not None:
             cfg.update(self._table_feature.default_config())
         return cfg
@@ -548,8 +551,9 @@ class NdlOcrBackendService:
                 else "Preprocessing of pdf complete"
             )
         elif ext in SUPPORTED_EXTENSIONS["image"]:
+            self._load_runtime_modules()
             self._standalone_image_paths.append(target)
-            self._input_preview_paths.append(target)
+            self._input_preview_paths.append(self._prepare_image_preview_path(target))
             done_msg = ""
         else:
             raise ValueError(f"Unsupported file type: .{ext}")
@@ -606,10 +610,11 @@ class NdlOcrBackendService:
 
         all_files.sort(key=lambda item: item[0])
 
+        self._load_runtime_modules()
         for full_path, ftype in all_files:
             if ftype == "image":
                 self._standalone_image_paths.append(full_path)
-                self._input_preview_paths.append(full_path)
+                self._input_preview_paths.append(self._prepare_image_preview_path(full_path))
             else:
                 self._pdf_job_paths.append(full_path)
                 filename = os.path.basename(full_path)
@@ -870,9 +875,89 @@ class NdlOcrBackendService:
         finally:
             pdf_doc.close()
 
-    def _load_rgb_image_array(self, input_path: str):
+    def _load_upright_pil_image(self, input_path: str):
+        """Open an image and apply EXIF orientation (`exif_transpose`) so smartphone/scanner
+        photos with rotated EXIF headers are always upright before OCR or cropping."""
+        from PIL import ImageOps
+
         with self._Image.open(input_path) as pil_img:
-            return self._np.asarray(pil_img.convert("RGB"))
+            transposed = ImageOps.exif_transpose(pil_img)
+            return transposed.convert("RGB")
+
+    def _prepare_image_preview_path(self, input_path: str) -> str:
+        """Return `input_path` directly unless EXIF orientation requires rotation, in which
+        case save an upright preview copy so GPUI preview and Crop&OCR coordinates align."""
+        try:
+            with self._Image.open(input_path) as pil_img:
+                exif = pil_img.getexif()
+                orientation = int(exif.get(274, 1)) if exif else 1
+                if orientation not in (2, 3, 4, 5, 6, 7, 8):
+                    return input_path
+                from PIL import ImageOps
+
+                upright = ImageOps.exif_transpose(pil_img).convert("RGB")
+                self._pdf_tmp_dir.mkdir(parents=True, exist_ok=True)
+                stem = Path(input_path).stem
+                out_path = str(self._pdf_tmp_dir / f"exif_{stem}_{uuid4().hex[:8]}.jpg")
+                upright.save(out_path, format="JPEG", quality=95)
+                return out_path
+        except Exception:
+            return input_path
+
+    def _load_rgb_image_array(self, input_path: str):
+        return self._np.asarray(self._load_upright_pil_image(input_path))
+
+    def _run_ocr_with_postprocessing(
+        self,
+        img: Any,
+        *,
+        inputname: str,
+        outputpath: str,
+        text_transform: Optional[Callable[[str], str]] = None,
+        allow_upscale: bool = True,
+    ) -> Dict[str, Any]:
+        """Run upstream OCR on `img` (auto-upscaling tiny/low-res inputs cleanly with exact
+        coordinate restoration) followed by separator hallucination filtering and wide/long-line
+        re-recognition."""
+        orig_h, orig_w = img.shape[:2]
+        if allow_upscale:
+            ocr_img, scale = prepare_upscaled_for_ocr(img)
+        else:
+            ocr_img, scale = img, 1.0
+
+        page_result = self._ocr._run_ocr_on_image_array(
+            detector=self._detector,
+            recognizer30=self._recognizer30,
+            recognizer50=self._recognizer50,
+            recognizer100=self._recognizer100,
+            inputname=inputname,
+            img=ocr_img,
+            outputpath=outputpath,
+            save_viz=False,
+            text_transform=text_transform,
+        )
+        page_result = filter_pseudo_separator_lines(
+            page_result,
+            ocr_img,
+            markdown_builder=self._ocr.build_markdown_text_from_page,
+        )
+        page_result = re_recognize_wide_spaced_lines(
+            page_result,
+            ocr_img,
+            recognizer30=self._recognizer30,
+            recognizer50=self._recognizer50,
+            recognizer100=self._recognizer100,
+            text_transform=text_transform,
+            markdown_builder=self._ocr.build_markdown_text_from_page,
+        )
+        if scale > 1.01:
+            page_result = scale_page_result_coordinates(
+                page_result,
+                orig_w=orig_w,
+                orig_h=orig_h,
+                scale=scale,
+            )
+        return page_result
 
     def _should_run_table_structure(
         self,
@@ -1340,32 +1425,14 @@ class NdlOcrBackendService:
                                 crop_arr,
                                 remove_watermark=bool(cfg.get("remove_watermark", False)),
                                 exclude_qr_and_stamps=bool(cfg.get("exclude_qr_and_stamps", True)),
+                                auto_deskew=bool(cfg.get("auto_deskew", True)),
                             )
                             crop_name = f"{output_stem}_{page_index + 1:05}_img{reg_idx + 1:02}.png"
-                            crop_res = self._ocr._run_ocr_on_image_array(
-                                detector=self._detector,
-                                recognizer30=self._recognizer30,
-                                recognizer50=self._recognizer50,
-                                recognizer100=self._recognizer100,
+                            crop_res = self._run_ocr_with_postprocessing(
+                                crop_arr,
                                 inputname=crop_name,
-                                img=crop_arr,
                                 outputpath=outputpath,
-                                save_viz=False,
                                 text_transform=text_transform,
-                            )
-                            crop_res = filter_pseudo_separator_lines(
-                                crop_res,
-                                crop_arr,
-                                markdown_builder=self._ocr.build_markdown_text_from_page,
-                            )
-                            crop_res = re_recognize_wide_spaced_lines(
-                                crop_res,
-                                crop_arr,
-                                recognizer30=self._recognizer30,
-                                recognizer50=self._recognizer50,
-                                recognizer100=self._recognizer100,
-                                text_transform=text_transform,
-                                markdown_builder=self._ocr.build_markdown_text_from_page,
                             )
                             if self._should_run_table_structure(cfg=cfg):
                                 crop_res, crop_tables = self._table_feature.infer(
@@ -1442,31 +1509,13 @@ class NdlOcrBackendService:
                             rendered_img,
                             remove_watermark=bool(cfg.get("remove_watermark", False)),
                             exclude_qr_and_stamps=bool(cfg.get("exclude_qr_and_stamps", True)),
+                            auto_deskew=bool(cfg.get("auto_deskew", True)),
                         )
-                        page_result = self._ocr._run_ocr_on_image_array(
-                            detector=self._detector,
-                            recognizer30=self._recognizer30,
-                            recognizer50=self._recognizer50,
-                            recognizer100=self._recognizer100,
+                        page_result = self._run_ocr_with_postprocessing(
+                            rendered_img,
                             inputname=page_name,
-                            img=rendered_img,
                             outputpath=outputpath,
-                            save_viz=False,
                             text_transform=text_transform,
-                        )
-                        page_result = filter_pseudo_separator_lines(
-                            page_result,
-                            rendered_img,
-                            markdown_builder=self._ocr.build_markdown_text_from_page,
-                        )
-                        page_result = re_recognize_wide_spaced_lines(
-                            page_result,
-                            rendered_img,
-                            recognizer30=self._recognizer30,
-                            recognizer50=self._recognizer50,
-                            recognizer100=self._recognizer100,
-                            text_transform=text_transform,
-                            markdown_builder=self._ocr.build_markdown_text_from_page,
                         )
                         page_result = self._apply_writing_direction_to_ocr_page(
                             page_result,
@@ -1490,14 +1539,21 @@ class NdlOcrBackendService:
                         ruled_table_hit = False
                         if cfg.get("table_structure", True):
                             ruled_res = build_scanned_ruled_table_layout(
-                                rendered_img, page_result
+                                rendered_img,
+                                page_result,
+                                recognizer30=self._recognizer30,
+                                recognizer50=self._recognizer50,
+                                recognizer100=self._recognizer100,
+                                text_transform=text_transform,
                             )
                             if ruled_res is not None:
-                                r_elems, r_md, _r_plain, _r_cnt = ruled_res
+                                r_elems, r_md, r_plain, _r_cnt = ruled_res
                                 page_result["layout_elements"] = r_elems
                                 page_result["layout_markdown"] = r_md
                                 page_result["markdown_text"] = r_md
                                 page_result["markdown"] = r_md
+                                if r_plain:
+                                    page_result["text"] = r_plain
                                 ruled_table_hit = True
                         if not ruled_table_hit and self._should_run_table_structure(cfg=cfg):
                             page_result, page_tables = self._table_feature.infer(
@@ -1756,35 +1812,17 @@ class NdlOcrBackendService:
                     img,
                     remove_watermark=bool(cfg.get("remove_watermark", False)),
                     exclude_qr_and_stamps=bool(cfg.get("exclude_qr_and_stamps", True)),
+                    auto_deskew=bool(cfg.get("auto_deskew", True)),
                 )
                 img_h, img_w = img.shape[:2]
                 imgname = os.path.basename(inputpath)
                 output_stem = os.path.splitext(imgname)[0]
 
-                page_result = self._ocr._run_ocr_on_image_array(
-                    detector=self._detector,
-                    recognizer30=self._recognizer30,
-                    recognizer50=self._recognizer50,
-                    recognizer100=self._recognizer100,
+                page_result = self._run_ocr_with_postprocessing(
+                    img,
                     inputname=imgname,
-                    img=img,
                     outputpath=outputpath,
-                    save_viz=False,
-                    text_transform=self._get_text_transform(cfg),
-                )
-                page_result = filter_pseudo_separator_lines(
-                    page_result,
-                    img,
-                    markdown_builder=self._ocr.build_markdown_text_from_page,
-                )
-                page_result = re_recognize_wide_spaced_lines(
-                    page_result,
-                    img,
-                    recognizer30=self._recognizer30,
-                    recognizer50=self._recognizer50,
-                    recognizer100=self._recognizer100,
                     text_transform=text_transform,
-                    markdown_builder=self._ocr.build_markdown_text_from_page,
                 )
                 page_result = self._apply_writing_direction_to_ocr_page(
                     page_result,
@@ -1805,13 +1843,22 @@ class NdlOcrBackendService:
                 page_tables = []
                 ruled_table_hit = False
                 if cfg.get("table_structure", True):
-                    ruled_res = build_scanned_ruled_table_layout(img, page_result)
+                    ruled_res = build_scanned_ruled_table_layout(
+                        img,
+                        page_result,
+                        recognizer30=self._recognizer30,
+                        recognizer50=self._recognizer50,
+                        recognizer100=self._recognizer100,
+                        text_transform=text_transform,
+                    )
                     if ruled_res is not None:
-                        r_elems, r_md, _r_plain, _r_cnt = ruled_res
+                        r_elems, r_md, r_plain, _r_cnt = ruled_res
                         page_result["layout_elements"] = r_elems
                         page_result["layout_markdown"] = r_md
                         page_result["markdown_text"] = r_md
                         page_result["markdown"] = r_md
+                        if r_plain:
+                            page_result["text"] = r_plain
                         ruled_table_hit = True
                 if not ruled_table_hit and self._should_run_table_structure(cfg=cfg):
                     page_result, page_tables = self._table_feature.infer(
@@ -2099,18 +2146,17 @@ class NdlOcrBackendService:
             cfg.update(config_override)
 
         started = time.time()
-        with self._Image.open(image_path) as pil_img:
-            rgb_img = pil_img.convert("RGB")
-            img_w, img_h = rgb_img.size
-            x = max(0, min(img_w - 1, int(crop_rect.get("x", 0))))
-            y = max(0, min(img_h - 1, int(crop_rect.get("y", 0))))
-            w = max(0, int(crop_rect.get("width", 0)))
-            h = max(0, int(crop_rect.get("height", 0)))
-            x2 = min(img_w, x + w)
-            y2 = min(img_h, y + h)
-            if (x2 - x) <= 10 or (y2 - y) <= 0:
-                raise ValueError("Selected crop region is too small.")
-            im_crop = rgb_img.crop((x, y, x2, y2))
+        rgb_img = self._load_upright_pil_image(image_path)
+        img_w, img_h = rgb_img.size
+        x = max(0, min(img_w - 1, int(crop_rect.get("x", 0))))
+        y = max(0, min(img_h - 1, int(crop_rect.get("y", 0))))
+        w = max(0, int(crop_rect.get("width", 0)))
+        h = max(0, int(crop_rect.get("height", 0)))
+        x2 = min(img_w, x + w)
+        y2 = min(img_h, y + h)
+        if (x2 - x) <= 10 or (y2 - y) <= 0:
+            raise ValueError("Selected crop region is too small.")
+        im_crop = rgb_img.crop((x, y, x2, y2))
 
         self._crop_tmp_dir.mkdir(parents=True, exist_ok=True)
         stem = Path(image_path).stem
@@ -2128,31 +2174,13 @@ class NdlOcrBackendService:
             npimg,
             remove_watermark=bool(cfg.get("remove_watermark", False)),
             exclude_qr_and_stamps=bool(cfg.get("exclude_qr_and_stamps", True)),
+            auto_deskew=bool(cfg.get("auto_deskew", True)),
         )
-        page_result = self._ocr._run_ocr_on_image_array(
-            detector=self._detector,
-            recognizer30=self._recognizer30,
-            recognizer50=self._recognizer50,
-            recognizer100=self._recognizer100,
+        page_result = self._run_ocr_with_postprocessing(
+            npimg,
             inputname=crop_name,
-            img=npimg,
             outputpath=out_dir,
-            save_viz=False,
             text_transform=self._get_text_transform(cfg),
-        )
-        page_result = filter_pseudo_separator_lines(
-            page_result,
-            npimg,
-            markdown_builder=self._ocr.build_markdown_text_from_page,
-        )
-        page_result = re_recognize_wide_spaced_lines(
-            page_result,
-            npimg,
-            recognizer30=self._recognizer30,
-            recognizer50=self._recognizer50,
-            recognizer100=self._recognizer100,
-            text_transform=self._get_text_transform(cfg),
-            markdown_builder=self._ocr.build_markdown_text_from_page,
         )
         page_tables: List[Dict[str, Any]] = []
         if self._should_run_table_structure(cfg=cfg):
@@ -2198,32 +2226,14 @@ class NdlOcrBackendService:
             npimg,
             remove_watermark=bool(self._config.get("remove_watermark", False)),
             exclude_qr_and_stamps=bool(self._config.get("exclude_qr_and_stamps", True)),
+            auto_deskew=bool(self._config.get("auto_deskew", True)),
         )
 
-        page_result = self._ocr._run_ocr_on_image_array(
-            detector=self._detector,
-            recognizer30=self._recognizer30,
-            recognizer50=self._recognizer50,
-            recognizer100=self._recognizer100,
+        page_result = self._run_ocr_with_postprocessing(
+            npimg,
             inputname=filename_base,
-            img=npimg,
             outputpath=out_dir,
-            save_viz=False,
             text_transform=self._get_text_transform(),
-        )
-        page_result = filter_pseudo_separator_lines(
-            page_result,
-            npimg,
-            markdown_builder=self._ocr.build_markdown_text_from_page,
-        )
-        page_result = re_recognize_wide_spaced_lines(
-            page_result,
-            npimg,
-            recognizer30=self._recognizer30,
-            recognizer50=self._recognizer50,
-            recognizer100=self._recognizer100,
-            text_transform=self._get_text_transform(),
-            markdown_builder=self._ocr.build_markdown_text_from_page,
         )
         page_tables: List[Dict[str, Any]] = []
         if self._should_run_table_structure(override=enable_table_structure):
