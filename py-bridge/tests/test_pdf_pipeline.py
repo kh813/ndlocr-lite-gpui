@@ -929,6 +929,122 @@ class TestPdfPipeline(unittest.TestCase):
         )
         self.assertEqual(res["text"].split("\n"), ["縦書きの一行目です", "二行目です"])
 
+    def test_text_pdf_runs_and_punctuation_are_joined_without_invented_spaces(self) -> None:
+        """A line written as several runs (「第１条（目的）」「本契約は、」…) in a text PDF is
+        read back exactly as printed: no space after 「、」「）」 or before 「（」, whose
+        character boxes cover only their ink, and none between runs that touch -- also on
+        pages that go through the layout builder (centred title)."""
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+        from ndlocr_gpui_bridge.pdf_layout import build_digital_pdf_layout
+        from ndlocr_gpui_bridge.pdf_pipeline import TextBlock, join_line_runs
+        import pypdfium2 as pdfium
+
+        pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3"))
+        runs = ["第１条（目的）", "本契約は、", "甲が乙に委託する業務", "の内容を定める。"]
+        line = "".join(runs)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_path = Path(tmpdir) / "runs.pdf"
+            c = canvas.Canvas(str(pdf_path), pagesize=(595.28, 841.89))
+            c.setFont("HeiseiMin-W3", 16)
+            c.drawCentredString(297, 780, "業務委託契約書")
+            c.setFont("HeiseiMin-W3", 10)
+            for i in range(20):
+                x = 72.0
+                for run in runs:
+                    c.drawString(x, 740 - 15 * i, run)
+                    x += pdfmetrics.stringWidth(run, "HeiseiMin-W3", 10)
+            c.save()
+            doc = pdfium.PdfDocument(str(pdf_path))
+            try:
+                analysis = analyze_pdf_page(doc[0], 0, pdf_mode="smart")
+                self.assertEqual([b.text for b in analysis.embedded_blocks[:2]], ["業務委託契約書", line])
+                layout = build_digital_pdf_layout(doc[0], analysis)
+            finally:
+                doc.close()
+        self.assertIsNotNone(layout)
+        self.assertEqual(layout["plain_text"].split("\n")[:2], ["業務委託契約書", line])
+
+        # Joining runs of one line: touching runs join directly, blank space stays a space
+        tb = lambda x0, x1, t: TextBlock(x0=x0, y0=0, x1=x1, y1=10, text=t, font_size=10.0)
+        self.assertEqual(join_line_runs([tb(0, 50, "本契約は、"), tb(52, 150, "甲が乙に委託する")]), "本契約は、甲が乙に委託する")
+        self.assertEqual(join_line_runs([tb(0, 40, "Total"), tb(44, 80, "amount")]), "Total amount")
+        self.assertEqual(join_line_runs([tb(0, 10, "甲"), tb(40, 140, "：東京都")]), "甲\u3000：東京都")
+
+    def test_source_typesetting_is_measured_from_the_page_lines(self) -> None:
+        """Margins, type size and line pitch of a source page, in points, from its text
+        lines (here a 2x-resolution scan of an A4 page: 10pt type on a 15pt pitch)."""
+        from ndlocr_gpui_bridge.source_metrics import page_text_metrics
+
+        def page(lines, vertical=False):
+            body = "".join(
+                f'<LINE X="{x * 2}" Y="{y * 2}" WIDTH="{w * 2}" HEIGHT="{h * 2}" STRING="{t}"/>'
+                for x, y, w, h, t in lines
+            )
+            return f'<PAGE WIDTH="1190" HEIGHT="1684">{body}</PAGE>'
+
+        a4 = (595.0, 842.0)
+        full = [(70, 80 + 15 * i, 400, 11, "あ" * 40) for i in range(48)]  # 40 chars x 10pt
+        m = page_text_metrics(page(full), a4)
+        self.assertAlmostEqual(m["font_pt"], 10.0, delta=0.05)
+        self.assertAlmostEqual(m["pitch_pt"], 15.0, delta=0.05)
+        left, top, right, bottom = m["margins_pt"]
+        self.assertEqual((left, top), (70.0, 80.0))
+        self.assertAlmostEqual(right, 595 - 470, delta=0.01)
+        self.assertAlmostEqual(bottom, min(842 - (80 + 15 * 47 + 11), 80), delta=0.01)
+
+        # A partly filled page: bottom/right margins are not taken from the empty space
+        sparse = [(70, 80 + 15 * i, 200, 11, "あ" * 20) for i in range(5)]
+        m = page_text_metrics(page(sparse), a4)
+        self.assertEqual(m["margins_pt"], (70.0, 80.0, 70.0, 80.0))
+        self.assertAlmostEqual(m["font_pt"], 10.0, delta=0.05)
+
+        # Latin-only text: type size is not guessed from line width
+        latin = [(70, 80 + 15 * i, 400, 11, "The quick brown fox jumps") for i in range(10)]
+        self.assertIsNone(page_text_metrics(page(latin), a4)["font_pt"])
+
+        # 縦書き: columns run down the page and advance right to left
+        cols = [(500 - 18 * i, 80, 11, 400, "あ" * 40) for i in range(20)]
+        m = page_text_metrics(page(cols, vertical=True), a4, vertical=True)
+        self.assertAlmostEqual(m["font_pt"], 10.0, delta=0.05)
+        self.assertAlmostEqual(m["pitch_pt"], 18.0, delta=0.05)
+
+    def test_word_page_set_in_source_margins_type_size_and_line_pitch(self) -> None:
+        """With the source's typesetting measured, the Word section takes the source's
+        margins, its type size and its line pitch (exact), and only shrinks the type when
+        the page would still overflow; room is kept for the printed header."""
+        metrics = {"margins_pt": (93.0, 59.0, 89.0, 54.0), "font_pt": 9.6, "pitch_pt": 11.4}
+        lines = "\n".join("あ" * 40 for _ in range(55))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "m.docx"
+            write_docx_document(
+                path,
+                [
+                    # a page whose text starts 20pt from the top, under a printed header
+                    {"text": lines, "page_size_pt": (595.0, 842.0), "text_metrics": {**metrics, "margins_pt": (93.0, 20.0, 89.0, 54.0)}},
+                    {"text": lines + "\n" + lines, "page_size_pt": (595.0, 842.0), "text_metrics": metrics},
+                ],
+                include_page_headers=False,
+                page_regions=[
+                    {"header": [{"text": "株式会社サンプル", "x_ratio": 0.2, "x0_ratio": 0.1, "x1_ratio": 0.3, "y_ratio": 0.03}], "footer": []},
+                    {"header": [], "footer": []},
+                ],
+            )
+            with zipfile.ZipFile(path) as zf:
+                doc = zf.read("word/document.xml").decode("utf-8")
+        sects = re.findall(r"<w:sectPr>(.*?)</w:sectPr>", doc)
+        margins = [re.search(r'<w:pgMar w:top="(\d+)" w:right="(\d+)" w:bottom="(\d+)" w:left="(\d+)"', x).groups() for x in sects]
+        # page 2: the source's margins exactly; page 1: top grows to fit its printed header
+        self.assertEqual(margins[1], ("1180", "1780", "1080", "1860"))
+        # header 200tw from the edge + one 220tw header row + 60tw gap = 480tw (> 400tw)
+        self.assertEqual(margins[0][0], "480")
+        bodies = re.split(r"<w:sectPr>.*?</w:sectPr>", doc)[:2]
+        size = lambda b: sorted({int(v) for v in re.findall(r'<w:sz w:val="(\d+)"/>', b)} - {2})
+        self.assertEqual(size(bodies[0]), [19])  # 9.6pt -> 9.5pt: fits as printed
+        self.assertLess(max(size(bodies[1])), 19)  # 110 lines cannot: set smaller
+        pitch = re.search(r'w:line="(\d+)" w:lineRule="exact"', bodies[0]).group(1)
+        self.assertAlmostEqual(int(pitch), 19 * 10 * 11.4 / 9.6, delta=2)
+
     def test_word_keeps_each_source_page_on_one_word_page_by_setting_smaller_type(self) -> None:
         """Word page breaks only where the source's pages end: a page whose text would run
         past the Word page is set in smaller type (with exact line pitch) instead of

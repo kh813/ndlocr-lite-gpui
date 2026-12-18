@@ -22,6 +22,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .pdf_pipeline import (
     PageAnalysis,
     TextBlock,
+    join_line_runs,
+    merge_line_fragments,
     _AffineMatrix,
     _IDENTITY_MATRIX,
     _apply_mat,
@@ -338,7 +340,7 @@ def _detect_cell_align(
     txt_x0 = min(b.x0 for b in cell_blocks)
     txt_x1 = max(b.x1 for b in cell_blocks)
     txt_w = txt_x1 - txt_x0
-    joined = " ".join(b.text.strip() for b in cell_blocks if b.text.strip())
+    joined = join_line_runs(cell_blocks)
 
     left_pad = max(0.0, txt_x0 - cell_x0)
     right_pad = max(0.0, cell_x1 - txt_x1)
@@ -472,7 +474,12 @@ def _build_table_outputs(
                 attrs.append(f'data-align="{align}"')
                 attrs.append(f'style="text-align:{align}"')
             attr_str = (" " + " ".join(attrs)) if attrs else ""
-            lines = [b.text.strip() for b in c_blocks if b.text.strip()]
+            # one entry per printed line of the cell (its text runs joined)
+            lines = [
+                b.text.strip()
+                for b in merge_line_fragments(c_blocks, writing_direction="horizontal")
+                if b.text.strip()
+            ]
             cell_html = "<br/>".join(html_escape(ln) for ln in lines)
             html_parts.append(f"<{tag}{attr_str}>{cell_html}</{tag}>")
 
@@ -766,8 +773,8 @@ def build_digital_pdf_layout(
         gaps = [(band[i + 1].x0 - band[i].x1, i) for i in range(len(band) - 1)]
         max_gap, split_i = max(gaps, key=lambda g: g[0])
         if max_gap >= max(content_w * 0.14, 36.0):
-            left_text = " ".join(b.text.strip() for b in band[: split_i + 1] if b.text.strip())
-            right_text = " ".join(b.text.strip() for b in band[split_i + 1 :] if b.text.strip())
+            left_text = join_line_runs(band[: split_i + 1])
+            right_text = join_line_runs(band[split_i + 1 :])
             positioned.append(
                 (
                     min(b.y0 for b in band),
@@ -787,7 +794,7 @@ def build_digital_pdf_layout(
                 y0=min(b.y0 for b in band),
                 x1=max(b.x1 for b in band),
                 y1=max(b.y1 for b in band),
-                text=" ".join(b.text.strip() for b in band if b.text.strip()),
+                text=join_line_runs(band),
                 source="embedded",
                 is_vertical=False,
                 font_size=max(b.font_size for b in band),

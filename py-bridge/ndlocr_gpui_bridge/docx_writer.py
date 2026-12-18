@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape as xml_escape
 import zipfile
 
+from .docx_fit import LINE_PITCH as docx_fit_LINE_PITCH
 from .docx_fit import fit_page
 
 
@@ -119,20 +120,28 @@ _A4_W_TWIPS, _A4_H_TWIPS = 11906, 16838
 @dataclass
 class _SectionGeometry:
     """Word section layout reproducing one source page: paper size, orientation, writing
-    direction (縦書き = `tbRl`) and the resulting text-area width."""
+    direction (縦書き = `tbRl`), the source's text area (margins) and, when measured, its
+    type size and line pitch."""
 
     width: int = _A4_W_TWIPS
     height: int = _A4_H_TWIPS
-    margin: int = 1440
+    left: int = 1440
+    top: int = 1440
+    right: int = 1440
+    bottom: int = 1440
+    header: int = 720  # distance of the header / footer text from the page edge
+    footer: int = 720
     vertical: bool = False
+    font_pt: Optional[float] = None  # source body type size
+    pitch_ratio: Optional[float] = None  # source line pitch / type size
 
     @property
     def content_width(self) -> int:
-        return max(1440, self.width - 2 * self.margin)
+        return max(1440, self.width - self.left - self.right)
 
     @property
     def content_height(self) -> int:
-        return max(1440, self.height - 2 * self.margin)
+        return max(1440, self.height - self.top - self.bottom)
 
     @property
     def text_line_length(self) -> int:
@@ -144,22 +153,36 @@ class _SectionGeometry:
         """Room for successive lines (縦書き lines advance right to left across the page)."""
         return self.content_width if self.vertical else self.content_height
 
+    def reserve_header_footer(self, header_rows: int, footer_rows: int) -> None:
+        """Word moves the body down (up) when the header (footer) runs into it; make room
+        for the printed header/footer rows explicitly so the page-fit estimate holds."""
+        if header_rows:
+            need = self.header + header_rows * _HF_LINE_TWIPS + 60
+            self.top = max(self.top, need)
+        if footer_rows:
+            need = self.footer + footer_rows * _HF_LINE_TWIPS + 60
+            self.bottom = max(self.bottom, need)
+
     def xml(self) -> str:
         orient = ' w:orient="landscape"' if self.width > self.height else ""
-        hf = min(720, self.margin // 2)
         out = (
             f'<w:pgSz w:w="{self.width}" w:h="{self.height}"{orient}/>'
-            f'<w:pgMar w:top="{self.margin}" w:right="{self.margin}" w:bottom="{self.margin}" '
-            f'w:left="{self.margin}" w:header="{hf}" w:footer="{hf}" w:gutter="0"/>'
+            f'<w:pgMar w:top="{self.top}" w:right="{self.right}" w:bottom="{self.bottom}" '
+            f'w:left="{self.left}" w:header="{self.header}" w:footer="{self.footer}" w:gutter="0"/>'
         )
         if self.vertical:
             out += '<w:textDirection w:val="tbRl"/>'
         return out
 
 
+# Header/footer lines: 9pt type at an exact 11pt pitch
+_HF_LINE_TWIPS = 220
+
+
 def _section_geometry(page: Dict[str, Any]) -> _SectionGeometry:
-    """Paper size of the source page (PDF points, or image pixels at its DPI) and whether it
-    is written vertically. Falls back to A4 portrait when the size is unknown."""
+    """Paper size of the source page (PDF points, or image pixels at its DPI), whether it is
+    written vertically, and -- when measured from the source -- its margins, type size and
+    line pitch. Falls back to A4 portrait with 1-inch-ish margins when unknown."""
     geo = _SectionGeometry(vertical=bool(page.get("vertical")))
     size = page.get("page_size_pt")
     try:
@@ -171,7 +194,27 @@ def _section_geometry(page: Dict[str, Any]) -> _SectionGeometry:
     # Word accepts 0.1–22 inch paper (144–31680 twips)
     geo.width = int(min(31680, max(1440, round(w_pt * 20))))
     geo.height = int(min(31680, max(1440, round(h_pt * 20))))
-    geo.margin = int(min(1440, max(360, round(min(geo.width, geo.height) * 0.12))))
+    m = int(min(1440, max(360, round(min(geo.width, geo.height) * 0.12))))
+    geo.left = geo.top = geo.right = geo.bottom = m
+    geo.header = geo.footer = min(720, m // 2)
+
+    metrics = page.get("text_metrics")
+    if isinstance(metrics, dict):
+        margins = metrics.get("margins_pt")
+        try:
+            l, t, r, b = (int(round(float(v) * 20)) for v in margins)  # type: ignore[union-attr]
+        except (TypeError, ValueError):
+            l = t = r = b = -1
+        if min(l, t, r, b) >= 0 and geo.width - l - r >= 1440 and geo.height - t - b >= 1440:
+            geo.left, geo.top, geo.right, geo.bottom = l, t, r, b
+            geo.header = max(200, min(720, t // 3))
+            geo.footer = max(200, min(720, b // 3))
+        font = metrics.get("font_pt")
+        pitch = metrics.get("pitch_pt")
+        if isinstance(font, (int, float)) and font > 0:
+            geo.font_pt = float(font)
+            if isinstance(pitch, (int, float)) and pitch > 0:
+                geo.pitch_ratio = float(pitch) / float(font)
     return geo
 
 
@@ -234,7 +277,11 @@ def _build_page_region_xml(
         if slots["right"]:
             runs.append(f"<w:r>{rpr}<w:tab/></w:r>")
             _t("  ".join(slots["right"]))
-        paras.append(f"<w:p><w:pPr>{tabs}</w:pPr>{''.join(runs)}</w:p>")
+        paras.append(
+            f"<w:p><w:pPr>{tabs}"
+            f'<w:spacing w:before="0" w:after="0" w:line="{_HF_LINE_TWIPS}" w:lineRule="exact"/>'
+            f"</w:pPr>{''.join(runs)}</w:p>"
+        )
     if not paras:
         paras.append("<w:p/>")
     return (
@@ -879,9 +926,17 @@ def write_docx_document(
     if per_page:
         for p_idx, region in enumerate(page_regions or []):
             refs = ""
-            cw = geometries[min(p_idx, len(geometries) - 1)].content_width
-            for kind, tag, ref_tag in (("header", "hdr", "headerReference"), ("footer", "ftr", "footerReference")):
-                xml = _build_page_region_xml(tag, list(region.get(kind) or []), cw)
+            geo_p = geometries[min(p_idx, len(geometries) - 1)]
+            parts_xml = {}
+            for kind, tag in (("header", "hdr"), ("footer", "ftr")):
+                parts_xml[kind] = _build_page_region_xml(tag, list(region.get(kind) or []), geo_p.content_width)
+            # one exact-pitch paragraph per printed header/footer row
+            geo_p.reserve_header_footer(
+                parts_xml["header"].count('w:lineRule="exact"'),
+                parts_xml["footer"].count('w:lineRule="exact"'),
+            )
+            for kind, ref_tag in (("header", "headerReference"), ("footer", "footerReference")):
+                xml = parts_xml[kind]
                 if xml not in region_parts:
                     n = 1 + sum(1 for _r, part in region_parts.values() if part.startswith(kind))
                     region_parts[xml] = (f"rIdP{kind.capitalize()}{n}", f"{kind}{n}.xml")
@@ -988,7 +1043,16 @@ def write_docx_document(
             # only where the source's pages end.
             geo = geometries[idx] if idx < len(geometries) else _SectionGeometry()
             fragment = "".join(body_parts[page_start:])
-            fitted, scale = fit_page(fragment, line_len=geo.text_line_length, avail=geo.text_block_extent)
+            # Start from the source's own type size and line pitch when they were measured
+            start = (geo.font_pt * 2.0 / 20.0) if geo.font_pt else 1.0
+            ratio = geo.pitch_ratio if geo.pitch_ratio else docx_fit_LINE_PITCH
+            fitted, scale = fit_page(
+                fragment,
+                line_len=geo.text_line_length,
+                avail=geo.text_block_extent,
+                start_scale=max(0.25, min(2.4, start)),
+                pitch_ratio=max(1.15, min(2.5, ratio)),
+            )
             page_scales.append(scale)
             body_parts[page_start:] = [fitted]
 

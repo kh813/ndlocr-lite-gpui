@@ -433,6 +433,16 @@ _NO_SPACE_BEFORE = set(":;,.)]}!?_-・。、")
 _NO_SPACE_AFTER = set("([{-_")
 
 
+_PUNCT_INK_SHORTFALL_AFTER = {
+    **{c: 0.6 for c in "、。，．）」』】〕〉》"},
+    **{c: 0.35 for c in "：；・！？"},
+}
+_PUNCT_INK_SHORTFALL_BEFORE = {
+    **{c: 0.6 for c in "（「『【〔〈《"},
+    **{c: 0.35 for c in "：；・"},
+}
+
+
 def _join_horizontal_chars(
     seg: Sequence[Tuple[str, float, float, float, float, float, int, bool]], fs: float
 ) -> str:
@@ -441,9 +451,13 @@ def _join_horizontal_chars(
         return ""
     parts: List[str] = [seg[0][0]]
     for prev, curr in zip(seg, seg[1:]):
-        gap = curr[2] - prev[4]
         prev_ch = prev[0]
         curr_ch = curr[0]
+        # Character boxes cover only the ink: full-width punctuation (「、」「）」「（」…)
+        # leaves part of its cell empty, which is not blank space between characters
+        gap = curr[2] - prev[4] - fs * (
+            _PUNCT_INK_SHORTFALL_AFTER.get(prev_ch, 0.0) + _PUNCT_INK_SHORTFALL_BEFORE.get(curr_ch, 0.0)
+        )
         prev_idx = prev[6]
         curr_idx = curr[6]
         curr_had_space = curr[7]
@@ -1018,16 +1032,6 @@ def _horizontal_rows(blocks: Sequence[TextBlock]) -> List[List[TextBlock]]:
     return out
 
 
-_PUNCT_INK_SHORTFALL_AFTER = {
-    **{c: 0.6 for c in "、。，．）」』】〕〉》"},
-    **{c: 0.35 for c in "：；・！？"},
-}
-_PUNCT_INK_SHORTFALL_BEFORE = {
-    **{c: 0.6 for c in "（「『【〔〈《"},
-    **{c: 0.35 for c in "：；・"},
-}
-
-
 def _join_fragment_text(left: str, right: str, gap: float, line_h: float) -> str:
     """Join two runs of one printed line; printed blank space between them stays a space
     (a wide gap, e.g. 「甲　：　住所」, as a full-width space)."""
@@ -1044,6 +1048,22 @@ def _join_fragment_text(left: str, right: str, gap: float, line_h: float) -> str
     if tight or b in _NO_SPACE_BEFORE or a in _NO_SPACE_AFTER or (_is_cjk_char(a) and _is_cjk_char(b)):
         return left + right
     return left + " " + right
+
+
+def join_line_runs(runs: Sequence[TextBlock]) -> str:
+    """Text of one printed line made of several runs (left to right): runs that touch are
+    joined directly, printed blank space between them is kept as a space (a wide gap as
+    a full-width space). Never inserts a space the line does not show."""
+    items = sorted((b for b in runs if b.text.strip()), key=lambda b: b.x0)
+    if not items:
+        return ""
+    line_h = sorted(max(b.y1 - b.y0, 1.0) for b in items)[len(items) // 2]
+    text = items[0].text.strip()
+    prev = items[0]
+    for blk in items[1:]:
+        text = _join_fragment_text(text, blk.text.strip(), blk.x0 - prev.x1, line_h)
+        prev = blk
+    return text
 
 
 def merge_line_fragments(blocks: Sequence[TextBlock], *, writing_direction: str = "auto") -> List[TextBlock]:

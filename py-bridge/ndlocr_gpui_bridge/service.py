@@ -23,6 +23,7 @@ import yaml
 from .document_analyzer import analyze_document, normalize_writing_direction
 from .docx_writer import write_docx_document
 from .flet_stub import ensure_flet_stub
+from .source_metrics import page_text_metrics
 from .underline import (
     detect_underlines,
     marked_page_xml,
@@ -742,6 +743,13 @@ class NdlOcrBackendService:
         # Reproduce the source page's paper size and writing direction (縦書き)
         payload["page_size_pt"] = page_result.get("page_size_pt")
         payload["vertical"] = self._page_is_vertical(page_result)
+        # ...and its typesetting (text area, type size, line pitch), so Word sets the page
+        # like the source instead of in fixed 10pt with 1-inch margins
+        payload["text_metrics"] = page_text_metrics(
+            str(page_result.get("page_xml") or ""),
+            page_result.get("page_size_pt"),
+            vertical=payload["vertical"],
+        )
         return payload
 
     def _build_docx_page_payload_body(

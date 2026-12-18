@@ -104,22 +104,23 @@ def _spacing(p: str) -> Tuple[int, int]:
     return before, after
 
 
-def _para_height(p: str, line_len: float, scale: float) -> float:
+def _para_height(p: str, line_len: float, scale: float, ratio: float = LINE_PITCH) -> float:
     width, hps, ruby = _para_metrics(p, scale)
-    pitch = _line_pitch(hps, ruby)
+    pitch = _line_pitch(hps, ruby, ratio)
     lines = max(1, math.ceil(width / max(line_len, 1.0) - 1e-9)) if width else 1
     before, after = _spacing(p)
     return lines * pitch + int(round(before * scale)) + int(round(after * scale))
 
 
-def _line_pitch(hps: int, ruby: bool) -> float:
-    """Line pitch in twips for a line whose largest type is `hps` half-points; ruby lines
-    also carry the ruby text above the base text."""
-    pitch = max(40, int(round(hps * 10.0 * LINE_PITCH)))
+def _line_pitch(hps: int, ruby: bool, ratio: float = LINE_PITCH) -> float:
+    """Line pitch in twips for a line whose largest type is `hps` half-points (`ratio`
+    times the type size: the source's own pitch when known); ruby lines also carry the
+    ruby text above the base text."""
+    pitch = max(40, int(round(hps * 10.0 * ratio)))
     return pitch + (hps * 10.0 * RUBY_EXTRA if ruby else 0.0)
 
 
-def _table_height(tbl: str, scale: float) -> float:
+def _table_height(tbl: str, scale: float, ratio: float = LINE_PITCH) -> float:
     rows: List[float] = []
     merges: Dict[int, Tuple[int, float]] = {}  # grid col -> (start row, cell height)
     groups: List[Tuple[int, int, float]] = []  # (start row, end row, height)
@@ -131,7 +132,7 @@ def _table_height(tbl: str, scale: float) -> float:
             span = int(span_m.group(1)) if span_m else 1
             w_m = _TCW_RE.search(cell)
             inner = (int(w_m.group(1)) if w_m else 2000) - 200  # cell margins 100 + 100
-            h = sum(_para_height(p, inner, scale) for p in _PARA_RE.findall(cell)) + 130
+            h = sum(_para_height(p, inner, scale, ratio) for p in _PARA_RE.findall(cell)) + 130
             if '<w:vMerge w:val="restart"/>' in cell:
                 if col in merges:
                     s, mh = merges.pop(col)
@@ -156,26 +157,36 @@ def _table_height(tbl: str, scale: float) -> float:
     return sum(rows)
 
 
-def estimate_page_height(fragment: str, line_len: float, scale: float = 1.0) -> float:
-    """Estimated height (twips) of one page's body OOXML, written at `scale`."""
+def estimate_page_height(
+    fragment: str, line_len: float, scale: float = 1.0, ratio: float = LINE_PITCH
+) -> float:
+    """Estimated height (twips) of one page's body OOXML, written at `scale` with a line
+    pitch of `ratio` times the type size."""
     total = 0.0
     for m in _TOP_RE.finditer(fragment):
         el = m.group(0)
-        total += _table_height(el, scale) if el.startswith("<w:tbl>") else _para_height(el, line_len, scale)
+        total += (
+            _table_height(el, scale, ratio)
+            if el.startswith("<w:tbl>")
+            else _para_height(el, line_len, scale, ratio)
+        )
     return total
 
 
-def fit_scale(fragment: str, line_len: float, avail: float) -> float:
-    """Largest scale (<= 1) at which the page is estimated to fit in `avail` twips."""
+def fit_scale(
+    fragment: str, line_len: float, avail: float, *, start: float = 1.0, ratio: float = LINE_PITCH
+) -> float:
+    """Largest scale (<= `start`, the source's own type size when known) at which the
+    page is estimated to fit in `avail` twips."""
     target = avail * FILL_RATIO
-    if estimate_page_height(fragment, line_len, 1.0) <= target:
-        return 1.0
-    lo, hi = MIN_SCALE, 1.0
-    if estimate_page_height(fragment, line_len, lo) > target:
+    if estimate_page_height(fragment, line_len, start, ratio) <= target:
+        return start
+    lo, hi = min(MIN_SCALE, start), start
+    if estimate_page_height(fragment, line_len, lo, ratio) > target:
         return lo
     for _ in range(18):
         mid = (lo + hi) / 2.0
-        if estimate_page_height(fragment, line_len, mid) <= target:
+        if estimate_page_height(fragment, line_len, mid, ratio) <= target:
             lo = mid
         else:
             hi = mid
@@ -190,7 +201,7 @@ _SIZED_ATTR_RE = re.compile(r'(<w:(?:sz|szCs|hps|hpsRaise|hpsBaseText) w:val=)"(
 _RPR_IN_RUN_RE = re.compile(r"<w:r><w:rPr>(.*?)</w:rPr>", re.S)
 
 
-def _apply_to_paragraph(p: str, scale: float) -> str:
+def _apply_to_paragraph(p: str, scale: float, ratio: float = LINE_PITCH) -> str:
     if p == "<w:p/>":
         p = "<w:p></w:p>"
     _w, hps_scaled, ruby = _para_metrics(p, scale)
@@ -218,7 +229,7 @@ def _apply_to_paragraph(p: str, scale: float) -> str:
     p = p.replace("<w:r><w:t", f"<w:r><w:rPr>{sz_tag}</w:rPr><w:t")
 
     # Exact line pitch (with room for ruby) and scaled paragraph spacing
-    pitch = int(round(_line_pitch(hps_scaled, ruby)))
+    pitch = int(round(_line_pitch(hps_scaled, ruby, ratio)))
     rule = "exact"
     spacing = (
         f'<w:spacing w:before="{int(round(before * scale))}" w:after="{int(round(after * scale))}" '
@@ -235,22 +246,22 @@ def _apply_to_paragraph(p: str, scale: float) -> str:
     return p.replace("<w:p>", f"<w:p><w:pPr>{spacing}</w:pPr>", 1)
 
 
-def apply_scale(fragment: str, scale: float) -> str:
+def apply_scale(fragment: str, scale: float, ratio: float = LINE_PITCH) -> str:
     """Rewrite one page's body OOXML with type, line pitch and spacing scaled."""
-    return _PARA_RE.sub(lambda m: _apply_to_paragraph(m.group(0), scale), fragment)
+    return _PARA_RE.sub(lambda m: _apply_to_paragraph(m.group(0), scale, ratio), fragment)
 
 
-def fit_page(fragment: str, *, line_len: float, avail: float) -> Tuple[str, float]:
-    """Return the page's OOXML written to fit `avail` twips, and the scale used."""
-    scale = fit_scale(fragment, line_len, avail)
-    return apply_scale(fragment, scale), scale
+def fit_page(
+    fragment: str,
+    *,
+    line_len: float,
+    avail: float,
+    start_scale: float = 1.0,
+    pitch_ratio: float = LINE_PITCH,
+) -> Tuple[str, float]:
+    """Return the page's OOXML written to fit `avail` twips, and the scale used.
 
-
-def fit_pages(fragments: Sequence[str], dims: Sequence[Tuple[float, float]]) -> Tuple[List[str], List[float]]:
-    out: List[str] = []
-    scales: List[float] = []
-    for frag, (line_len, avail) in zip(fragments, dims):
-        f, s = fit_page(frag, line_len=line_len, avail=avail)
-        out.append(f)
-        scales.append(s)
-    return out, scales
+    `start_scale` / `pitch_ratio` set the page in the source's own type size and line
+    pitch (relative to the writer's 10pt default); smaller type is used only if needed."""
+    scale = fit_scale(fragment, line_len, avail, start=start_scale, ratio=pitch_ratio)
+    return apply_scale(fragment, scale, pitch_ratio), scale
