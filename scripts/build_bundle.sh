@@ -68,9 +68,9 @@ if [ "$(uname -s)" = "Darwin" ]; then
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.11</string>
+    <string>0.3.12</string>
     <key>CFBundleVersion</key>
-    <string>31</string>
+    <string>32</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>

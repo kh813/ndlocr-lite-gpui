@@ -616,6 +616,130 @@ class TestPdfPipeline(unittest.TestCase):
         self.assertEqual(only_folios.footer_text, "")
         self.assertTrue(only_folios.has_page_numbers)
 
+    def test_scanned_pdf_outputs_never_print_a_pages_folio_as_footer_end_to_end(self) -> None:
+        """Regression (v0.3.11): a scanned 82-page registry whose folios (`8/82`) DEIMv2
+        labelled `柱` produced `footer: "22/82"` in Markdown and `22/82   12 / 161` in the
+        Word footer. Runs the real `run_ocr` scanned-PDF path (deskew, filters, header/footer
+        separation, Markdown/DOCX/TXT writers) with only the upstream OCR engine faked."""
+        import re
+        from unittest import mock
+
+        n_pages = 6
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pdf_path = root / "scan_registry.pdf"
+            c = canvas.Canvas(str(pdf_path), pagesize=(595, 842))
+            for i in range(n_pages):
+                png = root / f"p{i}.png"
+                img = Image.new("RGB", (1240, 1754), "white")
+                ImageDraw.Draw(img).rectangle((100, 300 + i * 10, 400, 330 + i * 10), fill="black")
+                img.save(png)
+                c.drawImage(str(png), 0, 0, width=595, height=842)
+                c.showPage()
+            c.save()
+
+            calls = {"n": 0}
+
+            def fake_upstream_ocr(*, img, inputname, **_kw):
+                calls["n"] += 1
+                page_no = calls["n"]
+                h, w = img.shape[:2]
+                folio_type = "柱" if page_no % 2 else "ノンブル"
+                rows = [
+                    ("柱", 0.03, "東京都千代田区丸の内一丁目1番1号"),
+                    ("本文", 0.30, f"本文の内容その{page_no}"),
+                    ("本文", 0.50, f"発行可能株式総数 {page_no}00株"),
+                    (folio_type, 0.985, f"{page_no}/82"),
+                ]
+                xml_lines = []
+                for k, (ltype, yr, text) in enumerate(rows):
+                    x = int(w * 0.85) if text.endswith("/82") else int(w * 0.1)
+                    lw = int(w * 0.08) if text.endswith("/82") else int(w * 0.6)
+                    xml_lines.append(
+                        f'<LINE TYPE="{ltype}" ORDER="{k}" X="{x}" Y="{int(h * yr)}" '
+                        f'WIDTH="{lw}" HEIGHT="{int(h * 0.015)}" CONF="0.95" STRING="{text}"/>'
+                    )
+                page_xml = (
+                    f'<OCRDATASET><PAGE IMAGENAME="{inputname}" WIDTH="{w}" HEIGHT="{h}">'
+                    + "".join(xml_lines)
+                    + "</PAGE></OCRDATASET>"
+                )
+                text = "\n".join(t for _, _, t in rows)
+                return {
+                    "page_xml": page_xml,
+                    "text": text,
+                    "markdown_text": text,
+                    "markdown_styles": {},
+                    "json_lines": [],
+                    "text_layer_lines": [],
+                    "img_width": w,
+                    "img_height": h,
+                    "img_name": inputname,
+                    "line_count": len(rows),
+                    "vertical_line_count": 0,
+                }
+
+            svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+            try:
+                svc.initialize([])
+                svc.ensure_runtime_modules_loaded()
+                svc._models_ready = True
+                svc.prepare_input_file(str(pdf_path))
+                import ndlocr_gpui_bridge.service as service_mod
+
+                with mock.patch.object(
+                    svc._ocr, "_run_ocr_on_image_array", side_effect=fake_upstream_ocr
+                ), mock.patch.object(
+                    service_mod,
+                    "filter_background_pattern_lines",
+                    wraps=service_mod.filter_background_pattern_lines,
+                ) as pattern_filter:
+                    res = svc.run_ocr(
+                        output_dir=str(root / "out"),
+                        config_override={
+                            "pdf_input_mode": "ocr",
+                            "strip_headers_footers": True,
+                            "table_structure": False,
+                            "txt": True,
+                            "markdown": True,
+                            "docx": True,
+                            "tei": False,
+                            "pdf": False,
+                            "visualize": False,
+                        },
+                        auto_load_models=False,
+                    )
+            finally:
+                svc.cleanup()
+
+            self.assertEqual(calls["n"], n_pages)
+            # Every OCR'd page goes through the paper-pattern line filter (v0.3.11)
+            self.assertEqual(pattern_filter.call_count, n_pages)
+            out = Path(res["effective_output_dir"])
+            md = (out / "scan_registry.md").read_text(encoding="utf-8")
+            self.assertTrue(md.startswith("---\n"), md[:200])
+            front, body = md.split("\n---\n", 1)
+            self.assertIn('header: "東京都千代田区丸の内一丁目1番1号"', front)
+            self.assertIn("page_numbers: true", front)
+            self.assertNotIn("footer:", front)
+            self.assertNotRegex(md, r"\d+/82")
+            for p in range(1, n_pages + 1):
+                self.assertIn(f"本文の内容その{p}", body)
+            txt = (out / "scan_registry.txt").read_text(encoding="utf-8")
+            self.assertNotRegex(txt, r"\d+/82")
+            self.assertIn("本文の内容その1", txt)
+
+            with zipfile.ZipFile(out / "scan_registry.docx") as zf:
+                ftr = zf.read("word/footer1.xml").decode("utf-8")
+                doc = zf.read("word/document.xml").decode("utf-8")
+            ftr_text = "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", ftr))
+            # Only Word's own PAGE / NUMPAGES field: no text before it, no scanned folio
+            self.assertEqual(ftr_text.strip(), "1 / 1")
+            self.assertIn('w:instr="PAGE"', ftr)
+            self.assertIn('w:instr="NUMPAGES"', ftr)
+            self.assertNotRegex(doc, r"\d+/82")
+            self.assertIn("本文の内容その3", doc)
+
     def test_header_footer_and_page_number_separation_word_and_markdown(self) -> None:
         """Verify repeated headers, footers, and page numbers are stripped from body
         and mapped to native Word header1.xml / footer1.xml (PAGE/NUMPAGES) + Markdown frontmatter."""
@@ -2021,6 +2145,16 @@ class TestPdfPipeline(unittest.TestCase):
         self.assertNotIn("0000000", res["page_xml"])
         self.assertIn("平成30年12月17日変更", res["page_xml"])
 
+
+        # Integrated into the default scan preprocessing (before OCR)
+        from ndlocr_gpui_bridge.scan_preprocess import preprocess_scan_image
+
+        pre = preprocess_scan_image(noisy.copy(), auto_deskew=False, exclude_qr_and_stamps=False)
+        self.assertLess(int((pre < 128).any(axis=2).sum()), int((noisy < 128).any(axis=2).sum()))
+        self.assertEqual(
+            int((preprocess_scan_image(noisy.copy(), auto_deskew=False, exclude_qr_and_stamps=False, remove_dot_pattern=False) < 128).any(axis=2).sum()),
+            int((noisy < 128).any(axis=2).sum()),
+        )
     def test_filter_background_pattern_lines_drops_faint_and_low_confidence_pattern_lines(
         self,
     ) -> None:
@@ -2184,6 +2318,176 @@ class TestPdfPipeline(unittest.TestCase):
             _trim_low_confidence_ascii_tail(confident, _CharConfRecognizer(confident, 0.97), crop),
             confident,
         )
+
+    @staticmethod
+    def _fixed_reading_recognizer(read_fn, conf: float):
+        """PARSeq stand-in: `read()` returns `read_fn(crop)`; logits give `conf` per step."""
+        import numpy as np
+
+        class _Rec:
+            output_names = ["out"]
+            input_names = ["in"]
+
+            def __init__(self) -> None:
+                self.session = self
+
+            def read(self, crop):
+                return read_fn(crop)
+
+            def preprocess(self, crop):
+                return crop
+
+            def run(self, _names, _feeds):
+                vocab = 8
+                steps = []
+                for t in range(6):
+                    row = np.full(vocab, (1.0 - conf) / (vocab - 1))
+                    row[0 if t == 5 else 1 + t % 3] = conf
+                    steps.append(np.log(row))
+                return [np.array([steps])]
+
+        return _Rec()
+
+    def test_pattern_piece_verdicts_for_wide_gap_and_cell_recovery_pieces(self) -> None:
+        """Regression (v0.3.11) for `_is_pattern_piece`: fragments read from the faint halo
+        left after 地紋 removal, dash-only and Latin-gibberish pieces are rejected; a dark,
+        confidently read Japanese piece is kept."""
+        import numpy as np
+        from ndlocr_gpui_bridge.scan_preprocess import _is_pattern_piece
+
+        dark = np.full((32, 200, 3), 255, dtype=np.uint8)
+        dark[8:24, 10:190] = 20
+        faint = np.full((32, 200, 3), 255, dtype=np.uint8)
+        faint[8:24, 10:190] = 200
+        sure = self._fixed_reading_recognizer(lambda _c: "", 0.99)
+        unsure = self._fixed_reading_recognizer(lambda _c: "", 0.70)
+
+        self.assertFalse(_is_pattern_piece("本店所在地", sure, dark))
+        self.assertTrue(_is_pattern_piece("本店所在地", sure, faint))  # halo only
+        self.assertTrue(_is_pattern_piece("ミュニュー", sure, faint))
+        self.assertTrue(_is_pattern_piece("--------", sure, dark))
+        self.assertTrue(_is_pattern_piece("0,000000000000000000000", sure, dark))
+        self.assertTrue(_is_pattern_piece("CON CON CONTER", unsure, dark))
+        self.assertFalse(_is_pattern_piece("CON CON CONTER", unsure, dark, cjk_page=False))
+        self.assertTrue(_is_pattern_piece("発行可能株式", unsure, dark, min_conf=0.9))
+        self.assertFalse(_is_pattern_piece("発行可能株式", sure, dark, min_conf=0.9))
+
+    def test_missed_cell_recovery_rejects_pattern_bands_and_keeps_real_text(self) -> None:
+        """Regression (v0.3.11): table-cell recovery OCR'd hatch / 地紋 bands in empty cells
+        into `"`, `………`, `ミュニュー`, `月1年1月1日本研究所得られる。`. A real printed
+        line in an empty cell must still be recovered."""
+        import cv2
+        import numpy as np
+        from ndlocr_gpui_bridge.scan_preprocess import _recover_missed_cell_lines
+
+        def cell_with_band(band_h: int, ink: int) -> np.ndarray:
+            img = np.full((200, 700, 3), 255, dtype=np.uint8)
+            y0 = 100 - band_h // 2
+            for x in range(60, 560, 30):
+                img[y0 : y0 + band_h, x : x + 24] = ink
+            return img
+
+        def recover(img: np.ndarray, text: str, conf: float):
+            rec = self._fixed_reading_recognizer(lambda _c: text, conf)
+            gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+            got = _recover_missed_cell_lines(
+                img, gray, 0.0, 0.0, 700.0, 200.0, [],
+                recognizer30=rec, recognizer50=rec, recognizer100=rec, ref_line_h=30.0,
+            )
+            return [ln.text for ln in got]
+
+        normal_dark = cell_with_band(30, 20)
+        self.assertEqual(recover(normal_dark, "発行可能株式総数", 0.95), ["発行可能株式総数"])
+        # Punctuation / single-symbol readings are never a recovered line
+        self.assertEqual(recover(normal_dark, '"', 0.95), [])
+        self.assertEqual(recover(normal_dark, "………", 0.95), [])
+        self.assertEqual(recover(normal_dark, "1 '", 0.95), [])
+        # Only faint halo ink (what remains of a removed dot 地紋) -> not text
+        self.assertEqual(recover(cell_with_band(30, 160), "ミュニュー", 0.95), [])
+        # A band far taller than a text line must be read with high confidence
+        tall = cell_with_band(80, 20)
+        self.assertEqual(recover(tall, "月1年1月1日本研究所得られる。", 0.80), [])
+        self.assertEqual(recover(tall, "資本金の額", 0.97), ["資本金の額"])
+
+    def test_background_filter_repairs_recognition_loops_and_drops_separator_gibberish(
+        self,
+    ) -> None:
+        """Regression (v0.3.11): after 地紋 removal PARSeq looped on a clean line
+        (`当社は、当社は、…`) – it must be re-read, not dropped; a dashed separator split
+        into `CON COND PROND …` is dropped even at high confidence because the whole box
+        reads as `-----`."""
+        import numpy as np
+        from ndlocr_gpui_bridge.scan_preprocess import filter_background_pattern_lines
+
+        img = np.full((400, 1400, 3), 255, dtype=np.uint8)
+        boxes = {"loop": (60, 40, 660, 80), "real": (60, 140, 560, 180), "sep": (60, 260, 1340, 300)}
+        for x0, y0, x1, y1 in boxes.values():
+            for x in range(x0 + 4, x1 - 20, 34):
+                img[y0 + 6 : y1 - 6, x : x + 22] = 15
+
+        def page(texts):
+            lines = "".join(
+                f'<LINE TYPE="本文" ORDER="{i}" X="{x0}" Y="{y0}" WIDTH="{x1 - x0}" '
+                f'HEIGHT="{y1 - y0}" CONF="0.9" STRING="{texts[k]}"/>'
+                for i, (k, (x0, y0, x1, y1)) in enumerate(boxes.items())
+            )
+            xml = f'<PAGE IMAGENAME="p.png" WIDTH="1400" HEIGHT="400">{lines}</PAGE>'
+            return {"page_xml": xml, "text": "", "json_lines": [], "text_layer_lines": []}
+
+        fixed = "当社は、本新株予約権を取得することができる。"
+        looping = self._fixed_reading_recognizer(lambda _c: "当社は、当社は、当社は、当社は、", 0.95)
+
+        def by_width(crop):
+            w = crop.shape[1]
+            return "------------------------------" if w > 1000 else fixed
+
+        reader = self._fixed_reading_recognizer(by_width, 0.96)
+        res = filter_background_pattern_lines(
+            page(
+                {
+                    "loop": "当社は、当社は、当社は、当社は、",
+                    "real": "東京都千代田区丸の内一丁目",
+                    "sep": "CON COND PROND PRONT PREND PREND PRENTE",
+                }
+            ),
+            img,
+            recognizer30=looping,
+            recognizer50=reader,
+            recognizer100=reader,
+        )
+        kept = [ln for ln in res["text"].splitlines() if ln.strip()]
+        self.assertEqual(kept, [fixed, "東京都千代田区丸の内一丁目"])
+
+    def test_analyzer_recommends_watermark_removal_for_gray_monochrome_ground_pattern(
+        self,
+    ) -> None:
+        """Regression (v0.3.11): gray guilloche / tiled 「複写」 copy-guard patterns were not
+        detected (only pastel colours were); gray-printed text alone must not trigger it."""
+        import cv2
+        import numpy as np
+        from ndlocr_gpui_bridge.document_analyzer import detect_watermark_from_rgb_array
+
+        rng = np.random.default_rng(3)
+        h, w = 1400, 1000
+
+        def text_rows(img, ink):
+            for y in range(120, h - 120, 60):
+                for x in range(80, w - 80, 26):
+                    if rng.random() < 0.85:
+                        cv2.rectangle(img, (x, y), (x + 18, y + 20), (ink,) * 3, 2)
+
+        guilloche = np.full((h, w, 3), 255, dtype=np.uint8)
+        for k in range(0, h + w, 14):
+            pts = np.array(
+                [[x, int(k - x * 0.6 + 12 * np.sin(x / 25.0))] for x in range(0, w, 6)], np.int32
+            )
+            cv2.polylines(guilloche, [pts], False, (185, 185, 185), 1)
+        text_rows(guilloche, 20)
+        self.assertTrue(detect_watermark_from_rgb_array(guilloche, np)[0])
+
+        gray_text_only = np.full((h, w, 3), 255, dtype=np.uint8)
+        text_rows(gray_text_only, 120)
+        self.assertFalse(detect_watermark_from_rgb_array(gray_text_only, np)[0])
 
     def test_light_pattern_layer_detection_and_removal_spares_gray_text_and_shading(
         self,

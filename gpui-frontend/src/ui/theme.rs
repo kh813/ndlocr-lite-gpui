@@ -121,4 +121,17 @@ mod tests {
             assert!(!list.iter().any(|n| n == zh), "unexpected {zh}");
         }
     }
+
+    /// Regression (v0.3.11): every top-level screen (bootstrap, fatal error, main root)
+    /// must apply the Japanese-first font, or kanji fall back to Chinese glyph shapes on
+    /// non-Japanese system locales.
+    #[test]
+    fn every_root_screen_applies_the_japanese_ui_font() {
+        let src = include_str!("app_view.rs");
+        let applied = src.matches(".font(japanese_ui_font())").count();
+        assert!(applied >= 3, "japanese_ui_font() applied on {applied} roots, expected >= 3");
+        let root = src.find("\"ndlocr-root\"").expect("main root element");
+        let window = &src[root..(root + 600).min(src.len())];
+        assert!(window.contains(".font(japanese_ui_font())"), "main root lacks the font");
+    }
 }
