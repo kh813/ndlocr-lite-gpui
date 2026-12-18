@@ -570,6 +570,52 @@ class TestPdfPipeline(unittest.TestCase):
             finally:
                 svc.cleanup()
 
+    def test_folio_labelled_as_running_head_is_not_used_as_footer_text(self) -> None:
+        """DEIMv2 labels some scanned folios (`8/82`) as `柱`. That one page's folio must
+        not become the document footer (DOCX showed `8/82   12 / 161` on every page)."""
+        from ndlocr_gpui_bridge.header_footer import extract_headers_footers
+
+        def page(n: int, folio_type: str) -> Dict[str, Any]:
+            return {
+                "img_height": 1000,
+                "page_xml": (
+                    '<OCRDATASET><PAGE HEIGHT="1000">'
+                    f'<LINE TYPE="柱" X="10" Y="20" WIDTH="300" HEIGHT="20" STRING="東京都千代田区丸の内一丁目1番1号"/>'
+                    f'<LINE TYPE="本文" X="10" Y="400" WIDTH="300" HEIGHT="20" STRING="本文{n}"/>'
+                    f'<LINE TYPE="本文" X="10" Y="980" WIDTH="300" HEIGHT="20" STRING="整理番号ア123456*下線のあるものは抹消事項であることを示す。"/>'
+                    f'<LINE TYPE="{folio_type}" X="800" Y="980" WIDTH="60" HEIGHT="20" STRING="{n}/82"/>'
+                    "</PAGE></OCRDATASET>"
+                ),
+            }
+
+        pages = [page(n, "柱" if n % 2 else "ノンブル") for n in range(1, 9)]
+        info = extract_headers_footers(pages)
+        self.assertEqual(info.footer_text, "整理番号ア123456*下線のあるものは抹消事項であることを示す。")
+        self.assertEqual(info.header_text, "東京都千代田区丸の内一丁目1番1号")
+        self.assertTrue(info.has_page_numbers)
+        self.assertEqual(info.page_number_position, "footer")
+        for pr in info.cleaned_page_results:
+            self.assertNotIn("/82", pr["markdown_text"])
+            self.assertIn("本文", pr["markdown_text"])
+
+        # A folio-only footer never becomes the footer text.
+        only_folios = extract_headers_footers(
+            [
+                {
+                    "img_height": 1000,
+                    "page_xml": (
+                        '<OCRDATASET><PAGE HEIGHT="1000">'
+                        f'<LINE TYPE="本文" X="10" Y="400" WIDTH="300" HEIGHT="20" STRING="本文{n}"/>'
+                        f'<LINE TYPE="柱" X="800" Y="980" WIDTH="60" HEIGHT="20" STRING="{n}/82"/>'
+                        "</PAGE></OCRDATASET>"
+                    ),
+                }
+                for n in range(1, 6)
+            ]
+        )
+        self.assertEqual(only_folios.footer_text, "")
+        self.assertTrue(only_folios.has_page_numbers)
+
     def test_header_footer_and_page_number_separation_word_and_markdown(self) -> None:
         """Verify repeated headers, footers, and page numbers are stripped from body
         and mapped to native Word header1.xml / footer1.xml (PAGE/NUMPAGES) + Markdown frontmatter."""

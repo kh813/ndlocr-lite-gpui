@@ -165,6 +165,20 @@ def _remove_xml_elements(root: ET.Element, target_ids: Set[int]) -> None:
                 parent.remove(child)
 
 
+def _pick_running_text(candidates: Counter[str]) -> str:
+    """The document-wide header/footer text, never a bare folio.
+
+    One page's folio (`8/82`) is not a running header/footer: the DOCX footer adds its
+    own `PAGE / NUMPAGES` field, so reproducing it on every page would print
+    `8/82   12 / 161` (an invented page number) under each page.
+    """
+    for text, _count in candidates.most_common():
+        if is_page_number_text(text) or not _DIGITS_RE.sub("", text).strip(" /-–—―|｜・"):
+            continue
+        return text
+    return ""
+
+
 def extract_headers_footers(
     page_results: Sequence[Dict[str, Any]],
 ) -> HeaderFooterAnalysis:
@@ -222,7 +236,15 @@ def extract_headers_footers(
             norm = _normalize_for_repetition(txt)
 
             role: Optional[str] = None
-            if ltype == "柱":
+            if is_page_number_text(txt) and (
+                ltype in ("柱", "ノンブル")
+                or y_ratio <= _TOP_MARGIN_RATIO
+                or y_ratio >= _BOTTOM_MARGIN_RATIO
+            ):
+                # DEIMv2 sometimes labels a folio such as `8/82` as `柱` (running head);
+                # it is still a page number, never the document's header/footer text.
+                role = "page_number"
+            elif ltype == "柱":
                 role = "footer" if y_ratio >= 0.5 else "header"
             elif ltype == "ノンブル":
                 role = "page_number"
@@ -310,8 +332,8 @@ def extract_headers_footers(
                 new_pr["layout_markdown"] = "\n".join(kept_md_lines).strip()
         cleaned_pages.append(new_pr)
 
-    header_text = header_candidates.most_common(1)[0][0] if header_candidates else ""
-    footer_text = footer_candidates.most_common(1)[0][0] if footer_candidates else ""
+    header_text = _pick_running_text(header_candidates)
+    footer_text = _pick_running_text(footer_candidates)
     page_num_pos = (
         page_num_positions.most_common(1)[0][0] if page_num_positions else "footer"
     )
