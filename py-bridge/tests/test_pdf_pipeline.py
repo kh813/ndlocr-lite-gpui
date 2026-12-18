@@ -616,6 +616,165 @@ class TestPdfPipeline(unittest.TestCase):
         self.assertEqual(only_folios.footer_text, "")
         self.assertTrue(only_folios.has_page_numbers)
 
+    @staticmethod
+    def _docx_sections_header_footer(docx_path) -> List[Dict[str, List[str]]]:
+        """Per Word section (= per source page): its header/footer rows as shown, with
+        `\t` for the centre/right tab stops; also fails on any PAGE/NUMPAGES field."""
+        import re
+
+        with zipfile.ZipFile(docx_path) as zf:
+            doc = zf.read("word/document.xml").decode("utf-8")
+            rels = zf.read("word/_rels/document.xml.rels").decode("utf-8")
+            targets = dict(re.findall(r'Id="([^"]+)"[^>]*Target="([^"]+)"', rels))
+            parts = {
+                rid: zf.read(f"word/{t}").decode("utf-8")
+                for rid, t in targets.items()
+                if t.startswith(("header", "footer"))
+            }
+        for xml in parts.values():
+            if 'w:instr="PAGE"' in xml or 'w:instr="NUMPAGES"' in xml:
+                raise AssertionError("Word page-number field found in header/footer")
+
+        def rows(xml: str) -> List[str]:
+            out = []
+            for para in re.findall(r"<w:p[ >].*?</w:p>|<w:p/>", xml):
+                text = "".join(
+                    "\t" if tok == "<w:tab/>" else re.sub(r"<[^>]+>", "", tok)
+                    for tok in re.findall(r"<w:tab/>|<w:t[ >][^<]*</w:t>", para)
+                )
+                if text.strip():
+                    out.append(text)
+            return out
+
+        sections = []
+        for sect in re.findall(r"<w:sectPr>(.*?)</w:sectPr>", doc):
+            hdr = re.search(r'headerReference w:type="default" r:id="([^"]+)"', sect)
+            ftr = re.search(r'footerReference w:type="default" r:id="([^"]+)"', sect)
+            sections.append(
+                {
+                    "header": rows(parts[hdr.group(1)]) if hdr else [],
+                    "footer": rows(parts[ftr.group(1)]) if ftr else [],
+                }
+            )
+        return sections
+
+    def test_running_footer_found_despite_ocr_variants_and_junk_folio_dropped(self) -> None:
+        """Observed on a real 82-page registry: the printed footer row `整理番号… *下線の
+        あるものは抹消事項であることを示す。  N/82` is OCR'd with per-page variants
+        (misread kanji, punctuation, the folio merged into the same line or truncated).
+        Each page's footer is still recognised and kept per page, left text and right folio
+        split; a `ノンブル` that is Latin gibberish from the ground pattern is dropped."""
+        variants = [
+            "整理番号ア123456 *下線のあるものは抹消事項であることを示す。",
+            "整理番号ア123456□※下線のあるものは抹消事項であることを示す。",
+            "整理番号,ア12.3456」*下黒のあるものは抹消事項であることを示す。",
+            "整理番号ア123456 *下線のあるものは採消事項であることを示す。  4/6",
+            "整理番号ア1・23456※下県のあるものは抹消事項であることを示す。",
+            "整理番号ア123456*下線のあるものは抹消事項であることを示す.",
+        ]
+        pages = []
+        for i, footer in enumerate(variants, start=1):
+            lines = [
+                f'<LINE TYPE="本文" X="100" Y="300" WIDTH="600" HEIGHT="20" STRING="本文{i}行目"/>',
+                f'<LINE TYPE="本文" X="120" Y="985" WIDTH="560" HEIGHT="14" STRING="{footer}"/>',
+            ]
+            if i != 4:
+                lines.append(f'<LINE TYPE="ノンブル" X="730" Y="985" WIDTH="40" HEIGHT="14" STRING="{i}/6"/>')
+            if i == 2:
+                lines.append('<LINE TYPE="ノンブル" X="720" Y="996" WIDTH="60" HEIGHT="4" STRING="for ationd anter mented of of"/>')
+            pages.append(
+                {
+                    "img_height": 1000,
+                    "img_width": 800,
+                    "page_xml": '<PAGE WIDTH="800" HEIGHT="1000">' + "".join(lines) + "</PAGE>",
+                }
+            )
+        info = extract_headers_footers(pages)
+        for i, (region, cleaned) in enumerate(zip(info.page_regions, info.cleaned_page_results), 1):
+            texts = [d["text"] for d in region["footer"]]
+            self.assertIn(f"{i}/6", texts, texts)
+            self.assertTrue(any("整理番号" in t for t in texts), texts)
+            self.assertNotIn("整理番号", cleaned["markdown_text"])
+            self.assertIn(f"本文{i}行目", cleaned["markdown_text"])
+            self.assertFalse(any("ationd" in t for t in texts))
+            self.assertNotIn("ationd", cleaned["markdown_text"])
+        # The merged line's folio is split off to the right-hand side
+        merged = info.page_regions[3]["footer"]
+        self.assertEqual(
+            [d["text"] for d in merged],
+            ["整理番号ア123456 *下線のあるものは採消事項であることを示す。", "4/6"],
+        )
+        self.assertGreater(merged[1]["x0_ratio"], 0.7)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir) / "f.docx"
+            write_docx_document(
+                out,
+                [{"text": p["markdown_text"]} for p in info.cleaned_page_results],
+                page_regions=info.page_regions,
+            )
+            sections = self._docx_sections_header_footer(out)
+            self.assertEqual(sections[3]["footer"], [
+                "\t整理番号ア123456 *下線のあるものは採消事項であることを示す。\t4/6"
+            ])
+            self.assertTrue(all(s["footer"][-1].endswith(f"\t{i}/6") for i, s in enumerate(sections, 1)))
+
+    def test_docx_reproduces_each_pages_own_header_footer_at_printed_position(self) -> None:
+        """Word output: a page whose source has no header/footer gets none (no inheritance
+        from the previous section); a registry footer with `整理番号…` at the left and the
+        folio at the right on one printed row is reproduced as one row, left + right."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir) / "regions.docx"
+            regions = [
+                {
+                    "header": [],
+                    "footer": [
+                        {"text": "整理番号ア123456 *下線のあるものは抹消事項であることを示す。", "x_ratio": 0.3, "x0_ratio": 0.05, "x1_ratio": 0.55, "y_ratio": 0.975},
+                        {"text": "1/3", "x_ratio": 0.92, "x0_ratio": 0.9, "x1_ratio": 0.95, "y_ratio": 0.976},
+                    ],
+                },
+                {"header": [], "footer": []},
+                {
+                    "header": [
+                        {"text": "第三章", "x_ratio": 0.5, "x0_ratio": 0.46, "x1_ratio": 0.54, "y_ratio": 0.03},
+                    ],
+                    "footer": [
+                        {"text": "- 3 -", "x_ratio": 0.5, "x0_ratio": 0.47, "x1_ratio": 0.53, "y_ratio": 0.97},
+                    ],
+                },
+            ]
+            write_docx_document(
+                out,
+                [{"text": "一ページ目"}, {"text": "二ページ目"}, {"text": "三ページ目"}],
+                header_text="第三章",  # ignored when per-page regions are given
+                include_page_numbers=True,  # ditto: never a Word PAGE field
+                page_regions=regions,
+            )
+            self.assertEqual(
+                self._docx_sections_header_footer(out),
+                [
+                    {
+                        "header": [],
+                        "footer": ["整理番号ア123456 *下線のあるものは抹消事項であることを示す。\t\t1/3"],
+                    },
+                    {"header": [], "footer": []},
+                    {"header": ["\t第三章"], "footer": ["\t- 3 -"]},
+                ],
+            )
+            with zipfile.ZipFile(out) as zf:
+                doc = zf.read("word/document.xml").decode("utf-8")
+                for part in zf.namelist():
+                    if part.endswith((".xml", ".rels")):
+                        ET.fromstring(zf.read(part))
+            # Every section names its own header AND footer, so Word never carries a
+            # previous page's header/footer onto a page that has none
+            self.assertEqual(doc.count("<w:sectPr>"), 3)
+            self.assertEqual(doc.count("headerReference"), 3)
+            self.assertEqual(doc.count("footerReference"), 3)
+            self.assertNotIn('w:type="page"', doc)  # section breaks start each page
+            for body_text in ("一ページ目", "二ページ目", "三ページ目"):
+                self.assertIn(body_text, doc)
+
     def test_scanned_pdf_outputs_never_print_a_pages_folio_as_footer_end_to_end(self) -> None:
         """Regression (v0.3.11): a scanned 82-page registry whose folios (`8/82`) DEIMv2
         labelled `柱` produced `footer: "22/82"` in Markdown and `22/82   12 / 161` in the
@@ -722,7 +881,13 @@ class TestPdfPipeline(unittest.TestCase):
             self.assertIn('header: "東京都千代田区丸の内一丁目1番1号"', front)
             self.assertIn("page_numbers: true", front)
             self.assertNotIn("footer:", front)
-            self.assertNotRegex(md, r"\d+/82")
+            # Each page keeps exactly its own folio (as an invisible comment), once
+            visible = re.sub(r"<!--.*?-->", "", body)
+            self.assertNotRegex(visible, r"\d+/82")
+            self.assertEqual(
+                re.findall(r"<!-- footer: (\d+/82) -->", body),
+                [f"{p}/82" for p in range(1, n_pages + 1)],
+            )
             for p in range(1, n_pages + 1):
                 self.assertIn(f"本文の内容その{p}", body)
             txt = (out / "scan_registry.txt").read_text(encoding="utf-8")
@@ -730,14 +895,17 @@ class TestPdfPipeline(unittest.TestCase):
             self.assertIn("本文の内容その1", txt)
 
             with zipfile.ZipFile(out / "scan_registry.docx") as zf:
-                ftr = zf.read("word/footer1.xml").decode("utf-8")
                 doc = zf.read("word/document.xml").decode("utf-8")
-            ftr_text = "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", ftr))
-            # Only Word's own PAGE / NUMPAGES field: no text before it, no scanned folio
-            self.assertEqual(ftr_text.strip(), "1 / 1")
-            self.assertIn('w:instr="PAGE"', ftr)
-            self.assertIn('w:instr="NUMPAGES"', ftr)
-            self.assertNotRegex(doc, r"\d+/82")
+            self.assertNotRegex(doc.split("<w:sectPr>")[0], r"\d+/82")
+            # One Word section per source page, each with that page's own folio at the
+            # right (as printed) and no Word page-number field
+            self.assertEqual(
+                self._docx_sections_header_footer(out / "scan_registry.docx"),
+                [
+                    {"header": ["東京都千代田区丸の内一丁目1番1号"], "footer": [f"\t\t{p}/82"]}
+                    for p in range(1, n_pages + 1)
+                ],
+            )
             self.assertIn("本文の内容その3", doc)
 
     def test_document_without_printed_page_numbers_gets_none_in_any_output(self) -> None:
@@ -887,41 +1055,50 @@ class TestPdfPipeline(unittest.TestCase):
                 self.assertIn('header: "Sample Corp Registry Report"', md_text)
                 self.assertIn('footer: "Legal Affairs Bureau"', md_text)
                 self.assertIn("page_numbers: true", md_text)
-                # Body after frontmatter must NOT repeat header/footer/page numbers
+                # Visible body must NOT repeat header/footer/page numbers; each page keeps
+                # its own header/footer as printed in invisible comments
+                import re
+
                 md_body = md_text.split("---\n\n", 1)[1]
-                self.assertIn("Unique Body Paragraph For Section 1", md_body)
-                self.assertIn("Unique Body Paragraph For Section 3", md_body)
-                self.assertNotIn("Sample Corp Registry Report", md_body)
-                self.assertNotIn("Legal Affairs Bureau", md_body)
-                self.assertNotIn("1 / 3", md_body)
+                visible = re.sub(r"<!--.*?-->", "", md_body)
+                self.assertIn("Unique Body Paragraph For Section 1", visible)
+                self.assertIn("Unique Body Paragraph For Section 3", visible)
+                self.assertNotIn("Sample Corp Registry Report", visible)
+                self.assertNotIn("Legal Affairs Bureau", visible)
+                self.assertNotIn("1 / 3", visible)
+                self.assertEqual(
+                    re.findall(r"<!-- footer: (\d / 3) -->", md_body), ["1 / 3", "2 / 3", "3 / 3"]
+                )
 
                 docx_path = eff_dir / "report_with_hf.docx"
                 with zipfile.ZipFile(docx_path, "r") as zf:
                     names = set(zf.namelist())
-                    self.assertIn("word/header1.xml", names)
-                    self.assertIn("word/footer1.xml", names)
-                    hdr_xml = zf.read("word/header1.xml").decode("utf-8")
-                    ftr_xml = zf.read("word/footer1.xml").decode("utf-8")
                     doc_xml = zf.read("word/document.xml").decode("utf-8")
                     # All XML parts must be well-formed
-                    for part in (
-                        "[Content_Types].xml",
-                        "word/_rels/document.xml.rels",
-                        "word/header1.xml",
-                        "word/footer1.xml",
-                        "word/document.xml",
-                    ):
-                        ET.fromstring(zf.read(part))
+                    for part in names:
+                        if part.endswith((".xml", ".rels")):
+                            ET.fromstring(zf.read(part))
+                    ctypes = zf.read("[Content_Types].xml").decode("utf-8")
+                    for part in names:
+                        if part.startswith(("word/header", "word/footer")):
+                            self.assertIn(f'PartName="/{part}"', ctypes)
 
-                    self.assertIn("Sample Corp Registry Report", hdr_xml)
-                    self.assertIn("Legal Affairs Bureau", ftr_xml)
-                    self.assertIn('w:instr="PAGE"', ftr_xml)
-                    self.assertIn('w:instr="NUMPAGES"', ftr_xml)
-                    self.assertIn('r:id="rIdHeader1"', doc_xml)
-                    self.assertIn('r:id="rIdFooter1"', doc_xml)
-                    self.assertIn("Unique Body Paragraph For Section 2", doc_xml)
-                    self.assertNotIn("Sample Corp Registry Report", doc_xml)
-                    self.assertNotIn("Legal Affairs Bureau", doc_xml)
+                # Each source page's header (left) and footer rows reproduced in its own
+                # section: "Legal Affairs Bureau" at the left, the printed "i / 3" centred
+                self.assertEqual(
+                    self._docx_sections_header_footer(docx_path),
+                    [
+                        {
+                            "header": ["Sample Corp Registry Report"],
+                            "footer": ["Legal Affairs Bureau", f"\t{i} / 3"],
+                        }
+                        for i in range(1, 4)
+                    ],
+                )
+                body_xml = doc_xml
+                self.assertIn("Unique Body Paragraph For Section 2", body_xml)
+                self.assertNotIn("Sample Corp Registry Report", body_xml)
+                self.assertNotIn("Legal Affairs Bureau", body_xml)
 
                 # 2. With strip_headers_footers=False: raw headers/footers remain in body
                 out_raw = root / "out_raw"
@@ -3567,16 +3744,19 @@ class TestPdfPipeline(unittest.TestCase):
 
                 with zipfile.ZipFile(docx_path, "r") as zf:
                     doc_xml = zf.read("word/document.xml").decode("utf-8")
-                    footer_xml = (
-                        zf.read("word/footer1.xml").decode("utf-8")
-                        if "word/footer1.xml" in zf.namelist()
-                        else ""
+                    footer_xml = "".join(
+                        zf.read(n).decode("utf-8")
+                        for n in zf.namelist()
+                        if n.startswith("word/footer")
                     )
+                sections = self._docx_sections_header_footer(docx_path)
+                self.assertEqual(len(sections), 2)  # one Word section per source page
                 # Deskew + ruled-table grid must produce native Word rowspan (<w:vMerge>)
                 self.assertIn('<w:vMerge w:val="restart"/>', doc_xml)
                 self.assertIn("株式会社新サンプル", doc_xml)
-                self.assertIn("整理番号", footer_xml)
-                self.assertIn("下線のあるものは抹消事項であることを示す", footer_xml)
+                # The printed footer text exists either in that page's Word footer or body
+                self.assertIn("整理番号", footer_xml + doc_xml)
+                self.assertIn("下線のあるものは抹消事項であることを示す", footer_xml + doc_xml)
 
                 # Part 2: EXIF-rotated (Orientation=6) Japanese JPEG must read cleanly via real ONNX!
                 inv_pdf = root / "exif_inv.pdf"

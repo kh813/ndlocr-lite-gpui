@@ -24,7 +24,9 @@ import zipfile
 # A4 portrait page width (11906 twips) minus 1 inch left/right margins (2 * 1440)
 _A4_CONTENT_WIDTH_TWIPS = 9026
 
-def _build_content_types_xml(*, has_header: bool, has_footer: bool) -> str:
+def _build_content_types_xml(
+    *, has_header: bool, has_footer: bool, extra_parts: Sequence[str] = ()
+) -> str:
     overrides = [
         '  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>',
         '  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>',
@@ -37,6 +39,11 @@ def _build_content_types_xml(*, has_header: bool, has_footer: bool) -> str:
         overrides.append(
             '  <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>'
         )
+    for part in extra_parts:
+        kind = "header" if part.startswith("header") else "footer"
+        overrides.append(
+            f'  <Override PartName="/word/{part}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml"/>'
+        )
     return (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
@@ -47,7 +54,9 @@ def _build_content_types_xml(*, has_header: bool, has_footer: bool) -> str:
     )
 
 
-def _build_document_rels_xml(*, has_header: bool, has_footer: bool) -> str:
+def _build_document_rels_xml(
+    *, has_header: bool, has_footer: bool, extra_parts: Sequence[Tuple[str, str]] = ()
+) -> str:
     rels = [
         '  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
     ]
@@ -58,6 +67,11 @@ def _build_document_rels_xml(*, has_header: bool, has_footer: bool) -> str:
     if has_footer:
         rels.append(
             '  <Relationship Id="rIdFooter1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>'
+        )
+    for rid, part in extra_parts:
+        kind = "header" if part.startswith("header") else "footer"
+        rels.append(
+            f'  <Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{part}"/>'
         )
     return (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
@@ -96,6 +110,74 @@ def _build_header_footer_xml(
         + "".join(runs)
         + f"</w:p></w:{tag_name}>"
     )
+
+def _build_page_region_xml(tag_name: str, lines: Sequence[Dict[str, Any]]) -> str:
+    """Header/footer part reproducing one source page's lines at their printed position.
+
+    Lines printed on the same row become one paragraph; each line goes to the left,
+    centre or right tab stop according to where it sits on the page (e.g. a registry
+    footer `整理番号…` at the left and the folio `22/82` at the right). Only the
+    printed text is written: no Word page-number field is added.
+    """
+    rpr = '<w:rPr><w:color w:val="475569"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>'
+    tabs = (
+        f'<w:tabs><w:tab w:val="center" w:pos="{_A4_CONTENT_WIDTH_TWIPS // 2}"/>'
+        f'<w:tab w:val="right" w:pos="{_A4_CONTENT_WIDTH_TWIPS}"/></w:tabs>'
+    )
+    def _slot(ln: Dict[str, Any]) -> str:
+        """left / center / right from the printed line's edges (and centre)."""
+        cx = float(ln.get("x_ratio", 0.5))
+        x0 = float(ln.get("x0_ratio", cx))
+        x1 = float(ln.get("x1_ratio", cx))
+        if abs(cx - 0.5) <= 0.08 and abs(x0 - (1.0 - x1)) <= 0.2:
+            return "center"
+        return "left" if x0 <= (1.0 - x1) else "right"
+
+    items = sorted(
+        (
+            (float(ln.get("y_ratio", 0.0)), float(ln.get("x_ratio", 0.5)), str(ln.get("text") or "").strip(), _slot(ln))
+            for ln in lines
+        ),
+        key=lambda t: (t[0], t[1]),
+    )
+    rows: List[List[Tuple[float, float, str, str]]] = []
+    for it in items:
+        if not it[2]:
+            continue
+        if rows and abs(it[0] - rows[-1][0][0]) <= 0.012:
+            rows[-1].append(it)
+        else:
+            rows.append([it])
+    paras: List[str] = []
+    for row in rows:
+        slots: Dict[str, List[str]] = {"left": [], "center": [], "right": []}
+        for _y, _x, text, slot in sorted(row, key=lambda t: t[1]):
+            slots[slot].append(text)
+        runs: List[str] = []
+
+        def _t(text: str) -> None:
+            cleaned = _sanitize_xml_text(text)
+            runs.append(f'<w:r>{rpr}<w:t xml:space="preserve">{xml_escape(cleaned)}</w:t></w:r>')
+
+        if slots["left"]:
+            _t("  ".join(slots["left"]))
+        if slots["center"] or slots["right"]:
+            runs.append(f"<w:r>{rpr}<w:tab/></w:r>")
+            if slots["center"]:
+                _t("  ".join(slots["center"]))
+        if slots["right"]:
+            runs.append(f"<w:r>{rpr}<w:tab/></w:r>")
+            _t("  ".join(slots["right"]))
+        paras.append(f"<w:p><w:pPr>{tabs}</w:pPr>{''.join(runs)}</w:p>")
+    if not paras:
+        paras.append("<w:p/>")
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<w:{tag_name} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        + "".join(paras)
+        + f"</w:{tag_name}>"
+    )
+
 
 _ROOT_RELS_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
@@ -617,6 +699,7 @@ def write_docx_document(
     footer_text: str = "",
     include_page_numbers: bool = False,
     page_number_position: str = "footer",
+    page_regions: Optional[Sequence[Dict[str, Sequence[Dict[str, Any]]]]] = None,
 ) -> Path:
     """Write one or more OCR/extracted pages into a `.docx` file with Word page breaks.
 
@@ -631,24 +714,60 @@ def write_docx_document(
       - `table_tokens` (optional): mapping `{placeholder_token: html_table_str}` for inline tables
       - `markdown_source` (optional): True when `text` came from `build_markdown_text_from_xml`
       - `table_htmls` (optional): fallback list of HTML table strings appended at the end of the page
+
+    `page_regions` (one entry per page, from header/footer separation) reproduces each
+    source page's own header/footer lines in its own Word section, at the printed
+    position; pages whose source has none get an empty header/footer. When given, the
+    document-wide `header_text` / `footer_text` / page-number field are not used.
     """
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
+    per_page = bool(
+        page_regions
+        and len(page_regions) == len(pages)
+        and any(r.get("header") or r.get("footer") for r in page_regions)
+    )
+    if per_page:
+        header_text, footer_text, include_page_numbers = "", "", False
     header_has_num = include_page_numbers and page_number_position == "header"
     footer_has_num = include_page_numbers and page_number_position != "header"
     has_header = bool(header_text.strip()) or header_has_num
     has_footer = bool(footer_text.strip()) or footer_has_num
 
     # Suppress inline synthetic page headings when native Word headers/footers/page numbers are used
-    emit_inline_page_headers = include_page_headers and not (has_header or has_footer)
+    emit_inline_page_headers = include_page_headers and not (has_header or has_footer or per_page)
+
+    # Per-page header/footer parts (deduplicated by content)
+    region_parts: Dict[str, Tuple[str, str]] = {}  # xml -> (rid, part name)
+    page_refs: List[str] = []
+    if per_page:
+        for region in page_regions or []:
+            refs = ""
+            for kind, tag, ref_tag in (("header", "hdr", "headerReference"), ("footer", "ftr", "footerReference")):
+                xml = _build_page_region_xml(tag, list(region.get(kind) or []))
+                if xml not in region_parts:
+                    n = 1 + sum(1 for _r, part in region_parts.values() if part.startswith(kind))
+                    region_parts[xml] = (f"rIdP{kind.capitalize()}{n}", f"{kind}{n}.xml")
+                refs += f'<w:{ref_tag} w:type="default" r:id="{region_parts[xml][0]}"/>'
+            page_refs.append(refs)
+    sect_layout = (
+        '<w:pgSz w:w="11906" w:h="16838"/>'
+        '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>'
+    )
 
     body_parts: List[str] = []
     multi = len(pages) > 1
 
     for idx, page in enumerate(pages):
         if idx > 0:
-            body_parts.append(_w_page_break())
+            if per_page:
+                # End the previous source page's section (starts a new Word page)
+                body_parts.append(
+                    f"<w:p><w:pPr><w:sectPr>{page_refs[idx - 1]}{sect_layout}</w:sectPr></w:pPr></w:p>"
+                )
+            else:
+                body_parts.append(_w_page_break())
 
         if multi and emit_inline_page_headers:
             label = str(page.get("label") or f"Page {idx + 1}")
@@ -718,7 +837,7 @@ def write_docx_document(
     if not body_parts:
         body_parts.append(_w_paragraph(""))
 
-    sect_refs = ""
+    sect_refs = page_refs[-1] if per_page and page_refs else ""
     if has_header:
         sect_refs += '<w:headerReference w:type="default" r:id="rIdHeader1"/>'
     if has_footer:
@@ -730,10 +849,7 @@ def write_docx_document(
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
         "<w:body>"
         + "".join(body_parts)
-        + f"<w:sectPr>{sect_refs}"
-        '<w:pgSz w:w="11906" w:h="16838"/>'
-        '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>'
-        "</w:sectPr>"
+        + f"<w:sectPr>{sect_refs}{sect_layout}</w:sectPr>"
         "</w:body>"
         "</w:document>"
     )
@@ -743,12 +859,20 @@ def write_docx_document(
         with zipfile.ZipFile(tmp_target, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr(
                 "[Content_Types].xml",
-                _build_content_types_xml(has_header=has_header, has_footer=has_footer),
+                _build_content_types_xml(
+                    has_header=has_header,
+                    has_footer=has_footer,
+                    extra_parts=[part for _rid, part in region_parts.values()],
+                ),
             )
             zf.writestr("_rels/.rels", _ROOT_RELS_XML)
             zf.writestr(
                 "word/_rels/document.xml.rels",
-                _build_document_rels_xml(has_header=has_header, has_footer=has_footer),
+                _build_document_rels_xml(
+                    has_header=has_header,
+                    has_footer=has_footer,
+                    extra_parts=list(region_parts.values()),
+                ),
             )
             zf.writestr("word/styles.xml", _STYLES_XML)
             if has_header:
@@ -771,6 +895,8 @@ def write_docx_document(
                         align="center",
                     ).encode("utf-8"),
                 )
+            for xml, (_rid, part) in region_parts.items():
+                zf.writestr(f"word/{part}", xml.encode("utf-8"))
             zf.writestr("word/document.xml", document_xml.encode("utf-8"))
         tmp_target.replace(target)
     except Exception:

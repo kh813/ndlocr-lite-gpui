@@ -23,7 +23,11 @@ import yaml
 from .document_analyzer import analyze_document, normalize_writing_direction
 from .docx_writer import write_docx_document
 from .flet_stub import ensure_flet_stub
-from .header_footer import build_markdown_frontmatter, extract_headers_footers
+from .header_footer import (
+    build_markdown_frontmatter,
+    extract_headers_footers,
+    wrap_markdown_page_with_regions,
+)
 from .pdf_layout import build_digital_pdf_layout
 from .scan_preprocess import (
     build_scanned_ruled_table_layout,
@@ -1714,7 +1718,12 @@ class NdlOcrBackendService:
                     for p_idx, (c_res, (_, p_tables)) in enumerate(
                         zip(effective_pdf_pages, html_pages)
                     ):
-                        md_body = self._build_output_markdown(c_res, p_tables)
+                        md_body = wrap_markdown_page_with_regions(
+                            self._build_output_markdown(c_res, p_tables),
+                            hf_info.page_regions[p_idx]
+                            if p_idx < len(hf_info.page_regions)
+                            else None,
+                        )
                         if p_idx > 0:
                             orig_p = (
                                 selected_indices[p_idx] + 1
@@ -1751,9 +1760,11 @@ class NdlOcrBackendService:
                     docx_pages,
                     header_text=hf_info.header_text if hf_info is not None else "",
                     footer_text=hf_info.footer_text if hf_info is not None else "",
-                    # Only when the source itself prints page numbers: the output must not
-                    # show text (a page number) that the scanned / PDF pages do not contain.
-                    include_page_numbers=bool(hf_info is not None and hf_info.has_page_numbers),
+                    # Each source page's own header/footer/page number, reproduced in its own
+                    # Word section at the printed position. Word's PAGE/NUMPAGES field is never
+                    # used: it would print numbers that the source pages do not contain.
+                    page_regions=hf_info.page_regions if hf_info is not None else None,
+                    include_page_numbers=False,
                     # No synthetic "file — Page N" headings in the body either.
                     include_page_headers=False,
                     page_number_position=(
@@ -2005,9 +2016,17 @@ class NdlOcrBackendService:
                         if hf_img is not None and hf_img.removed_line_count > 0
                         else ""
                     )
+                    regions_img = (
+                        hf_img.page_regions if hf_img is not None else []
+                    )
                     md_chunks = [
-                        self._build_output_markdown(c_res, p_tables)
-                        for c_res, (_, _, p_tables) in zip(eff_img_results, batch_image_items)
+                        wrap_markdown_page_with_regions(
+                            self._build_output_markdown(c_res, p_tables),
+                            regions_img[i] if i < len(regions_img) else None,
+                        )
+                        for i, (c_res, (_, _, p_tables)) in enumerate(
+                            zip(eff_img_results, batch_image_items)
+                        )
                     ]
                     Path(outputpath, f"{batch_stem}.md").write_text(
                         fm + "\n\n---\n\n".join(md_chunks), encoding="utf-8"
@@ -2022,9 +2041,11 @@ class NdlOcrBackendService:
                         merged_docx_pages,
                         header_text=hf_img.header_text if hf_img is not None else "",
                         footer_text=hf_img.footer_text if hf_img is not None else "",
-                        # Only when the source itself prints page numbers: the output must not
-                        # show text (a page number) that the scanned / PDF pages do not contain.
-                        include_page_numbers=bool(hf_img is not None and hf_img.has_page_numbers),
+                        # Each source page's own header/footer/page number, reproduced in its own
+                        # Word section at the printed position. Word's PAGE/NUMPAGES field is never
+                        # used: it would print numbers that the source pages do not contain.
+                        page_regions=hf_img.page_regions if hf_img is not None else None,
+                        include_page_numbers=False,
                         # No synthetic "file — Page N" headings in the body either.
                         include_page_headers=False,
                         page_number_position=(

@@ -64,6 +64,40 @@ def _normalize_for_repetition(text: str) -> str:
     return s
 
 
+_LOOSE_KEEP_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fc\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def _loose_repetition_key(text: str) -> str:
+    """Kana/kanji-only key, so OCR variants of one running footer
+    (`整理番号ア123456 *下線…` / `整理番号,ア12・3456□※下線…  17/8`) compare equal."""
+    key = "".join(_LOOSE_KEEP_RE.findall(str(text or "")))
+    return key if len(key) >= 6 else ""
+
+
+def _is_latin_junk(text: str) -> bool:
+    chars = [c for c in str(text or "") if not c.isspace()]
+    return (
+        len(chars) >= 4
+        and all(c.isascii() for c in chars)
+        and sum(1 for c in chars if c.isalpha()) >= 3
+    )
+
+
+def _matches_running_key(text: str, keys: Set[str]) -> bool:
+    """Same running header/footer despite a few misread kanji (`下線`→`下黒`, `抹消`→`採消`)."""
+    key = _loose_repetition_key(text)
+    if not key or not keys:
+        return False
+    if key in keys:
+        return True
+    from difflib import SequenceMatcher
+
+    return any(SequenceMatcher(None, key, k).ratio() >= 0.8 for k in keys)
+
+
+_TRAILING_FOLIO_RE = re.compile(r"^(.*\S)\s{2,}(\S(?:.*\S)?)$")
+
+
 def _strip_embedded_page_number(text: str) -> Tuple[str, bool]:
     s = str(text or "").strip()
     cleaned = _EMBEDDED_PAGE_NUM_RE.sub("", s).strip(" -–—―|｜/・")
@@ -80,11 +114,16 @@ class HeaderFooterAnalysis:
     page_number_position: str = "footer"  # "footer" | "header"
     cleaned_page_results: List[Dict[str, Any]] = field(default_factory=list)
     removed_line_count: int = 0
+    # Per source page: the header / footer lines exactly as printed on that page
+    # (`{"header": [{"text", "x_ratio", "y_ratio"}], "footer": [...]}`), so outputs can
+    # reproduce them on that page only, at the same position, and nowhere else.
+    page_regions: List[Dict[str, List[Dict[str, Any]]]] = field(default_factory=list)
 
 
 def _collect_line_entries(page_result: Dict[str, Any]) -> Tuple[Optional[ET.Element], List[Dict[str, Any]]]:
     """Extract positioned line records from `page_xml` (or fallback `json_lines`)."""
     img_h = max(float(page_result.get("img_height") or 0), 1.0)
+    img_w = max(float(page_result.get("img_width") or 0), 1.0)
     page_xml = str(page_result.get("page_xml") or "").strip()
     root: Optional[ET.Element] = None
     entries: List[Dict[str, Any]] = []
@@ -96,11 +135,25 @@ def _collect_line_entries(page_result: Dict[str, Any]) -> Tuple[Optional[ET.Elem
             root = None
 
     if root is not None:
-        if root.get("HEIGHT"):
+        page_el = root if str(root.tag).upper() == "PAGE" else root.find(".//PAGE")
+        for el in (root, page_el):
+            if el is None:
+                continue
             try:
-                img_h = max(float(root.get("HEIGHT") or img_h), 1.0)
+                if el.get("HEIGHT"):
+                    img_h = max(float(el.get("HEIGHT") or img_h), 1.0)
+                if el.get("WIDTH"):
+                    img_w = max(float(el.get("WIDTH") or img_w), 1.0)
             except ValueError:
                 pass
+        if img_w <= 1.0:
+            img_w = max(
+                [
+                    float(ln.get("X") or 0) + float(ln.get("WIDTH") or 0)
+                    for ln in root.findall(".//LINE")
+                ]
+                or [1.0]
+            )
         # Map every <LINE> to whether it resides inside a table <BLOCK TYPE="表組">
         table_lines: Set[int] = set()
         for blk in root.findall(".//BLOCK"):
@@ -117,8 +170,10 @@ def _collect_line_entries(page_result: Dict[str, Any]) -> Tuple[Optional[ET.Elem
             try:
                 y = float(elem.get("Y") or 0)
                 h = float(elem.get("HEIGHT") or 0)
+                x = float(elem.get("X") or 0)
+                w = float(elem.get("WIDTH") or 0)
             except ValueError:
-                y, h = 0.0, 0.0
+                y, h, x, w = 0.0, 0.0, 0.0, 0.0
             y_center_ratio = (y + h * 0.5) / img_h
             entries.append(
                 {
@@ -127,6 +182,9 @@ def _collect_line_entries(page_result: Dict[str, Any]) -> Tuple[Optional[ET.Elem
                     "text": txt,
                     "type": str(elem.get("TYPE") or ""),
                     "y_ratio": y_center_ratio,
+                    "x_ratio": min(max((x + w * 0.5) / img_w, 0.0), 1.0),
+                    "x0_ratio": min(max(x / img_w, 0.0), 1.0),
+                    "x1_ratio": min(max((x + w) / img_w, 0.0), 1.0),
                     "in_table": in_table,
                 }
             )
@@ -139,7 +197,9 @@ def _collect_line_entries(page_result: Dict[str, Any]) -> Tuple[Optional[ET.Elem
             continue
         bbox = line.get("boundingBox") or []
         ys = [float(pt[1]) for pt in bbox if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+        xs = [float(pt[0]) for pt in bbox if isinstance(pt, (list, tuple)) and len(pt) >= 2]
         y_ratio = ((min(ys) + max(ys)) * 0.5 / img_h) if ys else 0.5
+        x_ratio = ((min(xs) + max(xs)) * 0.5 / img_w) if xs and img_w > 1.0 else 0.5
         entries.append(
             {
                 "index": idx,
@@ -147,6 +207,9 @@ def _collect_line_entries(page_result: Dict[str, Any]) -> Tuple[Optional[ET.Elem
                 "text": txt,
                 "type": "",
                 "y_ratio": y_ratio,
+                "x_ratio": min(max(x_ratio, 0.0), 1.0),
+                "x0_ratio": min(max((min(xs) / img_w) if xs and img_w > 1.0 else 0.0, 0.0), 1.0),
+                "x1_ratio": min(max((max(xs) / img_w) if xs and img_w > 1.0 else 1.0, 0.0), 1.0),
                 "in_table": False,
             }
         )
@@ -194,27 +257,42 @@ def extract_headers_footers(
     # Count normalized top-margin and bottom-margin texts across distinct pages
     top_page_counts: Counter[str] = Counter()
     bottom_page_counts: Counter[str] = Counter()
+    top_loose_counts: Counter[str] = Counter()
+    bottom_loose_counts: Counter[str] = Counter()
     for _, entries in parsed_pages:
         seen_top: Set[str] = set()
         seen_bottom: Set[str] = set()
+        seen_top_loose: Set[str] = set()
+        seen_bottom_loose: Set[str] = set()
         for entry in entries:
             if entry["in_table"]:
                 continue
             norm = _normalize_for_repetition(entry["text"])
             if not norm or is_page_number_text(entry["text"]):
                 continue
+            loose = _loose_repetition_key(entry["text"])
             if entry["y_ratio"] <= _TOP_MARGIN_RATIO:
                 seen_top.add(norm)
+                if loose:
+                    seen_top_loose.add(loose)
             elif entry["y_ratio"] >= _BOTTOM_MARGIN_RATIO:
                 seen_bottom.add(norm)
+                if loose:
+                    seen_bottom_loose.add(loose)
         for norm in seen_top:
             top_page_counts[norm] += 1
         for norm in seen_bottom:
             bottom_page_counts[norm] += 1
+        for loose in seen_top_loose:
+            top_loose_counts[loose] += 1
+        for loose in seen_bottom_loose:
+            bottom_loose_counts[loose] += 1
 
     min_repeat = max(2, math.ceil(num_pages * 0.5)) if num_pages >= 2 else num_pages + 1
     repeated_top = {k for k, v in top_page_counts.items() if v >= min_repeat}
     repeated_bottom = {k for k, v in bottom_page_counts.items() if v >= min_repeat}
+    repeated_top_loose = {k for k, v in top_loose_counts.items() if v >= min_repeat}
+    repeated_bottom_loose = {k for k, v in bottom_loose_counts.items() if v >= min_repeat}
 
     header_candidates: Counter[str] = Counter()
     footer_candidates: Counter[str] = Counter()
@@ -222,10 +300,13 @@ def extract_headers_footers(
     has_page_numbers = False
     removed_total = 0
     cleaned_pages: List[Dict[str, Any]] = []
+    page_regions: List[Dict[str, List[Dict[str, Any]]]] = []
 
     for pr, (root, entries) in zip(page_results, parsed_pages):
         removed_elem_ids: Set[int] = set()
         removed_texts_order: List[str] = []
+        region: Dict[str, List[Dict[str, Any]]] = {"header": [], "footer": []}
+        page_regions.append(region)
 
         for entry in entries:
             if entry["in_table"]:
@@ -236,7 +317,11 @@ def extract_headers_footers(
             norm = _normalize_for_repetition(txt)
 
             role: Optional[str] = None
-            if is_page_number_text(txt) and (
+            if ltype == "ノンブル" and not is_page_number_text(txt) and _is_latin_junk(txt):
+                # A "folio" that is not a page number but Latin gibberish: what the OCR
+                # read from the paper's ground pattern. Not printed text: drop it.
+                role = "junk"
+            elif is_page_number_text(txt) and (
                 ltype in ("柱", "ノンブル")
                 or y_ratio <= _TOP_MARGIN_RATIO
                 or y_ratio >= _BOTTOM_MARGIN_RATIO
@@ -250,9 +335,13 @@ def extract_headers_footers(
                 role = "page_number"
             elif (y_ratio <= _TOP_MARGIN_RATIO or y_ratio >= _BOTTOM_MARGIN_RATIO) and is_page_number_text(txt):
                 role = "page_number"
-            elif y_ratio <= _TOP_MARGIN_RATIO and norm in repeated_top:
+            elif y_ratio <= _TOP_MARGIN_RATIO and (
+                norm in repeated_top or _matches_running_key(txt, repeated_top_loose)
+            ):
                 role = "header"
-            elif y_ratio >= _BOTTOM_MARGIN_RATIO and norm in repeated_bottom:
+            elif y_ratio >= _BOTTOM_MARGIN_RATIO and (
+                norm in repeated_bottom or _matches_running_key(txt, repeated_bottom_loose)
+            ):
                 role = "footer"
 
             if role is None:
@@ -262,6 +351,34 @@ def extract_headers_footers(
                 removed_elem_ids.add(id(entry["elem"]))
             removed_texts_order.append(txt)
             removed_total += 1
+            if role == "junk":
+                continue
+            if role == "header":
+                slot = "header"
+            elif role == "footer":
+                slot = "footer"
+            else:
+                slot = "header" if y_ratio <= 0.5 else "footer"
+            plain = ruby_markdown_to_plain_text(txt).strip() or txt
+            x0r = float(entry.get("x0_ratio", 0.0))
+            x1r = float(entry.get("x1_ratio", 1.0))
+            item = {
+                "text": plain,
+                "x_ratio": float(entry.get("x_ratio", 0.5)),
+                "x0_ratio": x0r,
+                "x1_ratio": x1r,
+                "y_ratio": float(y_ratio),
+            }
+            m = _TRAILING_FOLIO_RE.match(plain) if role in ("header", "footer") else None
+            if m and is_page_number_text(m.group(2)) and x1r - x0r > 0.3:
+                # One OCR line holding the left running text and the right-hand folio
+                # (`整理番号…示す。  17/82`): keep them at their printed sides.
+                region[slot].append({**item, "text": m.group(1), "x_ratio": (x0r + x1r) / 2})
+                region[slot].append(
+                    {**item, "text": m.group(2), "x0_ratio": max(x0r, x1r - 0.06), "x_ratio": x1r - 0.03}
+                )
+            else:
+                region[slot].append(item)
 
             if role == "page_number":
                 has_page_numbers = True
@@ -345,6 +462,7 @@ def extract_headers_footers(
         page_number_position=page_num_pos,
         cleaned_page_results=cleaned_pages,
         removed_line_count=removed_total,
+        page_regions=page_regions,
     )
 
 
@@ -367,3 +485,27 @@ def build_markdown_frontmatter(
     if not lines:
         return ""
     return "---\n" + "\n".join(lines) + "\n---\n\n"
+
+
+def wrap_markdown_page_with_regions(
+    md_body: str, region: Optional[Dict[str, Sequence[Dict[str, Any]]]]
+) -> str:
+    """Keep one source page's own header/footer text in Markdown as invisible comments
+    (`<!-- header: … -->` before, `<!-- footer: … -->` after the page body), exactly as
+    printed on that page and only when that page has them."""
+    if not region:
+        return md_body
+
+    def _comments(kind: str) -> List[str]:
+        out: List[str] = []
+        for ln in sorted(
+            region.get(kind) or [], key=lambda d: (float(d.get("y_ratio", 0)), float(d.get("x_ratio", 0)))
+        ):
+            text = str(ln.get("text") or "").strip().replace("--", "‐‐")
+            if text:
+                out.append(f"<!-- {kind}: {text} -->")
+        return out
+
+    top, bottom = _comments("header"), _comments("footer")
+    parts = (["\n".join(top)] if top else []) + [md_body] + (["\n".join(bottom)] if bottom else [])
+    return "\n\n".join(p for p in parts if p)
