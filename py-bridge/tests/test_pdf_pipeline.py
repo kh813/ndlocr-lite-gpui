@@ -27,7 +27,7 @@ import pypdfium2 as pdfium
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
-from ndlocr_gpui_bridge.docx_writer import write_docx_document
+from ndlocr_gpui_bridge.docx_writer import _section_geometry, write_docx_document
 from ndlocr_gpui_bridge.header_footer import extract_headers_footers
 from ndlocr_gpui_bridge.pdf_pipeline import (
     StreamingPdfOutputWriter,
@@ -146,7 +146,7 @@ class TestPdfPipeline(unittest.TestCase):
                     # 3 pages -> 2 Word page breaks
                     # 3 source pages -> 2 page boundaries (page breaks or section breaks)
                     self.assertEqual(
-                        doc_xml.count('w:type="page"') + doc_xml.count("<w:pPr><w:sectPr>"), 2
+                        doc_xml.count('w:type="page"') + doc_xml.count("</w:sectPr></w:pPr>"), 2
                     )
 
                 # Ensure temporary streaming folder was completely cleaned up
@@ -866,6 +866,115 @@ class TestPdfPipeline(unittest.TestCase):
         self.assertNotIn("<u>", plain)
         self.assertIn("本文の行00です", plain)
 
+    def test_word_keeps_each_source_page_on_one_word_page_by_setting_smaller_type(self) -> None:
+        """Word page breaks only where the source's pages end: a page whose text would run
+        past the Word page is set in smaller type (with exact line pitch) instead of
+        spilling onto an extra page; pages that fit keep their size; no text changes.
+        (The estimate was checked against Microsoft Word: within 1% on A4/B5/A3 pages
+        with prose, ruby and registry tables, all kept to one page each.)"""
+        from ndlocr_gpui_bridge import docx_fit
+
+        long_page = "\n".join(
+            f"第{i:02d}行 これは原本の一ページに印刷されている本文の行で、Word では溢れてしまう例です。"
+            for i in range(60)
+        )
+        rows = "".join(
+            f"<tr><td>項目{i}</td><td><u>抹消された記載{i}</u><br/>現在の記載{i}が長く続く場合の例文です。" + "文" * 60 + "</td></tr>"
+            for i in range(18)
+        )
+        pages = [
+            {"text": "短いページ", "page_size_pt": (595.28, 841.89)},
+            {"text": long_page, "page_size_pt": (595.28, 841.89)},
+            {
+                "text": "表のページ",
+                "table_htmls": [f'<table><colgroup><col style="width:20%"/><col style="width:80%"/></colgroup>{rows}</table>'],
+                "page_size_pt": (515.91, 728.5),
+            },
+            {"text": "{吾輩|わがはい}は猫である。\n" * 45, "markdown_source": True, "page_size_pt": (595.28, 841.89)},
+            # 縦書き: lines run down the page and advance right to left
+            {"text": "\n".join(long_page.split("\n")[:36]), "page_size_pt": (595.28, 841.89), "vertical": True},
+        ]
+
+        def build(fit: bool) -> str:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                path = Path(tmpdir) / "fit.docx"
+                write_docx_document(path, pages, include_page_headers=False, fit_pages_to_source=fit)
+                with zipfile.ZipFile(path) as zf:
+                    doc = zf.read("word/document.xml").decode("utf-8")
+            ET.fromstring(doc)
+            return doc
+
+        fitted, plain = build(True), build(False)
+        # Same characters in the same order: only the type size changes
+        texts = lambda d: "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", d))
+        self.assertEqual(texts(fitted), texts(plain))
+        self.assertNotIn('w:type="page"', fitted)
+
+        sections = re.split(r"<w:sectPr>.*?</w:sectPr>", fitted)[:5]
+        sizes = [  # base text sizes (ruby text above it is half size by design)
+            sorted({int(v) for v in re.findall(r'<w:sz w:val="(\d+)"/>', re.sub(r"<w:rt>.*?</w:rt>", "", sec))} - {2})
+            for sec in sections
+        ]
+        self.assertEqual(sizes[0], [20])  # fits: unchanged 10pt
+        for i in (1, 2, 3, 4):
+            self.assertLess(max(sizes[i]), 20, f"page {i + 1} must be set smaller")
+            self.assertGreaterEqual(min(sizes[i]), int(20 * docx_fit.MIN_SCALE) - 1)
+        # Every body paragraph has an exact line pitch, so Word's layout follows the estimate
+        for p in re.findall(r"<w:p>.*?</w:p>", fitted):
+            if "<w:sectPr>" not in p:
+                self.assertRegex(p, r'w:lineRule="exact"')
+        # Schema order Word requires: sz before u in run properties; spacing before jc
+        self.assertNotRegex(fitted, r"<w:u [^>]*/><w:sz ")
+        self.assertNotRegex(fitted, r"<w:jc [^>]*/><w:spacing ")
+
+        # The estimate of each written page fits its text area
+        geos = [_section_geometry(pg) for pg in pages]
+        unfitted_sections = re.split(r"<w:p><w:pPr><w:spacing [^>]*/><w:rPr>.*?</w:sectPr></w:pPr></w:p>", plain)
+        for i, geo in enumerate(geos):
+            frag = unfitted_sections[i].split("<w:body>")[-1].split("<w:sectPr>")[0]
+            scale = docx_fit.fit_scale(frag, geo.text_line_length, geo.text_block_extent)
+            if i == 0:
+                self.assertEqual(scale, 1.0)
+            else:
+                self.assertLess(scale, 1.0)
+                self.assertLessEqual(
+                    docx_fit.estimate_page_height(frag, geo.text_line_length, scale),
+                    geo.text_block_extent * docx_fit.FILL_RATIO,
+                )
+        # Without fitting, the long page is kept at full size (Word would spill it)
+        self.assertGreater(
+            docx_fit.estimate_page_height(
+                unfitted_sections[1].split("<w:sectPr>")[0], geos[1].text_line_length, 1.0
+            ),
+            geos[1].text_block_extent,
+        )
+
+    def test_page_fit_estimate_counts_wrapped_lines_like_word(self) -> None:
+        """Line-wrap arithmetic of the page-fit estimate: full-width characters are 1em,
+        a paragraph wraps to ceil(width / line length) lines at an exact pitch."""
+        from ndlocr_gpui_bridge import docx_fit
+
+        line_len = 9026  # A4 text width in twips
+        per_line = line_len // 200  # 10pt full-width characters per line = 45
+        para = lambda n: f'<w:p><w:r><w:t>{"字" * n}</w:t></w:r></w:p>'
+        pitch = round(20 * 10 * docx_fit.LINE_PITCH)
+        after = 80
+        self.assertEqual(docx_fit.estimate_page_height(para(per_line), line_len), pitch + after)
+        self.assertEqual(docx_fit.estimate_page_height(para(per_line + 1), line_len), 2 * pitch + after)
+        self.assertEqual(docx_fit.estimate_page_height(para(3 * per_line), line_len), 3 * pitch + after)
+        # Half the size: twice the characters per line, half the pitch
+        half = docx_fit.estimate_page_height(para(2 * per_line), line_len, 0.5)
+        self.assertEqual(half, round(10 * 10 * docx_fit.LINE_PITCH) + after // 2)
+        # Sizes are whole half-points in Word: at scale 0.48, 10pt is written as 5pt
+        # (sz 10), and the estimate must use that written size, not 4.8pt
+        self.assertEqual(
+            docx_fit.estimate_page_height(para(1), line_len, 0.48),
+            round(10 * 10 * docx_fit.LINE_PITCH) + round(80 * 0.48),
+        )
+        # Type is never set below the legibility floor, even for an impossible page
+        huge = para(per_line) * 400
+        self.assertEqual(docx_fit.fit_scale(huge, line_len, 12958), docx_fit.MIN_SCALE)
+
     def test_word_sections_reproduce_paper_size_orientation_and_vertical_writing(self) -> None:
         """Each source page's paper size (A4 / A3 landscape / B5 …) and 縦書き are reproduced
         as that page's Word section (pgSz, orient, textDirection tbRl)."""
@@ -1236,7 +1345,7 @@ class TestPdfPipeline(unittest.TestCase):
                     # The Word body holds exactly the transcribed text, nothing added
                     self.assertEqual(doc_text, expected)
                     # page boundaries kept (one Word section per source page)
-                    self.assertEqual(doc.count("<w:pPr><w:sectPr>"), 2)
+                    self.assertEqual(doc.count("</w:sectPr></w:pPr>"), 2)
                     for out_text in (md, txt):
                         self.assertNotRegex(out_text, r"(?i)page\s*\d|no_folio\.pdf|\d\s*/\s*3")
                         for p in range(1, 4):

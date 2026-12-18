@@ -20,6 +20,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape as xml_escape
 import zipfile
 
+from .docx_fit import fit_page
+
 
 # A4 portrait page width (11906 twips) minus 1 inch left/right margins (2 * 1440)
 _A4_CONTENT_WIDTH_TWIPS = 9026
@@ -127,6 +129,20 @@ class _SectionGeometry:
     @property
     def content_width(self) -> int:
         return max(1440, self.width - 2 * self.margin)
+
+    @property
+    def content_height(self) -> int:
+        return max(1440, self.height - 2 * self.margin)
+
+    @property
+    def text_line_length(self) -> int:
+        """Length of one line of text (縦書き lines run down the page)."""
+        return self.content_height if self.vertical else self.content_width
+
+    @property
+    def text_block_extent(self) -> int:
+        """Room for successive lines (縦書き lines advance right to left across the page)."""
+        return self.content_width if self.vertical else self.content_height
 
     def xml(self) -> str:
         orient = ' w:orient="landscape"' if self.width > self.height else ""
@@ -329,7 +345,8 @@ def _w_ruby_xml(
     b_tag = "<w:b/>" if bold else ""
     rt_rpr = f"<w:rPr>{b_tag}<w:sz w:val=\"{ruby_hps}\"/><w:szCs w:val=\"{ruby_hps}\"/></w:rPr>"
     u_tag = '<w:u w:val="single"/>' if underline else ""
-    base_rpr = f"<w:rPr>{b_tag}{u_tag}</w:rPr>" if (bold or underline) else ""
+    base_sz = f'<w:sz w:val="{base_hps}"/><w:szCs w:val="{base_hps}"/>'
+    base_rpr = f"<w:rPr>{b_tag}{base_sz}{u_tag}</w:rPr>"
     safe_base = xml_escape(_sanitize_xml_text(base_text))
     safe_ruby = xml_escape(_sanitize_xml_text(ruby_text))
     return (
@@ -386,10 +403,10 @@ def _w_runs_xml(
     rpr_inner = ""
     if bold:
         rpr_inner += "<w:b/>"
-    if underline:
-        rpr_inner += '<w:u w:val="single"/>'
     if font_size_hps is not None and font_size_hps > 0:
         rpr_inner += f'<w:sz w:val="{font_size_hps}"/><w:szCs w:val="{font_size_hps}"/>'
+    if underline:  # CT_RPr element order: b, ..., sz, szCs, ..., u
+        rpr_inner += '<w:u w:val="single"/>'
     rpr = f"<w:rPr>{rpr_inner}</w:rPr>" if rpr_inner else ""
     if "{" not in cleaned and "<ruby>" not in cleaned:
         return f'<w:r>{rpr}<w:t xml:space="preserve">{xml_escape(cleaned)}</w:t></w:r>'
@@ -807,6 +824,7 @@ def write_docx_document(
     include_page_numbers: bool = False,
     page_number_position: str = "footer",
     page_regions: Optional[Sequence[Dict[str, Sequence[Dict[str, Any]]]]] = None,
+    fit_pages_to_source: bool = True,
 ) -> Path:
     """Write one or more OCR/extracted pages into a `.docx` file with Word page breaks.
 
@@ -826,6 +844,10 @@ def write_docx_document(
     source page's own header/footer lines in its own Word section, at the printed
     position; pages whose source has none get an empty header/footer. When given, the
     document-wide `header_text` / `footer_text` / page-number field are not used.
+
+    `fit_pages_to_source` (default on): each source page is kept on
+    one Word page by setting its type smaller when its text would otherwise overflow, so
+    Word page breaks occur only at the source's page boundaries.
     """
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -876,18 +898,23 @@ def write_docx_document(
 
     body_parts: List[str] = []
     multi = len(pages) > 1
+    page_scales: List[float] = []
 
     for idx, page in enumerate(pages):
         content_width = geometries[idx].content_width if idx < len(geometries) else _A4_CONTENT_WIDTH_TWIPS
         if idx > 0:
             if per_page_sections:
-                # End the previous source page's section (starts a new Word page)
+                # End the previous source page's section (starts a new Word page). The
+                # paragraph carrying the break takes (almost) no height of its own.
                 body_parts.append(
-                    f"<w:p><w:pPr><w:sectPr>{_refs_for(idx - 1)}{geometries[idx - 1].xml()}"
+                    '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/>'
+                    '<w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr>'
+                    f"<w:sectPr>{_refs_for(idx - 1)}{geometries[idx - 1].xml()}"
                     "</w:sectPr></w:pPr></w:p>"
                 )
             else:
                 body_parts.append(_w_page_break())
+        page_start = len(body_parts)
 
         if multi and emit_inline_page_headers:
             label = str(page.get("label") or f"Page {idx + 1}")
@@ -954,6 +981,16 @@ def write_docx_document(
                 if tbl_xml:
                     body_parts.append(tbl_xml)
                     body_parts.append(_w_paragraph("", compact=True))
+
+        if fit_pages_to_source:
+            # A source page never spills onto a second Word page: if its text would not
+            # fit, its type is set smaller (see docx_fit). Word page breaks then fall
+            # only where the source's pages end.
+            geo = geometries[idx] if idx < len(geometries) else _SectionGeometry()
+            fragment = "".join(body_parts[page_start:])
+            fitted, scale = fit_page(fragment, line_len=geo.text_line_length, avail=geo.text_block_extent)
+            page_scales.append(scale)
+            body_parts[page_start:] = [fitted]
 
     if not body_parts:
         body_parts.append(_w_paragraph(""))
