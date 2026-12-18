@@ -143,11 +143,17 @@ class TestPdfPipeline(unittest.TestCase):
                     doc_xml = zf.read("word/document.xml").decode("utf-8")
                     self.assertIn("Document Title Page 1", doc_xml)
                     self.assertIn("Document Title Page 3", doc_xml)
-                    # 3 pages -> 2 Word page breaks
-                    # 3 source pages -> 2 page boundaries (page breaks or section breaks)
-                    self.assertEqual(
-                        doc_xml.count('w:type="page"') + doc_xml.count("</w:sectPr></w:pPr>"), 2
-                    )
+                    # 3 source pages -> exactly 2 page boundaries, all section breaks
+                    # (no forced page breaks inside a source page)
+                    self.assertEqual(doc_xml.count("</w:sectPr></w:pPr>"), 2)
+                    self.assertNotIn('w:type="page"', doc_xml)
+                    # The app's Word output is laid out for page fitting: exact line
+                    # pitch on every body paragraph, each source page sized to its paper
+                    body_ps = [p for p in re.findall(r"<w:p>.*?</w:p>", doc_xml) if "<w:sectPr>" not in p]
+                    self.assertTrue(body_ps)
+                    for p in body_ps:
+                        self.assertIn('w:lineRule="exact"', p)
+                    self.assertEqual(doc_xml.count('<w:pgSz w:w="8000" w:h="6000" w:orient="landscape"/>'), 3)
 
                 # Ensure temporary streaming folder was completely cleaned up
                 self.assertEqual(list(eff_dir.glob(".ndlocr_tmp_*")), [])
