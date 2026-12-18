@@ -86,6 +86,14 @@ def clean_scan_watermark(img_rgb: np.ndarray) -> np.ndarray:
     local_bg = np.maximum(local_bg, 160.0)
     norm = np.clip((ink_gray / local_bg) * 255.0, 0.0, 255.0)
 
+    # 2.5. Monochrome (gray) background pattern layer removal (地紋 / guilloche waves, tiled
+    # 「複写」 copy-guard text, decorative tint) that survives the color isolation above. Without
+    # this, a page-wide gray pattern dominates the Otsu statistics below and stays visible.
+    light_layer = _light_pattern_layer_mask(norm)
+    if light_layer is not None:
+        norm = norm.copy()
+        norm[light_layer] = 255.0
+
     # 3. Adaptive soft white-point stretch to eliminate light-gray monochrome watermarks
     # while keeping genuine black text and its smooth anti-aliased edges intact.
     # Measure Otsu threshold on pixels darker than pure paper (< 245) when present.
@@ -124,6 +132,167 @@ def clean_scan_watermark(img_rgb: np.ndarray) -> np.ndarray:
             out_gray[isolated_specks] = 255
 
     return np.stack([out_gray, out_gray, out_gray], axis=-1)
+
+
+def _light_pattern_layer_mask(
+    gray: np.ndarray,
+    *,
+    min_page_ratio: float = 0.008,
+    min_nonwhite_ratio: float = 0.25,
+) -> Optional[np.ndarray]:
+    """Return a boolean mask of a page-wide *lighter* printed layer (gray 地紋 waves, tiled
+    「複写」/「COPY」 copy-guard text, decorative tint patterns) that sits clearly above the
+    page's real text-ink level, or `None` when no such layer exists.
+
+    Genuine text is protected by hysteresis: every pixel within a small radius of a dark ink
+    core (anti-aliased edges, thin strokes, and pattern pixels touching characters) is kept.
+    A layer is reported only when it is substantial, mostly far from any text core, and
+    spread across the page — so ordinary clean scans (whose mid-gray pixels are almost all
+    anti-aliasing next to strokes) are never touched.
+    """
+    import cv2
+
+    if gray is None or gray.ndim != 2:
+        return None
+    h, w = gray.shape[:2]
+    if h < 48 or w < 48:
+        return None
+
+    nonwhite = gray < 235.0
+    n_nonwhite = int(nonwhite.sum())
+    if n_nonwhite < 200:
+        return None
+    ink_ref = float(np.percentile(gray[nonwhite], 1.0))
+    if ink_ref > 110.0:
+        # No dark text to anchor against (e.g. a faint pencil page): never strip anything.
+        return None
+    span = 255.0 - ink_ref
+    core_t = ink_ref + 0.30 * span
+    mid_t = max(125.0, ink_ref + 0.45 * span)
+
+    core = (gray < core_t).astype(np.uint8)
+    if int(core.sum()) < 50:
+        return None
+    r = max(2, int(round(min(h, w) / 800.0)))
+    near_core = cv2.dilate(
+        core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    ) > 0
+    light = (gray >= mid_t) & nonwhite & ~near_core
+    n_light = int(light.sum())
+    if n_light < min_page_ratio * h * w or n_light < min_nonwhite_ratio * n_nonwhite:
+        return None
+
+    # Must be distributed across the page (>= 4 of 3x3 cells), not a single gray logo/photo.
+    cells = 0
+    for gy in range(3):
+        for gx in range(3):
+            cell = light[(gy * h) // 3 : ((gy + 1) * h) // 3, (gx * w) // 3 : ((gx + 1) * w) // 3]
+            if cell.size and float(cell.mean()) >= 0.003:
+                cells += 1
+    if cells < 4:
+        return None
+
+    # Printed patterns are thin line-work / small glyphs next to bare paper; flat gray fills
+    # (table-header shading, photos, gradients) are not patterns and are left alone.
+    paper = (gray >= 235.0).astype(np.uint8)
+    near_paper = cv2.dilate(paper, np.ones((5, 5), np.uint8)) > 0
+    if float((light & near_paper).sum()) < 0.6 * n_light:
+        return None
+
+    # Security tints are printed edge-to-edge, so they also cover the page margins, whereas
+    # genuine gray-printed text/labels only live inside the text area.
+    mh, mw = max(2, int(h * 0.06)), max(2, int(w * 0.08))
+    margin = np.zeros((h, w), dtype=bool)
+    margin[:mh] = True
+    margin[-mh:] = True
+    margin[:, :mw] = True
+    margin[:, -mw:] = True
+    margin_density = float(light[margin].mean())
+    center_density = float(light[~margin].mean())
+    if center_density <= 0.0 or margin_density < 0.6 * center_density:
+        return None
+    return light
+
+
+def remove_dither_dot_pattern(img_rgb: np.ndarray) -> Tuple[np.ndarray, int]:
+    """Erase a page-wide *binary dithered* background pattern (地紋 printed on 登記簿 /
+    certificate paper and captured by a 1-bit black & white scanner as a field of isolated
+    1-2 px black dots).
+
+    Such dot fields are invisible to gray-level watermark logic (every dot is pure black),
+    yet they make DEIMv2 box empty paper and PARSeq invent strings such as `0,000000000…`,
+    and they turn dashed separators into "tall" ink that escapes the separator filter.
+
+    Only tiny connected components (area scaled to ~4 px at 300 dpi, i.e. far smaller than
+    any period, dakuten or `・`) are removed, and only when they are abundant across the page,
+    so clean scans and digital renders are returned untouched. Returns `(image, n_removed)`.
+    """
+    if img_rgb is None or img_rgb.ndim < 2:
+        return img_rgb, 0
+
+    import cv2
+
+    if img_rgb.ndim == 3:
+        gray = cv2.cvtColor(np.ascontiguousarray(img_rgb[:, :, :3]), cv2.COLOR_RGB2GRAY)
+    else:
+        gray = img_rgb
+    h, w = gray.shape[:2]
+    if h < 64 or w < 64:
+        return img_rgb, 0
+
+    # Resolution-relative speck size: 4 px area at A4 300 dpi (long side ~3508 px).
+    scale = max(h, w) / 3508.0
+    max_area = max(2, int(round(4.0 * scale * scale)))
+
+    ink = (gray < 235).astype(np.uint8)  # includes the anti-aliased halo of rendered dots
+    n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    if n_labels <= 1:
+        return img_rgb, 0
+    areas = stats[:, cv2.CC_STAT_AREA].copy()
+    areas[0] = 1 << 30  # background label never counts as a speck
+    tiny = areas <= max_area
+    n_tiny = int(tiny.sum())
+    # Dot count scales with paper area, not pixel count: >= 0.002 dots per 300-dpi pixel².
+    paper_px_300dpi = (h * w) / max(scale * scale, 1e-6)
+    if n_tiny < max(2000, 0.002 * paper_px_300dpi):
+        return img_rgb, 0
+
+    # Must cover the page (>= 6 of 3x3 cells), not just a noisy corner or a halftone photo.
+    tiny_mask = tiny[labels]
+    cells = 0
+    for gy in range(3):
+        for gx in range(3):
+            cell = tiny_mask[(gy * h) // 3 : ((gy + 1) * h) // 3, (gx * w) // 3 : ((gx + 1) * w) // 3]
+            if cell.size and float(cell.mean()) >= 0.001:
+                cells += 1
+    if cells < 6:
+        return img_rgb, 0
+
+    out = np.array(img_rgb, copy=True)
+    out[tiny_mask] = 255
+    return out, n_tiny
+
+
+def detect_light_pattern_layer(img: np.ndarray) -> Tuple[bool, float]:
+    """Detect a page-wide monochrome background pattern (gray 地紋 / copy-guard layer).
+
+    Complements the pastel-color watermark detector so grayscale scans/copies of 登記簿 and
+    certificates also get `remove_watermark` recommended. Returns `(detected, coverage)`.
+    """
+    if img is None:
+        return (False, 0.0)
+    arr = np.asarray(img)
+    if arr.ndim == 3:
+        # max(R, G, B) = black-ink luminance proxy (same as `clean_scan_watermark`)
+        gray = arr[:, :, :3].max(axis=2).astype(np.float32)
+    elif arr.ndim == 2:
+        gray = arr.astype(np.float32)
+    else:
+        return (False, 0.0)
+    mask = _light_pattern_layer_mask(gray)
+    if mask is None:
+        return (False, 0.0)
+    return (True, round(float(mask.mean()), 4))
 
 
 # ---------------------------------------------------------------------------
@@ -621,6 +790,11 @@ def estimate_scan_skew_angle(
     if lines is not None and len(lines) >= 4:
         angles: List[float] = []
         weights: List[float] = []
+        # Coarse position bucket (orientation, row/column) of each segment, so evidence from a
+        # single text row / band (Canny edges along one printed line) cannot drive rotation.
+        buckets: List[Tuple[int, int]] = []
+        bucket_h = max(4.0, rh * 0.03)
+        bucket_w = max(4.0, rw * 0.03)
         for seg in lines[:, 0, :]:
             x1, y1, x2, y2 = float(seg[0]), float(seg[1]), float(seg[2]), float(seg[3])
             dx = x2 - x1
@@ -638,21 +812,41 @@ def estimate_scan_skew_angle(
             if abs(deg) <= max_angle_deg + 0.5:
                 angles.append(deg)
                 weights.append(length)
+                buckets.append((0, int(((y1 + y2) * 0.5) // bucket_h)))
             elif abs(abs(deg) - 90.0) <= max_angle_deg + 0.5:
                 v_deg = deg - 90.0 if deg > 0 else deg + 90.0
                 angles.append(v_deg)
                 weights.append(length)
+                buckets.append((1, int(((x1 + x2) * 0.5) // bucket_w)))
 
         if len(angles) >= 4:
             med = _weighted_median(angles, weights)
             inliers = [
                 (a, wt) for a, wt in zip(angles, weights) if abs(a - med) <= 1.2
             ]
+            in_buckets = {
+                bk for a, bk in zip(angles, buckets) if abs(a - med) <= 1.2
+            }
+            # Merge adjacent buckets (one thick rule / text row can straddle a boundary).
+            distinct_rows = 0
+            for kind in (0, 1):
+                prev: Optional[int] = None
+                for b in sorted(bk[1] for bk in in_buckets if bk[0] == kind):
+                    if prev is None or b - prev > 1:
+                        distinct_rows += 1
+                    prev = b
             if len(inliers) >= 4 and (sum(wt for _, wt in inliers) / max(sum(weights), 1.0)) >= 0.55:
                 refined = _weighted_median(
                     [a for a, _ in inliers], [wt for _, wt in inliers]
                 )
-                if min_angle_deg <= abs(refined) <= max_angle_deg:
+                # Genuine ruled lines on a tilted scan agree within ~0.3 deg. Incoherent
+                # "lines" (wavy 地紋 border bands, dotted footers, text baselines) scatter by
+                # ±1 deg and must not trigger a rotation: fall through to the projection sweep.
+                in_w = sum(wt for _, wt in inliers)
+                spread = sum(abs(a - refined) * wt for a, wt in inliers) / max(in_w, 1.0)
+                if spread > 0.35 or distinct_rows < 2:
+                    pass
+                elif min_angle_deg <= abs(refined) <= max_angle_deg:
                     return round(refined, 3)
                 if abs(refined) < min_angle_deg:
                     return 0.0
@@ -921,8 +1115,11 @@ def preprocess_scan_image(
     remove_watermark: bool = False,
     exclude_qr_and_stamps: bool = True,
     auto_deskew: bool = True,
+    remove_dot_pattern: bool = True,
 ) -> np.ndarray:
     """Run pre-OCR scan cleaning in optimal order:
+    0. Erase page-wide binary dithered 地紋 dot fields (1-bit B&W scans of 登記簿 paper);
+       auto-gated, so clean scans are untouched.
     1. Mask QR codes & red/vermilion/grayscale stamps while RGB color is intact.
     2. Optionally remove security watermarks / background patterns.
     3. Re-check QR & monochrome stamps on the watermark-cleaned image so QR codes or seals
@@ -933,6 +1130,8 @@ def preprocess_scan_image(
     if img_rgb is None or img_rgb.ndim < 2:
         return img_rgb
     out = img_rgb
+    if remove_dot_pattern:
+        out, _ = remove_dither_dot_pattern(out)
     if exclude_qr_and_stamps:
         out, _ = mask_qr_and_stamps(out)
     if remove_watermark:
@@ -1172,6 +1371,480 @@ def filter_pseudo_separator_lines(
     if not removed_coords:
         return page_result
 
+    return _rebuild_page_result_from_xml(
+        page_result, page_elem, markdown_builder=markdown_builder
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1.55. Background-pattern / decorative-border hallucination filter
+# ---------------------------------------------------------------------------
+
+_PATTERN_SYMBOL_CHARS = frozenset("●○◎◯〇◇◆□■△▲▽▼☆★※＊*#＃~〜～=＝+＋|｜/／\\＼_＿^＾§¶")
+
+
+def _text_repetitiveness(text: str) -> float:
+    """`1 - unique/total` over non-space characters (0 for short strings).
+
+    Hallucinations on periodic printed patterns repeat a handful of glyphs
+    (`●いひの●ゆのひ●●…`, `CON OF OF OF…`, `複写 複写 複写…`), while real prose does not.
+    """
+    chars = [c for c in text if not c.isspace()]
+    if len(chars) < 6:
+        return 0.0
+    return 1.0 - len(set(chars)) / float(len(chars))
+
+
+def _symbol_ratio(text: str) -> float:
+    import unicodedata
+
+    chars = [c for c in text if not c.isspace()]
+    if not chars:
+        return 0.0
+    n = 0
+    for c in chars:
+        if c in _PATTERN_SYMBOL_CHARS or unicodedata.category(c).startswith("S"):
+            n += 1
+    return n / float(len(chars))
+
+
+_DASH_LIKE_CHARS = frozenset("-‐‑‒–—―－ーｰ─━_＿=＝~〜～\"'`＂＇|｜Iil1!！.．・")
+
+
+def _is_cjk_char(c: str) -> bool:
+    o = ord(c)
+    return (
+        0x3040 <= o <= 0x30FF  # kana
+        or 0x3400 <= o <= 0x9FFF  # CJK ideographs
+        or 0xF900 <= o <= 0xFAFF
+        or 0xFF66 <= o <= 0xFF9D
+    )
+
+
+def _is_dash_like_only(text: str) -> bool:
+    """Rule / hatch residue such as `--------`, `- - - -`, `111111---1`, `IIIII` (not text)."""
+    chars = [c for c in text if not c.isspace()]
+    return len(chars) >= 4 and all(c in _DASH_LIKE_CHARS for c in chars)
+
+
+def _is_latin_gibberish(text: str) -> bool:
+    """ASCII-only fragments with letters, such as `CON CON CONTER`, `MARE TON 196 19`,
+    `on RS 10M ander --` (on a Japanese page these come from 地紋, not from the text)."""
+    chars = [c for c in text if not c.isspace()]
+    if len(chars) < 4 or not all(c.isascii() for c in chars):
+        return False
+    return sum(1 for c in chars if c.isalpha()) >= 3
+
+
+def _token_repetition(text: str) -> float:
+    toks = [t for t in text.split() if len(t) >= 2]
+    if len(toks) < 3:
+        return 0.0
+    return 1.0 - len(set(toks)) / float(len(toks))
+
+
+def _looks_like_recognition_loop(text: str) -> bool:
+    """PARSeq occasionally loops on a clean line (`当社は、当社は、当社は、…`,
+    `長期電力価格、長期電力価格、長期電力価勢、…`). Detect a dominant short period."""
+    s = "".join(c for c in text if not c.isspace())
+    n = len(s)
+    if n < 8:
+        return False
+    for u in range(2, 13):
+        if n < 3 * u:
+            break
+        matched = [s[i] for i in range(n - u) if s[i] == s[i + u]]
+        if len(matched) / float(n - u) >= 0.75:
+            # A run of one repeated character (`00000`, `ーーーー`) is handled elsewhere, and
+            # digit groups (`10,000,000,000`) are legitimately periodic.
+            if len(set(s)) <= 2:
+                return False
+            if not any(_is_cjk_char(c) or c.isalpha() for c in matched):
+                return False
+            return True
+    return False
+
+
+def _strip_degenerate_runs(text: str) -> str:
+    """Remove pattern residue that PARSeq appends to genuine lines:
+    - wide-gap pieces made only of dashes / bars (`  ------------`),
+    - degenerate runs of one character (`11,0000000000000…`, `X IIIIIIIIIIIII`),
+    - trailing dash runs (`調整前行使価額×--------`)."""
+    import re
+
+    if not text:
+        return text
+    pieces = re.split(r"(\s{2,})", text)
+    out: List[str] = []
+    for piece in pieces:
+        if not piece or piece.isspace():
+            out.append(piece)
+            continue
+        if _is_dash_like_only(piece):
+            out.append("")
+            continue
+        # Run of >= 15 identical characters (`000000000000000…`, `IIIIIIIIIIIIIII…`): longer
+        # than any genuine number (1兆 = 13 digits) and typical of PARSeq reading a pattern.
+        m = re.search(r"(\S)\1{14,}", piece)
+        if m:
+            head = re.sub(r"[,.\-‐－ー\s]+$", "", piece[: m.start()])
+            # A lead-in that is only digits/punctuation (`11,000` of `11,0000000…`) is residue too
+            if not any(_is_cjk_char(c) or c.isalpha() for c in head):
+                head = ""
+            piece = head
+        piece = re.sub(r"(?:\s?[-‐－ーｰ─━―_=＝]){6,}\s*$", "", piece)
+        out.append(piece)
+    cleaned = "".join(out)
+    cleaned = re.sub(r"\s{2,}$", "", cleaned)
+    cleaned = re.sub(r"^\s{2,}", "", cleaned)
+    cleaned = re.sub(r"(\s{2,})(?:\s{2,})+", r"\1", cleaned)
+    return cleaned.rstrip()
+
+
+def _is_pattern_piece(
+    seg_txt: str,
+    rec: Any,
+    crop: np.ndarray,
+    *,
+    cjk_page: bool = True,
+    min_conf: float = 0.0,
+) -> bool:
+    """True when a recognised piece was read from blank 地紋-printed paper rather than text
+    (`CON CON CONTER`, `0,000000…`, `--------` appended after `…切り捨てる。`, or a hatch
+    band "recovered" as a missed table-cell line)."""
+    if _is_dash_like_only(seg_txt) or not _strip_degenerate_runs(seg_txt).strip():
+        return True
+    # Genuine print has solid ink; what is left of a removed dot/hatch 地紋 is only faint
+    # halo pixels (p1 ~170-255) that PARSeq still turns into `"`, `………`, `ミュニュー`.
+    try:
+        if crop.size and float(np.percentile(crop, 1)) > 150.0:
+            return True
+    except Exception:
+        pass
+    suspicious = (
+        _text_repetitiveness(seg_txt) >= 0.6
+        or _token_repetition(seg_txt) >= 0.5
+        or (_symbol_ratio(seg_txt) >= 0.3 and len(seg_txt) >= 3)
+        or (cjk_page and _is_latin_gibberish(seg_txt))
+    )
+    if not suspicious and min_conf <= 0.0:
+        return False
+    conf = parseq_mean_confidence(rec, crop)
+    if conf is None:
+        return False
+    return conf < min_conf or (suspicious and conf < 0.9)
+
+
+def parseq_decode_with_char_confidence(
+    recognizer: Any, crop_rgb: np.ndarray
+) -> Optional[Tuple[List[str], List[float]]]:
+    """Greedy PARSeq decode returning each output character with its softmax probability."""
+    charlist = getattr(recognizer, "charlist", None)
+    if not charlist:
+        return None
+    try:
+        tensor = recognizer.preprocess(np.ascontiguousarray(crop_rgb))
+        logits = recognizer.session.run(
+            recognizer.output_names, {recognizer.input_names[0]: tensor}
+        )[0][0]
+    except Exception:
+        return None
+    logits = np.asarray(logits, dtype=np.float64)
+    if logits.ndim != 2:
+        return None
+    logits = logits - logits.max(axis=1, keepdims=True)
+    probs = np.exp(logits)
+    probs /= probs.sum(axis=1, keepdims=True)
+    idx = probs.argmax(axis=1)
+    chars: List[str] = []
+    confs: List[float] = []
+    for t, k in enumerate(idx):
+        if k == 0:
+            break
+        if 1 <= k <= len(charlist):
+            chars.append(str(charlist[k - 1]))
+            confs.append(float(probs[t, k]))
+    return chars, confs
+
+
+def _trim_low_confidence_ascii_tail(
+    text: str, recognizer: Any, crop_rgb: np.ndarray
+) -> str:
+    """`…株券を発行する。 Mar-L Brither 2912, 195` → `…株券を発行する。` when the ASCII tail
+    that PARSeq read from the 地紋 beside the sentence has low per-character confidence."""
+    import re
+
+    m = re.search(r"([\u3000-\u30ff\u3400-\u9fff\uff01-\uff5e])(\s*[\x21-\x7e][\x20-\x7e]{3,})$", text)
+    if not m:
+        return text
+    tail = m.group(2)
+    tail_chars = [c for c in tail if not c.isspace()]
+    if sum(1 for c in tail_chars if c.isalpha()) < 3:
+        return text
+    dec = parseq_decode_with_char_confidence(recognizer, crop_rgb)
+    if not dec:
+        return text
+    chars, confs = dec
+    pairs = [(c, p) for c, p in zip(chars, confs) if not c.isspace()]
+    n = len(tail_chars)
+    if len(pairs) < n or "".join(c for c, _ in pairs[-n:]) != "".join(tail_chars):
+        return text
+    tail_conf = sum(p for _, p in pairs[-n:]) / float(n)
+    if tail_conf < 0.8:
+        return text[: m.start(2)].rstrip()
+    return text
+
+
+def parseq_mean_confidence(recognizer: Any, crop_rgb: np.ndarray) -> Optional[float]:
+    """Mean softmax probability of PARSeq's greedy decode (characters + end token).
+
+    Upstream `PARSEQ.read()` discards the logits, so ndlocr-lite never exposes a recognition
+    confidence (`<LINE CONF>` is the *detector* score). Real text scores ~0.9-1.0; strings
+    invented from background patterns typically score ~0.5-0.7.
+    """
+    try:
+        tensor = recognizer.preprocess(np.ascontiguousarray(crop_rgb))
+        logits = recognizer.session.run(
+            recognizer.output_names, {recognizer.input_names[0]: tensor}
+        )[0][0]
+    except Exception:
+        return None
+    logits = np.asarray(logits, dtype=np.float64)
+    if logits.ndim != 2 or logits.shape[0] == 0:
+        return None
+    logits = logits - logits.max(axis=1, keepdims=True)
+    probs = np.exp(logits)
+    probs /= probs.sum(axis=1, keepdims=True)
+    idx = probs.argmax(axis=1)
+    stops = np.where(idx == 0)[0]
+    end = int(stops[0]) + 1 if stops.size else int(idx.size)
+    return float(probs[np.arange(end), idx[:end]].mean())
+
+
+def filter_background_pattern_lines(
+    page_result: Dict[str, Any],
+    img_rgb: Optional[np.ndarray],
+    *,
+    recognizer30: Any = None,
+    recognizer50: Any = None,
+    recognizer100: Any = None,
+    markdown_builder: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Drop OCR `<LINE>` hallucinations produced from non-text printing on the paper:
+    security tint patterns (地紋), tiled copy-guard text (「複写」), decorative borders and
+    ornamental frames on 登記簿 / certificates / award forms.
+
+    A line is removed when either:
+      1. **Faint layer** — its darkest ink is far lighter than the page's real text ink
+         (e.g. pale gray 「複写 複写 …」 rows), or
+      2. **Pattern graphic** — its text is repetitive/symbolic or its ink is noticeably lighter
+         than the body text, *and* PARSeq's own recognition confidence is low
+         (e.g. `●いひの●ゆのひ●●…` / `CON OF OF OF…` read from a chain-of-circles border).
+
+    Genuine lines (dark ink, confident recognition, natural character variety) are kept,
+    including short low-confidence words, numbers like `0100-01-123456`, and gray labels
+    that are only moderately lighter than body text.
+    """
+    if img_rgb is None or img_rgb.ndim < 2:
+        return page_result
+    page_xml = str(page_result.get("page_xml") or "")
+    if not page_xml:
+        return page_result
+
+    import cv2
+
+    if img_rgb.ndim == 3:
+        rgb = img_rgb[:, :, :3]
+        # Luminance (not max-channel) so genuine blue/red printed text stays "dark ink".
+        gray = cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2GRAY)
+    else:
+        gray = img_rgb
+        rgb = np.stack([gray, gray, gray], axis=-1)
+
+    try:
+        page_elem = ET.fromstring(page_xml)
+    except ET.ParseError:
+        return page_result
+
+    parent_map: Dict[ET.Element, ET.Element] = {}
+    for parent in page_elem.iter():
+        for child in parent:
+            parent_map[child] = parent
+
+    img_h, img_w = gray.shape[:2]
+    items: List[Tuple[ET.Element, Tuple[int, int, int, int], float]] = []
+    for el in page_elem.findall(".//LINE"):
+        try:
+            x = float(el.get("X") or 0)
+            y = float(el.get("Y") or 0)
+            w = float(el.get("WIDTH") or 0)
+            h = float(el.get("HEIGHT") or 0)
+        except ValueError:
+            continue
+        x0 = max(0, int(math.floor(x)))
+        y0 = max(0, int(math.floor(y)))
+        x1 = min(img_w, int(math.ceil(x + w)))
+        y1 = min(img_h, int(math.ceil(y + h)))
+        if (x1 - x0) < 4 or (y1 - y0) < 4:
+            continue
+        crop = gray[y0:y1, x0:x1]
+        items.append((el, (x0, y0, x1, y1), float(np.percentile(crop, 2))))
+
+    if len(items) < 2:
+        return page_result
+
+    # Reference text-ink level: the darker lines on the page. A low percentile (not the median)
+    # stays anchored to real text even when pattern lines outnumber it (tiled 「複写」 pages).
+    ink_values = sorted(v for _, _, v in items)
+    ink_ref = float(np.percentile(ink_values, 15))
+    if ink_ref > 110.0:
+        return page_result  # whole page is faint: nothing reliable to compare against
+    span = 255.0 - ink_ref
+    faint_t = max(160.0, ink_ref + 0.62 * span)
+    lighter_t = ink_ref + 0.25 * span
+
+    have_rec = any(r is not None for r in (recognizer30, recognizer50, recognizer100))
+    recs = [r for r in (recognizer100, recognizer50, recognizer30) if r is not None]
+
+    all_chars = [c for el, _, _ in items for c in str(el.get("STRING") or "") if not c.isspace()]
+    cjk_page = bool(all_chars) and (
+        sum(1 for c in all_chars if _is_cjk_char(c)) / float(len(all_chars)) >= 0.4
+    )
+    heights = sorted(
+        (y1 - y0) if (x1 - x0) >= (y1 - y0) else (x1 - x0) for _, (x0, y0, x1, y1), _ in items
+    )
+    median_h = float(heights[len(heights) // 2]) if heights else 0.0
+
+    def _crop_for(box: Tuple[int, int, int, int]) -> Tuple[np.ndarray, float]:
+        bx0, by0, bx1, by1 = box
+        bw, bh = bx1 - bx0, by1 - by0
+        is_vert = bh > bw
+        long_side = bh if is_vert else bw
+        short_side = bw if is_vert else bh
+        est = long_side / max(short_side * 0.85, 1.0)
+        c = rgb[by0:by1, bx0:bx1]
+        if not is_vert:
+            c = _ensure_horizontal_parseq_aspect(c)
+        return np.ascontiguousarray(c), est
+
+    def _repair_loop(box: Tuple[int, int, int, int]) -> Optional[str]:
+        """Re-read a looping line with every recognizer and two mild image variants."""
+        import cv2
+
+        crop, _est = _crop_for(box)
+        variants = [crop]
+        pad = max(2, crop.shape[0] // 6)
+        variants.append(
+            cv2.copyMakeBorder(crop, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+        )
+        variants.append(cv2.GaussianBlur(crop, (0, 0), 0.7))
+        best: Optional[Tuple[float, str]] = None
+        for rec in recs:
+            for v in variants:
+                try:
+                    cand = str(rec.read(np.ascontiguousarray(v)) or "").strip()
+                except Exception:
+                    continue
+                if not cand or _looks_like_recognition_loop(cand):
+                    continue
+                conf = parseq_mean_confidence(rec, v) or 0.0
+                if best is None or conf > best[0] or (
+                    abs(conf - best[0]) < 1e-3 and len(cand) > len(best[1])
+                ):
+                    best = (conf, cand)
+        return best[1] if best else None
+
+    removed = 0
+    changed = False
+    for el, (x0, y0, x1, y1), line_ink in items:
+        text = str(el.get("STRING") or "")
+        box = (x0, y0, x1, y1)
+        bw, bh = x1 - x0, y1 - y0
+        short_side = float(min(bw, bh))
+        long_side = float(max(bw, bh))
+        drop = False
+
+        # 0. PARSeq repetition loop on a (possibly pattern-disturbed) genuine line
+        if have_rec and text and _looks_like_recognition_loop(text):
+            fixed = _repair_loop(box)
+            if fixed and fixed != text:
+                text = fixed
+                el.set("STRING", text)
+                changed = True
+
+        # 1. Strip pattern residue appended to real text (degenerate runs, dash pieces,
+        #    low-confidence ASCII tails read from the 地紋 right of a Japanese sentence)
+        cleaned = _strip_degenerate_runs(text)
+        if have_rec and cjk_page and cleaned and (x1 - x0) >= (y1 - y0):
+            crop_t, est_t = _crop_for(box)
+            rec_t = _select_best_recognizer(est_t, recognizer30, recognizer50, recognizer100)
+            if rec_t is not None:
+                cleaned = _trim_low_confidence_ascii_tail(cleaned, rec_t, crop_t)
+        if cleaned != text:
+            text = cleaned
+            el.set("STRING", text)
+            changed = True
+        nchars = len([c for c in text if not c.isspace()])
+
+        if not text.strip():
+            drop = True
+        elif line_ink >= faint_t:
+            drop = True
+        elif nchars > 3.5 * (long_side / max(short_side, 1.0)) + 4.0:
+            # Far more characters than the box can physically hold: PARSeq rambling on texture
+            drop = True
+        elif median_h > 0 and short_side < 0.45 * median_h and (
+            _is_latin_gibberish(text)
+            or _is_dash_like_only(text)
+            or _text_repetitiveness(text) >= 0.5
+        ):
+            # Tiny boxes (hatch specks near page numbers / rules) holding non-text strings
+            drop = True
+        else:
+            rep = _text_repetitiveness(text)
+            sym = _symbol_ratio(text)
+            latin_junk = cjk_page and _is_latin_gibberish(text)
+            suspicious_text = (
+                (rep >= 0.6)
+                or (sym >= 0.3 and len(text.strip()) >= 3)
+                or _is_dash_like_only(text)
+                or _token_repetition(text) >= 0.5
+                or latin_junk
+            )
+            lighter = line_ink >= lighter_t
+            if have_rec and (suspicious_text or (lighter and rep >= 0.4)):
+                crop_rgb, est_chars = _crop_for(box)
+                rec = _select_best_recognizer(est_chars, recognizer30, recognizer50, recognizer100)
+                conf = parseq_mean_confidence(rec, crop_rgb) if rec is not None else None
+                if rec is not None and suspicious_text:
+                    # Whole-box re-read: a dashed separator split into "pieces" by the wide-gap
+                    # re-recognizer yields `CON COND PROND …`, but reads as `-----` in one go.
+                    try:
+                        whole = str(rec.read(crop_rgb) or "").strip()
+                    except Exception:
+                        whole = ""
+                    if whole and (
+                        _is_dash_like_only(whole) or not _strip_degenerate_runs(whole).strip()
+                    ):
+                        conf = 0.0
+                if conf is not None:
+                    # Near-degenerate repetition (`con of con of …`) and Latin gibberish on a
+                    # Japanese page are almost never real text: a modest confidence dip suffices.
+                    conf_t = 0.85 if (rep >= 0.75 or latin_junk) else 0.72
+                    if conf < conf_t and (suspicious_text or lighter):
+                        drop = True
+                    elif conf < 0.5:
+                        drop = True
+            elif not have_rec and suspicious_text and lighter and rep >= 0.6:
+                drop = True
+        if drop:
+            parent = parent_map.get(el)
+            if parent is not None:
+                parent.remove(el)
+                removed += 1
+
+    if not removed and not changed:
+        return page_result
     return _rebuild_page_result_from_xml(
         page_result, page_elem, markdown_builder=markdown_builder
     )
@@ -1589,6 +2262,13 @@ def re_recognize_wide_spaced_lines(
     img_h, img_w = gray.shape[:2]
     changed = False
 
+    page_chars = [
+        c for el in page_elem.findall(".//LINE") for c in str(el.get("STRING") or "") if not c.isspace()
+    ]
+    cjk_page = bool(page_chars) and (
+        sum(1 for c in page_chars if _is_cjk_char(c)) / float(len(page_chars)) >= 0.4
+    )
+
     def _recognize_crop_with_enhancements(
         c_rgb: np.ndarray,
         c_gray: np.ndarray,
@@ -1624,6 +2304,10 @@ def re_recognize_wide_spaced_lines(
             try:
                 seg_txt = str(rec.read(np.ascontiguousarray(safe_crop)) or "").strip()
             except Exception:
+                seg_txt = ""
+            if seg_txt and len(prepared_items) > 1 and _is_pattern_piece(
+                seg_txt, rec, np.ascontiguousarray(safe_crop), cjk_page=cjk_page
+            ):
                 seg_txt = ""
             if seg_txt:
                 if text_transform is not None:
@@ -2056,6 +2740,7 @@ def _recover_missed_cell_lines(
     recognizer50: Any = None,
     recognizer100: Any = None,
     text_transform: Optional[Any] = None,
+    ref_line_h: float = 0.0,
 ) -> List[_OcrLineItem]:
     """Detect and OCR printed text lines inside a ruled table cell that upstream DEIMv2
     missed (e.g. when DEIMv2 misclassified a large bordered table as `<BLOCK TYPE="図版">`).
@@ -2174,6 +2859,24 @@ def _recover_missed_cell_lines(
                 seg_txt = str(rec.read(np.ascontiguousarray(safe_crop)) or "").strip()
             except Exception:
                 seg_txt = ""
+            # No detector box backs these bands up, so a 地紋 / hatch band inside an empty
+            # cell must prove itself: confident and not pattern-like.
+            # Bands much thinner or taller than a printed text line (hatch slivers, 地紋
+            # blobs) must be read with high confidence to count as text.
+            odd_band = ref_line_h > 0 and (
+                band_h < 0.7 * ref_line_h or band_h > 1.8 * ref_line_h
+            )
+            meaningful = sum(1 for c in seg_txt if c.isalnum() or _is_cjk_char(c))
+            if seg_txt and (
+                meaningful < 2
+                or _is_pattern_piece(
+                    seg_txt,
+                    rec,
+                    np.ascontiguousarray(safe_crop),
+                    min_conf=0.9 if odd_band else 0.6,
+                )
+            ):
+                seg_txt = ""
             if seg_txt:
                 if text_transform is not None:
                     seg_txt = text_transform(seg_txt)
@@ -2213,6 +2916,11 @@ def _build_grid_table(
     text_transform: Optional[Any] = None,
 ) -> Optional[Tuple[Dict[str, Any], set]]:
     """Build a single HTML/Markdown ruled table with exact rowspan & colspan."""
+    _line_hs = sorted(
+        min(ln.x1 - ln.x0, ln.y1 - ln.y0) for ln in lines if (ln.x1 - ln.x0) > 0 and (ln.y1 - ln.y0) > 0
+    ) if lines else []
+    ref_line_h = float(_line_hs[len(_line_hs) // 2]) if _line_hs else 0.0
+
     tx0 = min(r.x0 for r in comp_h + comp_v)
     ty0 = min(r.y0 for r in comp_h + comp_v)
     tx1 = max(r.x1 for r in comp_h + comp_v)
@@ -2315,6 +3023,7 @@ def _build_grid_table(
                     cx1,
                     cy1,
                     c_lines,
+                    ref_line_h=ref_line_h,
                     recognizer30=recognizer30,
                     recognizer50=recognizer50,
                     recognizer100=recognizer100,

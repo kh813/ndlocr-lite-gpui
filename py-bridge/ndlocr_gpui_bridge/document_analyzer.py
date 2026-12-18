@@ -225,7 +225,7 @@ def detect_watermark_from_rgb_array(rgb: Any, np_mod: Any) -> Tuple[bool, float]
     )
     pastel_ratio = float(pastel.mean())
     if not (0.03 <= pastel_ratio <= 0.65):
-        return (False, 0.0)
+        return _detect_monochrome_pattern(arr)
 
     # Must be spatially distributed across the page (>= 4 cells of a 3x3 grid)
     distributed_cells = 0
@@ -240,8 +240,19 @@ def detect_watermark_from_rgb_array(rgb: Any, np_mod: Any) -> Tuple[bool, float]
                 distributed_cells += 1
 
     if distributed_cells < 4:
-        return (False, 0.0)
+        return _detect_monochrome_pattern(arr)
     return (True, round(min(1.0, pastel_ratio * 3.0), 3))
+
+
+def _detect_monochrome_pattern(arr: Any) -> Tuple[bool, float]:
+    """Gray (non-colored) 地紋 / tiled 「複写」 copy-guard layers on grayscale scans & copies."""
+    try:
+        from .scan_preprocess import detect_light_pattern_layer
+
+        detected, coverage = detect_light_pattern_layer(arr)
+    except Exception:
+        return (False, 0.0)
+    return (bool(detected), round(min(1.0, float(coverage) * 3.0), 3) if detected else 0.0)
 
 
 def analyze_document(

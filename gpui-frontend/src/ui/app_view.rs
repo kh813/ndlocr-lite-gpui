@@ -11,7 +11,7 @@ use crate::protocol::{
 };
 use crate::shortcuts::{MainShortcutAction, resolve_main_shortcut};
 use crate::ui::markdown::render_result_text;
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, japanese_ui_font};
 use crate::updater::{
     CURRENT_GUI_VERSION, GuiReleaseInfo, UpdateCheckResult, UpdateProgress, check_all_updates,
     download_and_schedule_gui_update, upgrade_upstream_ocr_in_venv,
@@ -3317,6 +3317,7 @@ impl Render for AppView {
             }
 
             return div()
+                .font(japanese_ui_font())
                 .size_full()
                 .bg(theme.bg)
                 .p_8()
@@ -3473,6 +3474,7 @@ impl Render for AppView {
         // Fatal error screen (backend crash)
         if let Some(err) = self.fatal_error.clone() {
             return div()
+                .font(japanese_ui_font())
                 .size_full()
                 .bg(theme.bg)
                 .p_8()
@@ -3664,6 +3666,7 @@ impl Render for AppView {
 
         let mut root = div()
             .id("ndlocr-root")
+            .font(japanese_ui_font())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .relative()

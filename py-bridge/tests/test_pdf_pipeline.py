@@ -412,6 +412,12 @@ class TestPdfPipeline(unittest.TestCase):
                 self.assertIn("<w:tbl>", xml_str)
                 self.assertIn("100", xml_str)
                 self.assertEqual(xml_str.count('w:type="page"'), 1)
+                # Japanese-first language tag so Word / LibreOffice / Google Docs pick Japanese
+                # (not Chinese) glyph variants for kanji even when Yu Gothic is unavailable.
+                styles_xml = zf.read("word/styles.xml").decode("utf-8")
+                ET.fromstring(styles_xml.encode("utf-8"))
+                self.assertIn('w:eastAsia="ja-JP"', styles_xml)
+                self.assertLess(styles_xml.index("<w:szCs"), styles_xml.index("<w:lang"))
 
     def test_docx_writer_registry_style_rowspan_colspan_and_inline_placement(self) -> None:
         """Verify complex Japanese registry (登記簿) tables with rowspan, colspan,
@@ -1916,6 +1922,297 @@ class TestPdfPipeline(unittest.TestCase):
         self.assertNotIn("TO TO TO TO TO", filtered["page_xml"])
         self.assertNotIn("LLLLLL", filtered["page_xml"])
         self.assertEqual(len(filtered["json_lines"]), 4)
+
+    def test_remove_dither_dot_pattern_erases_binary_ground_pattern_keeps_text(self) -> None:
+        """1-bit B&W scans of 登記簿 paper turn the printed 地紋 into a page-wide field of
+        isolated 1-2 px black dots. They must be erased (so DEIMv2/PARSeq stop reading
+        `0,000000…` from empty cells and dashed separators get detected again), while text,
+        periods and dashes stay pixel-identical — and clean pages are never touched."""
+        import cv2
+        import numpy as np
+        from ndlocr_gpui_bridge.scan_preprocess import (
+            filter_pseudo_separator_lines,
+            remove_dither_dot_pattern,
+        )
+
+        h, w = 3508, 2480  # A4 @ 300 dpi
+        clean = np.full((h, w, 3), 255, dtype=np.uint8)
+        # Text-like strokes, a 7 px period and a dashed `－－－－` separator
+        for i in range(12):
+            cv2.rectangle(clean, (300 + i * 60, 600), (340 + i * 60, 650), (10, 10, 10), 4)
+        cv2.rectangle(clean, (1100, 640), (1102, 642), (10, 10, 10), -1)  # 3x3 period
+        for sx in range(1690, 2230, 36):
+            cv2.rectangle(clean, (sx, 1150), (sx + 26, 1153), (10, 10, 10), -1)
+
+        out_clean, n_clean = remove_dither_dot_pattern(clean)
+        self.assertEqual(n_clean, 0)
+        self.assertIs(out_clean, clean)
+
+        rng = np.random.default_rng(7)
+        noisy = clean.copy()
+        ys = rng.integers(0, h, 60000)
+        xs = rng.integers(0, w, 60000)
+        noisy[ys, xs] = 30  # isolated 1 px dither dots everywhere (incl. behind the dashes)
+        out, n = remove_dither_dot_pattern(noisy)
+        self.assertGreater(n, 50000)
+        ink_clean = clean[:, :, 0] < 128
+        ink_out = out[:, :, 0] < 128
+        # Every genuine ink pixel survives (dots touching strokes merge into them and stay)
+        self.assertTrue(bool(np.all(ink_out[ink_clean])))
+        # Almost no stray dots remain
+        self.assertLess(int((ink_out & ~ink_clean).sum()), 600)
+
+        # The dashed separator is recognised as a pseudo-separator again after cleaning
+        page_xml = (
+            '<PAGE IMAGENAME="d.png" WIDTH="2480" HEIGHT="3508">'
+            '<LINE TYPE="本文" ORDER="0" X="280" Y="590" WIDTH="760" HEIGHT="70" CONF="0.9" STRING="平成30年12月17日変更"/>'
+            '<LINE TYPE="本文" ORDER="1" X="1688" Y="1131" WIDTH="554" HEIGHT="51" CONF="0.5" STRING="01,000,,,000000000000000000019.11"/>'
+            "</PAGE>"
+        )
+        res = filter_pseudo_separator_lines(
+            {"page_xml": page_xml, "text": "", "json_lines": [], "text_layer_lines": []}, out
+        )
+        self.assertNotIn("0000000", res["page_xml"])
+        self.assertIn("平成30年12月17日変更", res["page_xml"])
+
+    def test_filter_background_pattern_lines_drops_faint_and_low_confidence_pattern_lines(
+        self,
+    ) -> None:
+        """Lines read from paper patterns are dropped: faint 「複写」 copy-guard rows, and
+        repetitive low-confidence strings from decorative borders. Real lines — including a
+        moderately gray label, a short low-confidence word and a repetitive *confident*
+        number — are kept."""
+        import numpy as np
+        from PIL import Image, ImageDraw
+        from ndlocr_gpui_bridge.scan_preprocess import filter_background_pattern_lines
+
+        img = Image.new("RGB", (1200, 700), (255, 255, 255))
+        d = ImageDraw.Draw(img)
+        boxes = {
+            "real": (60, 40, 700, 80, 15),
+            "gray_label": (60, 120, 400, 160, 130),
+            "fukusha": (60, 200, 900, 240, 200),
+            "border": (60, 300, 1100, 340, 90),
+            "number": (60, 400, 600, 440, 15),
+            "short": (60, 500, 140, 540, 15),
+        }
+        for x0, y0, x1, y1, g in boxes.values():
+            for x in range(x0 + 4, x1 - 20, 34):
+                d.rectangle((x, y0 + 6, x + 22, y1 - 6), outline=(g, g, g), width=3)
+        arr = np.array(img)
+
+        texts = {
+            "real": "東京都千代田区丸の内一丁目",
+            "gray_label": "（フリガナ）",
+            "fukusha": "複写  複写  複写  複写",
+            "border": "●いひの●ゆのひ●●ゆゆひ●いわ○わいの○○○",
+            "number": "0100-01-123456000",
+            "short": "角",
+        }
+        lines = []
+        for i, (k, (x0, y0, x1, y1, _)) in enumerate(boxes.items()):
+            lines.append(
+                f'<LINE TYPE="本文" ORDER="{i}" X="{x0}" Y="{y0}" WIDTH="{x1 - x0}" '
+                f'HEIGHT="{y1 - y0}" CONF="0.9" STRING="{texts[k]}"/>'
+            )
+        page_xml = '<PAGE IMAGENAME="p.png" WIDTH="1200" HEIGHT="700">' + "".join(lines) + "</PAGE>"
+
+        class _StubRecognizer:
+            """PARSeq stand-in: low confidence for the border crop, high otherwise."""
+
+            def __init__(self) -> None:
+                self.output_names = ["out"]
+                self.input_names = ["in"]
+                self.session = self
+                self._crop_gray = 0
+
+            def preprocess(self, crop):
+                self._crop_gray = int(np.percentile(crop, 2))
+                return crop
+
+            def run(self, _names, _feeds):
+                vocab = 8
+                p_top = 0.55 if 60 <= self._crop_gray <= 110 else 0.99
+                steps = []
+                for t in range(6):
+                    row = np.full(vocab, (1.0 - p_top) / (vocab - 1))
+                    row[0 if t == 5 else 1 + t % 3] = p_top
+                    steps.append(np.log(row))
+                return [np.array([steps])]
+
+        rec = _StubRecognizer()
+        res = filter_background_pattern_lines(
+            {"page_xml": page_xml, "text": "", "json_lines": [], "text_layer_lines": []},
+            arr,
+            recognizer30=rec,
+            recognizer50=rec,
+            recognizer100=rec,
+        )
+        kept = [ln for ln in res["text"].splitlines() if ln.strip()]
+        self.assertEqual(
+            kept,
+            [texts["real"], texts["gray_label"], texts["number"], texts["short"]],
+        )
+
+    def test_pattern_residue_text_helpers_on_real_registry_outputs(self) -> None:
+        """Strings observed on a real 1-bit scanned 履歴事項全部証明書 (82 pages): residue that
+        PARSeq produced from the paper's 地紋 is stripped, genuine content is untouched."""
+        import numpy as np
+        from ndlocr_gpui_bridge.scan_preprocess import (
+            _is_latin_gibberish,
+            _looks_like_recognition_loop,
+            _strip_degenerate_runs,
+            _trim_low_confidence_ascii_tail,
+        )
+
+        cleaned = {
+            "24. 前各号に附帯関連する一切の事業  0,0000000000000000000000000000": "24. 前各号に附帯関連する一切の事業",
+            "6.強制転換  11,000000000000000000000000000": "6.強制転換",
+            "11,000,,,0000000000000222222222222222222222222200000": "",
+            "--------------------------------": "",
+            "111111111-------------1": "",
+            "1万2000個  ------------------------------": "1万2000個",
+            "調整後の転換価額=調整前の転換価額X-------------------------------------------------": "調整後の転換価額=調整前の転換価額X",
+            "調整後行使価額=調整前行使価額 X IIIIIIIIIIIIIIIIIIIIIIIIII": "調整後行使価額=調整前行使価額 X",
+            "整理番号今123-456-00000000000000000000000000000000000": "整理番号今123-456",
+        }
+        for src, want in cleaned.items():
+            self.assertEqual(_strip_degenerate_runs(src), want, src)
+        for keep in (
+            "0100-01-123456",
+            "10,000,000,000円",
+            "金100000000000円",
+            "12,300,000,000円×(1+0.12) (12)",
+            "令和 1年 7月25日登記",
+            "整理番号今123456*下線のあるものは抹消事項であることを示す。  82/82",
+        ):
+            self.assertEqual(_strip_degenerate_runs(keep), keep)
+
+        self.assertTrue(_looks_like_recognition_loop("当社は、当社は、当社は、当社は、"))
+        self.assertTrue(
+            _looks_like_recognition_loop("7. 長期電力価格、長期電力価格、長期電力価勢、長期電力価格、")
+        )
+        for ok in (
+            "当社は、以下の各号に基づき本新株予約権を取得することができる。当社は、",
+            "10,000,000,000円",
+            "0100-01-123456",
+        ):
+            self.assertFalse(_looks_like_recognition_loop(ok))
+
+        for junk in ("CON CON CONTER", "MARE TON 196 19", "on RS 10M ander --"):
+            self.assertTrue(_is_latin_gibberish(junk))
+        for not_junk in ("0100-01-123456", "1/82", "東京 CON"):
+            self.assertFalse(_is_latin_gibberish(not_junk))
+
+        class _CharConfRecognizer:
+            """Decodes `text` with high confidence on the Japanese part and `tail_p` on ASCII."""
+
+            def __init__(self, text: str, tail_p: float) -> None:
+                self.charlist = sorted(set(text))
+                self.output_names, self.input_names = ["o"], ["i"]
+                self.session = self
+                self._text, self._tail_p = text, tail_p
+
+            def preprocess(self, crop):
+                return crop
+
+            def run(self, _n, _f):
+                vocab = len(self.charlist) + 1
+                rows = []
+                for ch in self._text + "\0":
+                    k = 0 if ch == "\0" else self.charlist.index(ch) + 1
+                    p = self._tail_p if ch.isascii() and ch != "\0" else 0.99
+                    row = np.full(vocab, (1.0 - p) / (vocab - 1))
+                    row[k] = p
+                    rows.append(np.log(row))
+                return [np.array([rows])]
+
+        line = "当会社は、株式にかかる株券を発行する。 Mar-L Brither 2912, 195"
+        crop = np.zeros((10, 10, 3), dtype=np.uint8)
+        self.assertEqual(
+            _trim_low_confidence_ascii_tail(line, _CharConfRecognizer(line, 0.45), crop),
+            "当会社は、株式にかかる株券を発行する。",
+        )
+        confident = "本店 東京都千代田区 Shizen Energy Inc."
+        self.assertEqual(
+            _trim_low_confidence_ascii_tail(confident, _CharConfRecognizer(confident, 0.97), crop),
+            confident,
+        )
+
+    def test_light_pattern_layer_detection_and_removal_spares_gray_text_and_shading(
+        self,
+    ) -> None:
+        """Gray monochrome 地紋 (guilloche waves) is detected and removed by
+        `clean_scan_watermark` (previously it swamped Otsu and stayed visible), while genuine
+        gray-printed text, gray table shading and photos are never flagged."""
+        import math
+
+        import cv2
+        import numpy as np
+        from ndlocr_gpui_bridge.scan_preprocess import (
+            clean_scan_watermark,
+            detect_light_pattern_layer,
+        )
+
+        h, w = 1800, 1300
+        base = np.full((h, w, 3), 255, dtype=np.uint8)
+        for r in range(10):
+            for i in range(14):
+                x = 150 + i * 60
+                cv2.rectangle(base, (x, 300 + r * 110), (x + 40, 340 + r * 110), (15, 15, 15), 4)
+
+        pattern = base.copy()
+        layer = np.full_like(base, 255)
+        for k in range(0, h + 60, 26):
+            pts = np.array(
+                [(x, int(k + 14 * math.sin(x / 37.0) + 8 * math.sin(x / 11.0 + k))) for x in range(0, w, 3)],
+                np.int32,
+            )
+            cv2.polylines(layer, [pts], False, (175, 175, 175), 2, cv2.LINE_AA)
+        pattern = np.minimum(pattern, layer)
+
+        gray_text = base.copy()
+        for r in range(0, 10, 3):
+            for i in range(14):
+                x = 150 + i * 60
+                cv2.rectangle(gray_text, (x, 300 + r * 110), (x + 40, 340 + r * 110), (140, 140, 140), 4)
+
+        shaded = base.copy()
+        for r in range(0, 10, 2):
+            sub = shaded[290 + r * 110 : 350 + r * 110, 120:1180]
+            sub[sub > 200] = 215
+
+        self.assertTrue(detect_light_pattern_layer(pattern)[0])
+        for neg in (base, gray_text, shaded):
+            self.assertFalse(detect_light_pattern_layer(neg)[0])
+
+        cleaned = clean_scan_watermark(pattern)
+        gap = cleaned[360:400, 100:1200]  # between text rows: pattern only
+        self.assertGreater(float(gap.mean()), 250.0)
+        text_box = cleaned[300:342, 150:192]
+        self.assertLess(int(text_box.min()), 80)
+
+    def test_deskew_ignores_hough_evidence_from_a_single_row(self) -> None:
+        """Hough segments that all come from one printed row (e.g. a certificate's last
+        sentence, a wavy 地紋 band) must not rotate an otherwise straight page."""
+        import cv2
+        import numpy as np
+        from ndlocr_gpui_bridge.scan_preprocess import estimate_scan_skew_angle
+
+        h, w = 1400, 1000
+        img = np.full((h, w, 3), 255, dtype=np.uint8)
+        # Straight body text rows (short vertical glyph strokes: no long Hough segments)
+        for r in range(8):
+            for i in range(22):
+                x = 150 + i * 31
+                cv2.line(img, (x, 150 + r * 90), (x, 178 + r * 90), (20, 20, 20), 3)
+                cv2.line(img, (x + 14, 150 + r * 90), (x + 14, 178 + r * 90), (20, 20, 20), 3)
+        # One band near the bottom whose edges look like slightly tilted (~0.9 deg) lines
+        # (previously estimated as a +0.6 deg skew and rotated the whole page)
+        for k, (x0, x1) in enumerate([(150, 850), (170, 600), (300, 830), (150, 500), (420, 850)]):
+            y = 1100 + k * 7
+            cv2.line(img, (x0, y), (x1, y + int((x1 - x0) * 0.0157)), (20, 20, 20), 3)
+        self.assertEqual(estimate_scan_skew_angle(img), 0.0)
 
     def test_mask_qr_and_stamps_removes_qr_red_and_grayscale_seals_preserving_text(
         self,

@@ -27,6 +27,7 @@ from .header_footer import build_markdown_frontmatter, extract_headers_footers
 from .pdf_layout import build_digital_pdf_layout
 from .scan_preprocess import (
     build_scanned_ruled_table_layout,
+    filter_background_pattern_lines,
     filter_pseudo_separator_lines,
     prepare_upscaled_for_ocr,
     preprocess_scan_image,
@@ -917,8 +918,8 @@ class NdlOcrBackendService:
         allow_upscale: bool = True,
     ) -> Dict[str, Any]:
         """Run upstream OCR on `img` (auto-upscaling tiny/low-res inputs cleanly with exact
-        coordinate restoration) followed by separator hallucination filtering and wide/long-line
-        re-recognition."""
+        coordinate restoration) followed by separator / background-pattern hallucination filtering
+        and wide/long-line re-recognition."""
         orig_h, orig_w = img.shape[:2]
         if allow_upscale:
             ocr_img, scale = prepare_upscaled_for_ocr(img)
@@ -948,6 +949,16 @@ class NdlOcrBackendService:
             recognizer50=self._recognizer50,
             recognizer100=self._recognizer100,
             text_transform=text_transform,
+            markdown_builder=self._ocr.build_markdown_text_from_page,
+        )
+        # Runs after re-recognition so footer/header lines recovered from orphan DEIMv2 blocks
+        # (which may actually be decorative borders) are verified as well.
+        page_result = filter_background_pattern_lines(
+            page_result,
+            ocr_img,
+            recognizer30=self._recognizer30,
+            recognizer50=self._recognizer50,
+            recognizer100=self._recognizer100,
             markdown_builder=self._ocr.build_markdown_text_from_page,
         )
         if scale > 1.01:

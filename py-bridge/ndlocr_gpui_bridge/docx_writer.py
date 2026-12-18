@@ -111,6 +111,7 @@ _STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <w:rFonts w:ascii="Yu Gothic" w:hAnsi="Yu Gothic" w:eastAsia="Yu Gothic" w:cs="Yu Gothic"/>
         <w:sz w:val="20"/>
         <w:szCs w:val="20"/>
+        <w:lang w:val="ja-JP" w:eastAsia="ja-JP" w:bidi="ar-SA"/>
       </w:rPr>
     </w:rPrDefault>
     <w:pPrDefault>
