@@ -111,7 +111,57 @@ def _build_header_footer_xml(
         + f"</w:p></w:{tag_name}>"
     )
 
-def _build_page_region_xml(tag_name: str, lines: Sequence[Dict[str, Any]]) -> str:
+_A4_W_TWIPS, _A4_H_TWIPS = 11906, 16838
+
+
+@dataclass
+class _SectionGeometry:
+    """Word section layout reproducing one source page: paper size, orientation, writing
+    direction (縦書き = `tbRl`) and the resulting text-area width."""
+
+    width: int = _A4_W_TWIPS
+    height: int = _A4_H_TWIPS
+    margin: int = 1440
+    vertical: bool = False
+
+    @property
+    def content_width(self) -> int:
+        return max(1440, self.width - 2 * self.margin)
+
+    def xml(self) -> str:
+        orient = ' w:orient="landscape"' if self.width > self.height else ""
+        hf = min(720, self.margin // 2)
+        out = (
+            f'<w:pgSz w:w="{self.width}" w:h="{self.height}"{orient}/>'
+            f'<w:pgMar w:top="{self.margin}" w:right="{self.margin}" w:bottom="{self.margin}" '
+            f'w:left="{self.margin}" w:header="{hf}" w:footer="{hf}" w:gutter="0"/>'
+        )
+        if self.vertical:
+            out += '<w:textDirection w:val="tbRl"/>'
+        return out
+
+
+def _section_geometry(page: Dict[str, Any]) -> _SectionGeometry:
+    """Paper size of the source page (PDF points, or image pixels at its DPI) and whether it
+    is written vertically. Falls back to A4 portrait when the size is unknown."""
+    geo = _SectionGeometry(vertical=bool(page.get("vertical")))
+    size = page.get("page_size_pt")
+    try:
+        w_pt, h_pt = float(size[0]), float(size[1])  # type: ignore[index]
+    except (TypeError, ValueError, IndexError):
+        return geo
+    if w_pt <= 0 or h_pt <= 0:
+        return geo
+    # Word accepts 0.1–22 inch paper (144–31680 twips)
+    geo.width = int(min(31680, max(1440, round(w_pt * 20))))
+    geo.height = int(min(31680, max(1440, round(h_pt * 20))))
+    geo.margin = int(min(1440, max(360, round(min(geo.width, geo.height) * 0.12))))
+    return geo
+
+
+def _build_page_region_xml(
+    tag_name: str, lines: Sequence[Dict[str, Any]], content_width: int = _A4_CONTENT_WIDTH_TWIPS
+) -> str:
     """Header/footer part reproducing one source page's lines at their printed position.
 
     Lines printed on the same row become one paragraph; each line goes to the left,
@@ -121,8 +171,8 @@ def _build_page_region_xml(tag_name: str, lines: Sequence[Dict[str, Any]]) -> st
     """
     rpr = '<w:rPr><w:color w:val="475569"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>'
     tabs = (
-        f'<w:tabs><w:tab w:val="center" w:pos="{_A4_CONTENT_WIDTH_TWIPS // 2}"/>'
-        f'<w:tab w:val="right" w:pos="{_A4_CONTENT_WIDTH_TWIPS}"/></w:tabs>'
+        f'<w:tabs><w:tab w:val="center" w:pos="{content_width // 2}"/>'
+        f'<w:tab w:val="right" w:pos="{content_width}"/></w:tabs>'
     )
     def _slot(ln: Dict[str, Any]) -> str:
         """left / center / right from the printed line's edges (and centre)."""
@@ -250,6 +300,8 @@ def _sanitize_xml_text(text: str) -> str:
     out: List[str] = []
     for ch in text:
         cp = ord(ch)
+        if cp in (0xE000, 0xE001):
+            continue  # pipeline underline marks: never printed as characters
         if (
             cp in (0x09, 0x0A, 0x0D)
             or (0x20 <= cp <= 0xD7FF)
@@ -270,12 +322,14 @@ def _w_ruby_xml(
     *,
     base_hps: int = 20,
     bold: bool = False,
+    underline: bool = False,
 ) -> str:
     """Build native Microsoft Word OOXML `<w:ruby>` element."""
     ruby_hps = max(8, base_hps // 2)
     b_tag = "<w:b/>" if bold else ""
     rt_rpr = f"<w:rPr>{b_tag}<w:sz w:val=\"{ruby_hps}\"/><w:szCs w:val=\"{ruby_hps}\"/></w:rPr>"
-    base_rpr = f"<w:rPr>{b_tag}</w:rPr>" if bold else ""
+    u_tag = '<w:u w:val="single"/>' if underline else ""
+    base_rpr = f"<w:rPr>{b_tag}{u_tag}</w:rPr>" if (bold or underline) else ""
     safe_base = xml_escape(_sanitize_xml_text(base_text))
     safe_ruby = xml_escape(_sanitize_xml_text(ruby_text))
     return (
@@ -293,20 +347,47 @@ def _w_ruby_xml(
     )
 
 
+_UL_OPEN, _UL_CLOSE = "\ue000", "\ue001"
+_UL_SPLIT_RE = re.compile(r"(\ue000.*?\ue001)", re.S)
+
+
 def _w_runs_xml(
     text: str,
     *,
     style: Optional[str] = None,
     bold: bool = False,
     font_size_hps: Optional[int] = None,
+    underline: bool = False,
 ) -> str:
-    """Emit `<w:r>` and native `<w:ruby>` XML fragments for a paragraph string."""
+    """Emit `<w:r>` and native `<w:ruby>` XML fragments for a paragraph string.
+
+    `<u>…</u>` (Markdown/HTML) or the pipeline's underline marks become Word underlines,
+    reproducing printed underlines such as 登記簿の抹消下線."""
+    if not underline:
+        marked = str(text or "").replace("<u>", _UL_OPEN).replace("</u>", _UL_CLOSE)
+        if _UL_OPEN in marked:
+            out: List[str] = []
+            for seg in _UL_SPLIT_RE.split(marked):
+                if not seg:
+                    continue
+                is_ul = seg.startswith(_UL_OPEN) and seg.endswith(_UL_CLOSE)
+                body = seg[1:-1] if is_ul else seg
+                body = body.replace(_UL_OPEN, "").replace(_UL_CLOSE, "")
+                out.append(
+                    _w_runs_xml(
+                        body, style=style, bold=bold, font_size_hps=font_size_hps, underline=is_ul
+                    )
+                )
+            return "".join(out)
+        text = marked.replace(_UL_CLOSE, "")
     cleaned = _sanitize_xml_text(text)
     if not cleaned:
         return ""
     rpr_inner = ""
     if bold:
         rpr_inner += "<w:b/>"
+    if underline:
+        rpr_inner += '<w:u w:val="single"/>'
     if font_size_hps is not None and font_size_hps > 0:
         rpr_inner += f'<w:sz w:val="{font_size_hps}"/><w:szCs w:val="{font_size_hps}"/>'
     rpr = f"<w:rPr>{rpr_inner}</w:rPr>" if rpr_inner else ""
@@ -326,7 +407,9 @@ def _w_runs_xml(
             parts.append(f'<w:r>{rpr}<w:t xml:space="preserve">{xml_escape(seg)}</w:t></w:r>')
         base_txt = m.group(1) or m.group(3) or m.group(5) or ""
         ruby_txt = m.group(2) or m.group(4) or m.group(6) or ""
-        parts.append(_w_ruby_xml(base_txt, ruby_txt, base_hps=base_hps, bold=bold))
+        parts.append(
+            _w_ruby_xml(base_txt, ruby_txt, base_hps=base_hps, bold=bold, underline=underline)
+        )
         pos = m.end()
     if pos < len(cleaned):
         seg = cleaned[pos:]
@@ -408,6 +491,7 @@ class _HtmlTableGridParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.rows: List[List[_ParsedCell]] = []
+        self.col_widths: List[float] = []  # from <col style="width:N%"> (printed rule positions)
         self._in_row = False
         self._in_cell = False
         self._cell_is_header = False
@@ -460,9 +544,24 @@ class _HtmlTableGridParser(HTMLParser):
             self._current_line_parts = []
         elif t == "br" and self._in_cell:
             self._flush_cell_line()
+        elif t == "u" and self._in_cell:
+            self._current_line_parts.append(_UL_OPEN)
+        elif t == "col":
+            attr_map = {k.lower(): (v or "") for k, v in attrs}
+            m = re.search(r"width\s*:\s*([0-9.]+)\s*%", attr_map.get("style", "")) or re.match(
+                r"\s*([0-9.]+)\s*%", attr_map.get("width", "")
+            )
+            if m:
+                try:
+                    self.col_widths.append(max(0.0, float(m.group(1))))
+                except ValueError:
+                    pass
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
+        if t == "u" and self._in_cell:
+            self._current_line_parts.append(_UL_CLOSE)
+            return
         if t in ("td", "th") and self._in_cell:
             self._flush_cell_line()
             # Drop trailing empty lines while keeping intentional internal breaks
@@ -499,7 +598,7 @@ class _HtmlTableGridParser(HTMLParser):
                 self._current_line_parts.append(cleaned)
 
 
-def html_table_to_ooxml(table_html: str) -> str:
+def html_table_to_ooxml(table_html: str, content_width: int = _A4_CONTENT_WIDTH_TWIPS) -> str:
     """Convert an HTML table (with optional rowspan/colspan) into an OOXML `<w:tbl>` string."""
     parser = _HtmlTableGridParser()
     try:
@@ -551,8 +650,14 @@ def html_table_to_ooxml(table_html: str) -> str:
     if max_col <= 0:
         return ""
 
-    col_width = max(400, _A4_CONTENT_WIDTH_TWIPS // max_col)
-    grid_cols_xml = "".join(f'<w:gridCol w:w="{col_width}"/>' for _ in range(max_col))
+    col_width = max(400, content_width // max_col)
+    # Column widths in proportion to the printed rules when known (e.g. a registry's narrow
+    # label column and wide content column), otherwise equal widths.
+    widths = [col_width] * max_col
+    if len(parser.col_widths) == max_col and sum(parser.col_widths) > 0:
+        total = sum(parser.col_widths)
+        widths = [max(300, int(round(content_width * w / total))) for w in parser.col_widths]
+    grid_cols_xml = "".join(f'<w:gridCol w:w="{w}"/>' for w in widths)
 
     rows_xml: List[str] = []
     for r_idx in range(num_rows):
@@ -563,7 +668,7 @@ def html_table_to_ooxml(table_html: str) -> str:
             if slot is None:
                 # Unfilled trailing slot in a ragged row
                 cells_xml.append(
-                    f'<w:tc><w:tcPr><w:tcW w:w="{col_width}" w:type="dxa"/></w:tcPr>'
+                    f'<w:tc><w:tcPr><w:tcW w:w="{widths[c_idx]}" w:type="dxa"/></w:tcPr>'
                     f"{_w_paragraph('', compact=True)}</w:tc>"
                 )
                 c_idx += 1
@@ -574,7 +679,7 @@ def html_table_to_ooxml(table_html: str) -> str:
                 c_idx += 1
                 continue
 
-            cell_w = col_width * max(1, cspan)
+            cell_w = sum(widths[c_idx : c_idx + max(1, cspan)])
             tcpr_parts = [f'<w:tcW w:w="{cell_w}" w:type="dxa"/>']
             if cspan > 1:
                 tcpr_parts.append(f'<w:gridSpan w:val="{cspan}"/>')
@@ -603,15 +708,16 @@ def html_table_to_ooxml(table_html: str) -> str:
     return (
         "<w:tbl>"
         "<w:tblPr>"
-        f'<w:tblW w:w="{col_width * max_col}" w:type="dxa"/>'
+        f'<w:tblW w:w="{sum(widths)}" w:type="dxa"/>'
         '<w:tblLayout w:type="fixed"/>'
+        # Printed ruled lines are reproduced as plain black single rules
         "<w:tblBorders>"
-        '<w:top w:val="single" w:sz="6" w:space="0" w:color="64748B"/>'
-        '<w:left w:val="single" w:sz="6" w:space="0" w:color="64748B"/>'
-        '<w:bottom w:val="single" w:sz="6" w:space="0" w:color="64748B"/>'
-        '<w:right w:val="single" w:sz="6" w:space="0" w:color="64748B"/>'
-        '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>'
-        '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>'
+        '<w:top w:val="single" w:sz="6" w:space="0" w:color="000000"/>'
+        '<w:left w:val="single" w:sz="6" w:space="0" w:color="000000"/>'
+        '<w:bottom w:val="single" w:sz="6" w:space="0" w:color="000000"/>'
+        '<w:right w:val="single" w:sz="6" w:space="0" w:color="000000"/>'
+        '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="000000"/>'
+        '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="000000"/>'
         "</w:tblBorders>"
         "<w:tblCellMar>"
         '<w:top w:w="60" w:type="dxa"/>'
@@ -631,6 +737,7 @@ def _render_text_block_to_ooxml(
     *,
     table_tokens: Optional[Dict[str, str]] = None,
     markdown_source: bool = False,
+    content_width: int = _A4_CONTENT_WIDTH_TWIPS,
 ) -> List[str]:
     """Render plain or token-annotated Markdown text into OOXML paragraphs and inline `<w:tbl>`."""
     parts: List[str] = []
@@ -641,7 +748,7 @@ def _render_text_block_to_ooxml(
     for raw_line in normalized.split("\n"):
         stripped = raw_line.strip()
         if stripped in tokens:
-            tbl_xml = html_table_to_ooxml(tokens[stripped])
+            tbl_xml = html_table_to_ooxml(tokens[stripped], content_width)
             if tbl_xml:
                 parts.append(tbl_xml)
                 parts.append(_w_paragraph("", compact=True))
@@ -659,7 +766,7 @@ def _render_text_block_to_ooxml(
             if before.strip():
                 clean_b = _unescape_markdown_inline(before.strip()) if markdown_source else before.strip()
                 parts.append(_w_paragraph(clean_b))
-            tbl_xml = html_table_to_ooxml(tokens[matched_inline])
+            tbl_xml = html_table_to_ooxml(tokens[matched_inline], content_width)
             if tbl_xml:
                 parts.append(tbl_xml)
                 parts.append(_w_paragraph("", compact=True))
@@ -682,7 +789,7 @@ def _render_text_block_to_ooxml(
     # Append any table tokens that were not matched inline so no recognized table is ever lost
     for tok, tbl_html in tokens.items():
         if tok not in used_tokens:
-            tbl_xml = html_table_to_ooxml(tbl_html)
+            tbl_xml = html_table_to_ooxml(tbl_html, content_width)
             if tbl_xml:
                 parts.append(tbl_xml)
                 parts.append(_w_paragraph("", compact=True))
@@ -738,33 +845,46 @@ def write_docx_document(
     # Suppress inline synthetic page headings when native Word headers/footers/page numbers are used
     emit_inline_page_headers = include_page_headers and not (has_header or has_footer or per_page)
 
+    # One Word section per source page reproduces its paper size / orientation / 縦書き
+    geometries = [_section_geometry(pg) for pg in pages] or [_SectionGeometry()]
+    per_page_sections = per_page or any(
+        pg.get("page_size_pt") or pg.get("vertical") for pg in pages
+    )
+
     # Per-page header/footer parts (deduplicated by content)
     region_parts: Dict[str, Tuple[str, str]] = {}  # xml -> (rid, part name)
     page_refs: List[str] = []
     if per_page:
-        for region in page_regions or []:
+        for p_idx, region in enumerate(page_regions or []):
             refs = ""
+            cw = geometries[min(p_idx, len(geometries) - 1)].content_width
             for kind, tag, ref_tag in (("header", "hdr", "headerReference"), ("footer", "ftr", "footerReference")):
-                xml = _build_page_region_xml(tag, list(region.get(kind) or []))
+                xml = _build_page_region_xml(tag, list(region.get(kind) or []), cw)
                 if xml not in region_parts:
                     n = 1 + sum(1 for _r, part in region_parts.values() if part.startswith(kind))
                     region_parts[xml] = (f"rIdP{kind.capitalize()}{n}", f"{kind}{n}.xml")
                 refs += f'<w:{ref_tag} w:type="default" r:id="{region_parts[xml][0]}"/>'
             page_refs.append(refs)
-    sect_layout = (
-        '<w:pgSz w:w="11906" w:h="16838"/>'
-        '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>'
-    )
+    legacy_refs = ""
+    if has_header:
+        legacy_refs += '<w:headerReference w:type="default" r:id="rIdHeader1"/>'
+    if has_footer:
+        legacy_refs += '<w:footerReference w:type="default" r:id="rIdFooter1"/>'
+
+    def _refs_for(i: int) -> str:
+        return page_refs[i] if per_page and i < len(page_refs) else legacy_refs
 
     body_parts: List[str] = []
     multi = len(pages) > 1
 
     for idx, page in enumerate(pages):
+        content_width = geometries[idx].content_width if idx < len(geometries) else _A4_CONTENT_WIDTH_TWIPS
         if idx > 0:
-            if per_page:
+            if per_page_sections:
                 # End the previous source page's section (starts a new Word page)
                 body_parts.append(
-                    f"<w:p><w:pPr><w:sectPr>{page_refs[idx - 1]}{sect_layout}</w:sectPr></w:pPr></w:p>"
+                    f"<w:p><w:pPr><w:sectPr>{_refs_for(idx - 1)}{geometries[idx - 1].xml()}"
+                    "</w:sectPr></w:pPr></w:p>"
                 )
             else:
                 body_parts.append(_w_page_break())
@@ -780,7 +900,7 @@ def write_docx_document(
                     continue
                 etype = elem.get("type")
                 if etype == "table":
-                    tbl_xml = html_table_to_ooxml(str(elem.get("html") or ""))
+                    tbl_xml = html_table_to_ooxml(str(elem.get("html") or ""), content_width)
                     if tbl_xml:
                         body_parts.append(tbl_xml)
                         body_parts.append(_w_paragraph("", compact=True))
@@ -825,11 +945,12 @@ def write_docx_document(
                     text,
                     table_tokens=table_tokens if isinstance(table_tokens, dict) else None,
                     markdown_source=markdown_source,
+                    content_width=content_width,
                 )
             )
 
             for table_html in page.get("table_htmls") or []:
-                tbl_xml = html_table_to_ooxml(str(table_html))
+                tbl_xml = html_table_to_ooxml(str(table_html), content_width)
                 if tbl_xml:
                     body_parts.append(tbl_xml)
                     body_parts.append(_w_paragraph("", compact=True))
@@ -837,11 +958,8 @@ def write_docx_document(
     if not body_parts:
         body_parts.append(_w_paragraph(""))
 
-    sect_refs = page_refs[-1] if per_page and page_refs else ""
-    if has_header:
-        sect_refs += '<w:headerReference w:type="default" r:id="rIdHeader1"/>'
-    if has_footer:
-        sect_refs += '<w:footerReference w:type="default" r:id="rIdFooter1"/>'
+    sect_refs = _refs_for(len(pages) - 1) if pages else legacy_refs
+    last_geometry = geometries[-1] if per_page_sections else _SectionGeometry()
 
     document_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -849,7 +967,7 @@ def write_docx_document(
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
         "<w:body>"
         + "".join(body_parts)
-        + f"<w:sectPr>{sect_refs}{sect_layout}</w:sectPr>"
+        + f"<w:sectPr>{sect_refs}{last_geometry.xml()}</w:sectPr>"
         "</w:body>"
         "</w:document>"
     )

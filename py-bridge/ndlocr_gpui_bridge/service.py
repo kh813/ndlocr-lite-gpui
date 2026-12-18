@@ -23,6 +23,12 @@ import yaml
 from .document_analyzer import analyze_document, normalize_writing_direction
 from .docx_writer import write_docx_document
 from .flet_stub import ensure_flet_stub
+from .underline import (
+    detect_underlines,
+    marked_page_xml,
+    page_has_underlines,
+    to_html_underline,
+)
 from .header_footer import (
     build_markdown_frontmatter,
     extract_headers_footers,
@@ -679,12 +685,13 @@ class NdlOcrBackendService:
         if layout_md and not table_fragments:
             return unescape_ruby_markdown(str(layout_md))
         rendered = self._ocr.build_markdown_text_from_xml(
-            str(page_result.get("page_xml", "")),
+            # Printed underlines (e.g. 抹消下線) are reproduced as <u>…</u>
+            marked_page_xml(str(page_result.get("page_xml", ""))),
             table_markdowns=table_fragments,
             markdown_styles=page_result.get("markdown_styles"),
         )
         if rendered or (page_result.get("page_xml") and table_fragments):
-            return unescape_ruby_markdown(rendered)
+            return to_html_underline(unescape_ruby_markdown(rendered))
         return unescape_ruby_markdown(
             str(page_result.get("markdown_text") or page_result.get("text") or "")
         )
@@ -731,6 +738,18 @@ class NdlOcrBackendService:
         page_tables: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
         """Build a page dict for `write_docx_document` with inline rowspan/colspan Word tables."""
+        payload = self._build_docx_page_payload_body(label, page_result, page_tables)
+        # Reproduce the source page's paper size and writing direction (縦書き)
+        payload["page_size_pt"] = page_result.get("page_size_pt")
+        payload["vertical"] = self._page_is_vertical(page_result)
+        return payload
+
+    def _build_docx_page_payload_body(
+        self,
+        label: str,
+        page_result: Dict[str, Any],
+        page_tables: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
         valid_tables: List[Tuple[Dict[str, Any], str]] = []
         for item in page_tables or []:
             tbl_html = self._table_item_to_html(item, page_result)
@@ -761,6 +780,10 @@ class NdlOcrBackendService:
                 "markdown_source": False,
             }
 
+        if page_has_underlines(page_result) and not valid_tables:
+            # Rebuild from the line data so printed underlines reach Word
+            docx_text = self._build_result_markdown(page_result, [])
+            return {"label": label, "text": docx_text, "table_htmls": [], "markdown_source": True}
         docx_text = str(page_result.get("markdown_text") or page_result.get("text") or "")
         return {
             "label": label,
@@ -965,6 +988,7 @@ class NdlOcrBackendService:
             recognizer100=self._recognizer100,
             markdown_builder=self._ocr.build_markdown_text_from_page,
         )
+        page_result = detect_underlines(page_result, ocr_img)
         if scale > 1.01:
             page_result = scale_page_result_coordinates(
                 page_result,
@@ -1234,6 +1258,73 @@ class NdlOcrBackendService:
         except Exception:
             updated["markdown_text"] = updated["text"]
         return updated
+
+    @staticmethod
+    def _pdf_page_size_pt(pdf_doc: Any, page_index: int) -> Optional[Tuple[float, float]]:
+        """Printed paper size of a PDF page in points (rotation applied)."""
+        try:
+            page = pdf_doc[page_index]
+            try:
+                w, h = page.get_size()
+            finally:
+                page.close()
+            return (float(w), float(h)) if w > 0 and h > 0 else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _image_page_size_pt(path: str, width_px: int, height_px: int) -> Optional[Tuple[float, float]]:
+        """Paper size of a scanned/photographed page: from the image's DPI when recorded,
+        otherwise the standard paper size it matches at a common scan resolution."""
+        if width_px <= 0 or height_px <= 0:
+            return None
+        dpi = None
+        try:
+            from PIL import Image as _PILImage
+
+            with _PILImage.open(path) as im:
+                raw = im.info.get("dpi")
+            if raw:
+                dx = float(raw[0] if isinstance(raw, (tuple, list)) else raw)
+                if 50.0 <= dx <= 2400.0:
+                    dpi = dx
+        except Exception:
+            dpi = None
+        if dpi:
+            return (width_px * 72.0 / dpi, height_px * 72.0 / dpi)
+        papers_mm = [(297, 420), (210, 297), (148, 210), (257, 364), (182, 257), (216, 279), (216, 356)]
+        short_px, long_px = sorted((width_px, height_px))
+        for guess in (300.0, 200.0, 400.0, 150.0, 600.0):
+            s_mm, l_mm = short_px * 25.4 / guess, long_px * 25.4 / guess
+            for ps, pl in papers_mm:
+                if abs(s_mm - ps) <= ps * 0.04 and abs(l_mm - pl) <= pl * 0.04:
+                    return (width_px * 72.0 / guess, height_px * 72.0 / guess)
+        return None  # unknown: the Word writer falls back to A4
+
+    @staticmethod
+    def _page_is_vertical(page_result: Dict[str, Any]) -> bool:
+        """縦書き page: most characters sit in vertical (taller than wide) text lines."""
+        page_xml = str(page_result.get("page_xml") or "")
+        if not page_xml:
+            return False
+        try:
+            root = ET.fromstring(page_xml)
+        except ET.ParseError:
+            return False
+        vert = horiz = 0
+        for el in root.iter("LINE"):
+            n = len(str(el.get("STRING") or "").strip())
+            try:
+                w, h = float(el.get("WIDTH") or 0), float(el.get("HEIGHT") or 0)
+            except ValueError:
+                continue
+            if n <= 1 or w <= 0 or h <= 0:
+                continue
+            if h > w * 1.2:
+                vert += n
+            else:
+                horiz += n
+        return vert > horiz and vert >= 10
 
     def _render_pdf_page_from_doc(self, pdf_doc: Any, page_index: int, scale: float):
         page = pdf_doc[page_index]
@@ -1585,6 +1676,8 @@ class NdlOcrBackendService:
 
                     strategy = str(page_result.get("strategy", "full_ocr"))
                     pdf_strategy_totals[strategy] = pdf_strategy_totals.get(strategy, 0) + 1
+                    # The printed paper size, reproduced as this page's Word section
+                    page_result["page_size_pt"] = self._pdf_page_size_pt(pdf_doc, page_index)
 
                     page_results.append(page_result)
                     page_info = {
@@ -1838,6 +1931,7 @@ class NdlOcrBackendService:
                 )
                 img_h, img_w = img.shape[:2]
                 imgname = os.path.basename(inputpath)
+                source_size_pt = self._image_page_size_pt(inputpath, img_w, img_h)
                 output_stem = os.path.splitext(imgname)[0]
 
                 page_result = self._run_ocr_with_postprocessing(
@@ -1891,6 +1985,7 @@ class NdlOcrBackendService:
                             imgname, page_tables, details_dir, output_stem
                         )
 
+                page_result["page_size_pt"] = source_size_pt
                 allxmlstr = "<OCRDATASET>\n" + page_result["page_xml"] + "\n</OCRDATASET>"
                 resjsonarray = page_result["json_lines"]
                 page_md = self._build_gui_markdown(page_result, page_tables)

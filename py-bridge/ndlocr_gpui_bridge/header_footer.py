@@ -431,7 +431,9 @@ def extract_headers_footers(
                 filtered_elems: List[Dict[str, Any]] = []
                 for el in new_pr["layout_elements"]:
                     if el.get("type") == "paragraph":
-                        et = str(el.get("text") or "").strip()
+                        from .underline import strip_underline_marks
+
+                        et = strip_underline_marks(str(el.get("text") or "")).strip()
                         if et and drop_set.get(et, 0) > 0:
                             drop_set[et] -= 1
                             continue

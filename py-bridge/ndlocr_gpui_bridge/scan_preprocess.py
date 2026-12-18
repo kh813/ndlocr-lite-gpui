@@ -2446,6 +2446,15 @@ class _OcrLineItem:
     y1: float
     text: str
     line_type: str = ""
+    # Printed underline under this line (fractions of its width), e.g. 登記簿の抹消下線
+    ul: Optional[Tuple[float, float]] = None
+
+    @property
+    def marked_text(self) -> str:
+        """Text with underline marks (only for the Markdown / Word renderings)."""
+        from .underline import mark_underlined
+
+        return mark_underlined(self.text.strip(), self.ul) if self.ul else self.text.strip()
 
     @property
     def cx(self) -> float:
@@ -2672,6 +2681,8 @@ def _extract_ocr_lines_from_page_result(page_result: Dict[str, Any]) -> List[_Oc
                 h = float(line_el.get("HEIGHT") or 0)
                 if w <= 0 or h <= 0:
                     continue
+                from .underline import parse_span
+
                 items.append(
                     _OcrLineItem(
                         x0=x,
@@ -2680,6 +2691,7 @@ def _extract_ocr_lines_from_page_result(page_result: Dict[str, Any]) -> List[_Oc
                         y1=y + h,
                         text=txt,
                         line_type=str(line_el.get("TYPE") or ""),
+                        ul=parse_span(line_el.get("UNDERLINE")),
                     )
                 )
         except ET.ParseError:
@@ -3039,7 +3051,13 @@ def _build_grid_table(
     populated_cells = sum(
         1 for row in grid_rows for cell in row if any(b.text.strip() for b in cell[3])
     )
-    if populated_cells < 2:
+    # A printed ruled frame is reproduced even when only one of its cells holds text
+    # (e.g. a registry continuation page: empty label column + one large content cell).
+    large_frame = (
+        num_rows * num_cols >= 2
+        and (tx1 - tx0) * (ty1 - ty0) >= img_w * img_h * 0.15
+    )
+    if populated_cells < (1 if large_frame else 2):
         return None
 
     # Merge OCR lines that sit on the same horizontal baseline inside a cell (e.g. "取締役  山田太郎")
@@ -3057,10 +3075,16 @@ def _build_grid_table(
         out_lines: List[str] = []
         for grp in grouped:
             grp.sort(key=lambda b: b.x0)
-            out_lines.append(" ".join(b.text.strip() for b in grp if b.text.strip()))
+            out_lines.append(" ".join(b.marked_text for b in grp if b.text.strip()))
         return [s for s in out_lines if s]
 
-    html_parts: List[str] = ["<table>"]
+    # Column widths as printed (proportional to the ruled grid), e.g. a registry's narrow
+    # label column next to its wide content column
+    total_w = max(float(xs[-1] - xs[0]), 1.0)
+    colgroup = "".join(
+        f'<col style="width:{100.0 * (xs[i + 1] - xs[i]) / total_w:.2f}%"/>' for i in range(num_cols)
+    )
+    html_parts: List[str] = ["<table>", f"<colgroup>{colgroup}</colgroup>"]
     md_matrix: List[List[str]] = [[""] * num_cols for _ in range(num_rows)]
     plain_rows: List[str] = []
 
@@ -3077,14 +3101,16 @@ def _build_grid_table(
                 attrs.append(f'data-align="{align}"')
                 attrs.append(f'style="text-align:{align}"')
             attr_str = (" " + " ".join(attrs)) if attrs else ""
+            from .underline import strip_underline_marks, to_html_underline
+
             formatted = _format_cell_lines(c_lines)
-            cell_html = "<br/>".join(html_escape(s) for s in formatted)
+            cell_html = "<br/>".join(to_html_underline(html_escape(s)) for s in formatted)
             html_parts.append(f"<td{attr_str}>{cell_html}</td>")
 
-            cell_md = "<br>".join(s.replace("|", "\\|") for s in formatted)
+            cell_md = "<br>".join(to_html_underline(s.replace("|", "\\|")) for s in formatted)
             md_matrix[r][c] = cell_md
             if formatted:
-                row_texts.append(" ".join(formatted))
+                row_texts.append(" ".join(strip_underline_marks(s) for s in formatted))
         html_parts.append("</tr>")
         if row_texts:
             plain_rows.append("\t".join(row_texts))
@@ -3113,6 +3139,46 @@ def _build_grid_table(
         "col_count": num_cols,
     }
     return (table_elem, inside_indices)
+
+
+def _faint_vertical_dividers(gray: Any, frame_v: Sequence[_RuleSeg], frame_h: Sequence[_RuleSeg]) -> List[_RuleSeg]:
+    """Column dividers inside a ruled frame that the scan printed too faintly (broken into
+    dots on 1-bit scans) for rule extraction, e.g. the line between a registry's label and
+    content columns. A divider is a thin, isolated ink column spanning the frame's height;
+    a column of left-aligned text is neither thin nor isolated."""
+    import numpy as np
+
+    if not frame_v or not frame_h:
+        return []
+    fx0 = int(min(r.coord for r in frame_v))
+    fx1 = int(max(r.coord for r in frame_v))
+    fy0 = int(min(r.coord for r in frame_h))
+    fy1 = int(max(r.coord for r in frame_h))
+    if fx1 - fx0 < 200 or fy1 - fy0 < 400:
+        return []
+    ink = np.asarray(gray)[fy0 + 12 : fy1 - 12, fx0 + 12 : fx1 - 12] < 140
+    if ink.size == 0:
+        return []
+    col = ink.mean(axis=0)
+    band = np.convolve(col, np.ones(3) / 3.0, mode="same")
+    known = [r.coord for r in frame_v]
+    found: List[_RuleSeg] = []
+    for i in np.argsort(band)[::-1]:
+        if band[i] < 0.25:
+            break
+        x = fx0 + 12 + int(i)
+        if any(abs(x - k) <= 15 for k in known) or any(abs(x - f.coord) <= 15 for f in found):
+            continue
+        left = col[max(0, i - 9) : max(0, i - 4)]
+        right = col[i + 4 : i + 9]
+        neighbour = max(left.mean() if left.size else 0.0, right.mean() if right.size else 0.0)
+        if neighbour > 0.08:
+            continue  # a column of text, not a thin line
+        bins = np.array_split(ink[:, max(0, i - 2) : i + 3].any(axis=1), 20)
+        if sum(1 for b in bins if b.size and b.mean() > 0.3) < 16:
+            continue
+        found.append(_RuleSeg(x0=float(x), y0=float(fy0), x1=float(x), y1=float(fy1), horizontal=False))
+    return found
 
 
 def build_scanned_ruled_table_layout(
@@ -3188,6 +3254,7 @@ def build_scanned_ruled_table_layout(
                     stack.append(nxt)
         if len(ch) < 2 or len(cv) < 2:
             continue
+        cv = cv + _faint_vertical_dividers(gray, cv, ch)
         built = _build_grid_table(
             ch,
             cv,
@@ -3218,8 +3285,8 @@ def build_scanned_ruled_table_layout(
     for idx, ln in enumerate(lines):
         if idx in consumed:
             continue
-        txt = ln.text.strip()
-        if not txt:
+        txt = ln.marked_text
+        if not ln.text.strip():
             continue
         # Detect centered title or right-aligned header/footer lines outside the table
         lw = ln.x1 - ln.x0
@@ -3255,24 +3322,27 @@ def build_scanned_ruled_table_layout(
             if el.get("plain_text"):
                 plain_chunks.append(el["plain_text"])
         else:
-            txt = str(el.get("text") or "").strip()
-            if not txt:
+            from .underline import strip_underline_marks, to_html_underline
+
+            marked = str(el.get("text") or "").strip()
+            if not marked:
                 continue
-            plain_chunks.append(txt)
+            plain_chunks.append(strip_underline_marks(marked))
+            txt = marked  # Markdown keeps the printed underline as <u>…</u>
             align = el.get("align", "left")
             h_lv = int(el.get("heading_level") or 0)
             if h_lv == 1:
                 if align == "center":
-                    md_chunks.append(f'<h1 align="center">{html_escape(txt)}</h1>')
+                    md_chunks.append(f'<h1 align="center">{to_html_underline(html_escape(txt))}</h1>')
                 elif align == "right":
-                    md_chunks.append(f'<h1 align="right">{html_escape(txt)}</h1>')
+                    md_chunks.append(f'<h1 align="right">{to_html_underline(html_escape(txt))}</h1>')
                 else:
-                    md_chunks.append(f"# {txt}")
+                    md_chunks.append(f"# {to_html_underline(txt)}")
             elif align == "center":
-                md_chunks.append(f'<div align="center">{html_escape(txt)}</div>')
+                md_chunks.append(f'<div align="center">{to_html_underline(html_escape(txt))}</div>')
             elif align == "right":
-                md_chunks.append(f'<div align="right">{html_escape(txt)}</div>')
+                md_chunks.append(f'<div align="right">{to_html_underline(html_escape(txt))}</div>')
             else:
-                md_chunks.append(txt)
+                md_chunks.append(to_html_underline(txt))
 
     return (elements, "\n\n".join(md_chunks), "\n".join(plain_chunks), len(tables))

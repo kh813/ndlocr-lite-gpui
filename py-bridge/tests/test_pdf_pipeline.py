@@ -15,6 +15,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -143,7 +144,10 @@ class TestPdfPipeline(unittest.TestCase):
                     self.assertIn("Document Title Page 1", doc_xml)
                     self.assertIn("Document Title Page 3", doc_xml)
                     # 3 pages -> 2 Word page breaks
-                    self.assertEqual(doc_xml.count('w:type="page"'), 2)
+                    # 3 source pages -> 2 page boundaries (page breaks or section breaks)
+                    self.assertEqual(
+                        doc_xml.count('w:type="page"') + doc_xml.count("<w:pPr><w:sectPr>"), 2
+                    )
 
                 # Ensure temporary streaming folder was completely cleaned up
                 self.assertEqual(list(eff_dir.glob(".ndlocr_tmp_*")), [])
@@ -719,6 +723,233 @@ class TestPdfPipeline(unittest.TestCase):
             ])
             self.assertTrue(all(s["footer"][-1].endswith(f"\t{i}/6") for i, s in enumerate(sections, 1)))
 
+    def test_printed_underlines_detected_and_reproduced_only_in_markdown_and_word(self) -> None:
+        """Printed underlines (登記簿の抹消下線) are detected under the text they mark and
+        reproduced as `<u>` / Word `<w:u>`; table cell borders below a label, a dashed
+        separator and non-underlined lines are not taken for underlines; plain text never
+        carries the marks."""
+        import cv2
+        import numpy as np
+        from ndlocr_gpui_bridge.underline import (
+            UL_CLOSE,
+            UL_OPEN,
+            detect_underlines,
+            mark_underlined,
+            marked_page_xml,
+            strip_underline_marks,
+            to_html_underline,
+        )
+
+        img = np.full((700, 1400, 3), 255, dtype=np.uint8)
+
+        def text_row(x0, y0, n, h=30):
+            # kanji-like glyphs: strokes reaching down to the baseline, each glyph separate
+            for k in range(n):
+                gx = x0 + k * 34
+                cv2.line(img, (gx, y0 + 4), (gx + 26, y0 + 4), (20, 20, 20), 2)
+                cv2.line(img, (gx + 3, y0 + 14), (gx + 23, y0 + 14), (20, 20, 20), 2)
+                cv2.line(img, (gx + 13, y0), (gx + 13, y0 + h), (20, 20, 20), 2)
+                cv2.line(img, (gx + 4, y0 + h), (gx + 22, y0 + h - 8), (20, 20, 20), 2)
+
+        # 1. underlined line (whole), 2. half underlined, 3. plain, 4. dashed below,
+        # 5. label inside a ruled cell (border runs grid line to grid line)
+        text_row(100, 40, 20)
+        cv2.line(img, (100, 76), (100 + 20 * 34 - 8, 76), (0, 0, 0), 2)
+        text_row(100, 140, 20)
+        cv2.line(img, (100 + 10 * 34, 176), (100 + 20 * 34 - 8, 176), (0, 0, 0), 2)
+        text_row(100, 240, 20)
+        text_row(100, 340, 20)
+        for x in range(100, 100 + 20 * 34, 24):
+            cv2.line(img, (x, 378), (x + 12, 378), (0, 0, 0), 2)
+        cv2.rectangle(img, (80, 430), (420, 520), (0, 0, 0), 2)  # cell with its own borders
+        text_row(95, 470, 8)
+        boxes = [(100, 40, 680, 30), (100, 140, 680, 30), (100, 240, 680, 30), (100, 340, 680, 30), (95, 470, 270, 30)]
+        texts = ["抹消された目的の記載事項です", "前半は現在で後半は抹消済みです", "下線の無い現在の事項です", "破線の上の行です", "会社法人等番号"]
+        lines = "".join(
+            f'<LINE TYPE="本文" X="{x}" Y="{y}" WIDTH="{w}" HEIGHT="{h}" STRING="{t}"/>'
+            for (x, y, w, h), t in zip(boxes, texts)
+        )
+        page = {"page_xml": f'<PAGE WIDTH="1400" HEIGHT="700">{lines}</PAGE>', "text": "\n".join(texts)}
+        out = detect_underlines(page, img)
+        spans = [el.get("UNDERLINE") for el in ET.fromstring(out["page_xml"]).iter("LINE")]
+        self.assertIsNotNone(spans[0])
+        s0, e0 = (float(v) for v in spans[0].split(","))
+        self.assertLess(s0, 0.06)
+        self.assertGreater(e0, 0.94)
+        s1, e1 = (float(v) for v in spans[1].split(","))
+        self.assertAlmostEqual(s1, 0.5, delta=0.08)
+        self.assertEqual(spans[2:], [None, None, None])
+        self.assertEqual(out["text"], page["text"])  # plain text untouched
+
+        marked = marked_page_xml(out["page_xml"])
+        self.assertIn(f"{UL_OPEN}抹消された目的の記載事項です{UL_CLOSE}", marked)
+        self.assertEqual(
+            to_html_underline(mark_underlined("前半は現在で後半は抹消済み", (0.5, 1.0))),
+            "前半は現在で<u>後半は抹消済み</u>",
+        )
+        self.assertEqual(strip_underline_marks(marked), ET.tostring(ET.fromstring(out["page_xml"]), encoding="unicode"))
+
+        # Word: underline marks / <u> become <w:u>, never visible characters
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "u.docx"
+            write_docx_document(
+                path,
+                [
+                    {
+                        "text": "現在の事項\n<u>抹消事項</u>\n前半" + UL_OPEN + "後半" + UL_CLOSE,
+                        "table_htmls": [
+                            '<table><colgroup><col style="width:20%"/><col style="width:80%"/></colgroup>'
+                            "<tr><td>目的</td><td><u>1.太陽光発電</u><br/>2.風力発電</td></tr></table>"
+                        ],
+                    }
+                ],
+            )
+            with zipfile.ZipFile(path) as zf:
+                doc = zf.read("word/document.xml").decode("utf-8")
+        self.assertNotIn(UL_OPEN, doc)
+        self.assertNotIn("&lt;u&gt;", doc)
+        for underlined in ("抹消事項", "後半", "1.太陽光発電"):
+            self.assertRegex(doc, r'<w:u w:val="single"/></w:rPr><w:t[^>]*>' + re.escape(underlined) + "<")
+        for plain in ("現在の事項", "前半", "2.風力発電", "目的"):
+            self.assertRegex(doc, r"(?<!<w:u w:val=\"single\"/></w:rPr>)<w:t[^>]*>" + re.escape(plain) + "<")
+        # Printed column proportions (20% / 80%) and black rules
+        widths = [int(w) for w in re.findall(r'<w:gridCol w:w="(\d+)"/>', doc)]
+        self.assertEqual(len(widths), 2)
+        self.assertAlmostEqual(widths[0] / sum(widths), 0.2, delta=0.01)
+        self.assertIn('w:color="000000"', doc)
+
+    def test_registry_continuation_page_frame_with_faint_divider_becomes_two_column_table(self) -> None:
+        """A registry continuation page: one large ruled frame whose label/content divider
+        is printed faintly (broken into dots on a 1-bit scan) and whose label column is
+        empty. It is still reproduced as a 2-column table, with column widths in proportion
+        to the printed rules and the underlined (抹消) lines marked only in Markdown/HTML;
+        a column of left-aligned text is not mistaken for a divider."""
+        import cv2
+        import numpy as np
+        from ndlocr_gpui_bridge.scan_preprocess import build_scanned_ruled_table_layout
+
+        w, h = 2480, 3508
+        img = np.full((h, w, 3), 255, dtype=np.uint8)
+        fx0, fy0, fx1, fy1, div = 300, 440, 2260, 3330, 680
+        cv2.rectangle(img, (fx0, fy0), (fx1, fy1), (0, 0, 0), 4)
+        for y in range(fy0, fy1, 9):  # faint dotted divider (~1/3 ink)
+            cv2.line(img, (div, y), (div, y + 2), (0, 0, 0), 3)
+        lines_xml = []
+        for k in range(50):
+            y = fy0 + 30 + k * 56
+            # left-aligned text column: glyph strokes starting at the same x on every row
+            for g in range(30):
+                gx = 760 + g * 46
+                cv2.line(img, (gx, y), (gx, y + 36), (20, 20, 20), 3)
+                cv2.line(img, (gx, y + 18), (gx + 34, y + 18), (20, 20, 20), 3)
+            if k < 6:  # first six lines are cancelled (underlined)
+                cv2.line(img, (760, y + 44), (760 + 30 * 46 - 12, y + 44), (0, 0, 0), 3)
+            lines_xml.append(
+                f'<LINE TYPE="本文" X="760" Y="{y}" WIDTH="{30 * 46 - 12}" HEIGHT="38" STRING="本文の行{k:02d}です"/>'
+            )
+        page_xml = f'<PAGE WIDTH="{w}" HEIGHT="{h}">' + "".join(lines_xml) + "</PAGE>"
+        from ndlocr_gpui_bridge.underline import detect_underlines
+
+        page_result = detect_underlines({"page_xml": page_xml, "text": ""}, img)
+        res = build_scanned_ruled_table_layout(img, page_result)
+        self.assertIsNotNone(res)
+        elements, md, plain, n_tables = res
+        self.assertEqual(n_tables, 1)
+        tbl = [e for e in elements if e["type"] == "table"][0]
+        self.assertEqual(tbl["col_count"], 2)
+        widths = [float(v) for v in re.findall(r'<col style="width:([0-9.]+)%"/>', tbl["html"])]
+        self.assertEqual(len(widths), 2)
+        self.assertAlmostEqual(widths[0], 100.0 * (div - fx0) / (fx1 - fx0), delta=1.5)
+        self.assertIn("<u>本文の行00です</u>", tbl["html"])
+        self.assertIn("<u>本文の行05です</u>", md)
+        self.assertNotIn("<u>本文の行06です</u>", md)
+        self.assertNotIn("<u>", plain)
+        self.assertIn("本文の行00です", plain)
+
+    def test_word_sections_reproduce_paper_size_orientation_and_vertical_writing(self) -> None:
+        """Each source page's paper size (A4 / A3 landscape / B5 …) and 縦書き are reproduced
+        as that page's Word section (pgSz, orient, textDirection tbRl)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "sizes.docx"
+            write_docx_document(
+                path,
+                [
+                    {"text": "A4縦の横書き", "page_size_pt": (595.28, 841.89)},
+                    {"text": "A3横", "page_size_pt": (1190.55, 841.89)},
+                    {"text": "B5縦の縦書き", "page_size_pt": (515.91, 728.5), "vertical": True},
+                    {"text": "サイズ不明"},
+                ],
+            )
+            with zipfile.ZipFile(path) as zf:
+                doc = zf.read("word/document.xml").decode("utf-8")
+            ET.fromstring(doc)
+        sects = re.findall(r"<w:sectPr>(.*?)</w:sectPr>", doc)
+        self.assertEqual(len(sects), 4)
+        sizes = [re.search(r'<w:pgSz w:w="(\d+)" w:h="(\d+)"( w:orient="landscape")?/>', s).groups() for s in sects]
+        self.assertEqual(sizes[0], ("11906", "16838", None))
+        self.assertEqual(sizes[1], ("23811", "16838", ' w:orient="landscape"'))
+        self.assertEqual(sizes[2], ("10318", "14570", None))
+        self.assertEqual(sizes[3], ("11906", "16838", None))  # unknown -> A4
+        self.assertEqual(['textDirection w:val="tbRl"' in s for s in sects], [False, False, True, False])
+        # Text stays in its own page/section, in order
+        for t in ("A4縦の横書き", "A3横", "B5縦の縦書き", "サイズ不明"):
+            self.assertIn(t, doc)
+
+    def test_service_reports_source_paper_size_and_writing_direction(self) -> None:
+        """PDF page size (rotation applied), image DPI / standard-paper guess, and the
+        縦書き judgement used for the Word section of each page."""
+        import pypdfium2 as pdfium
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pdf_path = root / "sizes.pdf"
+            c = canvas.Canvas(str(pdf_path), pagesize=(595.28, 841.89))
+            c.showPage()
+            c.setPageSize((1190.55, 841.89))
+            c.showPage()
+            c.save()
+            doc = pdfium.PdfDocument(str(pdf_path))
+            try:
+                self.assertEqual(
+                    tuple(round(v) for v in NdlOcrBackendService._pdf_page_size_pt(doc, 0)), (595, 842)
+                )
+                self.assertEqual(
+                    tuple(round(v) for v in NdlOcrBackendService._pdf_page_size_pt(doc, 1)), (1191, 842)
+                )
+            finally:
+                doc.close()
+
+            with_dpi = root / "dpi.png"
+            Image.new("RGB", (1654, 2339), "white").save(with_dpi, dpi=(200, 200))  # A4 @200dpi
+            size = NdlOcrBackendService._image_page_size_pt(str(with_dpi), 1654, 2339)
+            self.assertAlmostEqual(size[0], 595.4, delta=1.0)
+            no_dpi = root / "nodpi.jpg"
+            Image.new("RGB", (2480, 3508), "white").save(no_dpi)  # A4 @300dpi, no DPI tag
+            size = NdlOcrBackendService._image_page_size_pt(str(no_dpi), 2480, 3508)
+            self.assertAlmostEqual(size[1], 841.9, delta=1.5)
+            odd = root / "odd.png"
+            Image.new("RGB", (1000, 1000), "white").save(odd)
+            self.assertIsNone(NdlOcrBackendService._image_page_size_pt(str(odd), 1000, 1000))
+
+        vertical = {
+            "page_xml": '<PAGE WIDTH="1000" HEIGHT="1400">'
+            + "".join(
+                f'<LINE X="{900 - i * 40}" Y="100" WIDTH="30" HEIGHT="900" STRING="縦書きの本文が続く行です"/>'
+                for i in range(5)
+            )
+            + '<LINE X="100" Y="1300" WIDTH="200" HEIGHT="30" STRING="12"/></PAGE>'
+        }
+        horizontal = {
+            "page_xml": '<PAGE WIDTH="1000" HEIGHT="1400">'
+            + "".join(
+                f'<LINE X="100" Y="{100 + i * 40}" WIDTH="800" HEIGHT="30" STRING="横書きの本文が続く行です"/>'
+                for i in range(5)
+            )
+            + "</PAGE>"
+        }
+        self.assertTrue(NdlOcrBackendService._page_is_vertical(vertical))
+        self.assertFalse(NdlOcrBackendService._page_is_vertical(horizontal))
+
     def test_docx_reproduces_each_pages_own_header_footer_at_printed_position(self) -> None:
         """Word output: a page whose source has no header/footer gets none (no inheritance
         from the previous section); a registry footer with `整理番号…` at the left and the
@@ -1004,7 +1235,8 @@ class TestPdfPipeline(unittest.TestCase):
                     )
                     # The Word body holds exactly the transcribed text, nothing added
                     self.assertEqual(doc_text, expected)
-                    self.assertEqual(doc.count('w:type="page"'), 2)  # page breaks kept
+                    # page boundaries kept (one Word section per source page)
+                    self.assertEqual(doc.count("<w:pPr><w:sectPr>"), 2)
                     for out_text in (md, txt):
                         self.assertNotRegex(out_text, r"(?i)page\s*\d|no_folio\.pdf|\d\s*/\s*3")
                         for p in range(1, 4):
