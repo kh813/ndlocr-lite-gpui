@@ -982,24 +982,112 @@ def sort_blocks_reading_order(
             result.extend(_merge_vertical_column_fragments(col_items, median_w))
         return result
 
-    # Horizontal: use a vertical tolerance derived from median block height so items on the same visual line stay ordered left-to-right.
-    heights = sorted(max(b.y1 - b.y0, 4.0) for b in blocks)
-    median_h = heights[len(heights) // 2]
-    row_tol = max(4.0, median_h * 0.45)
-
-    ordered = sorted(blocks, key=lambda b: (b.y0, b.x0))
-    rows: List[List[TextBlock]] = []
-    for blk in ordered:
-        if rows and abs(blk.y0 - rows[-1][0].y0) <= row_tol:
-            rows[-1].append(blk)
-        else:
-            rows.append([blk])
-
     result = []
-    for row in rows:
-        row.sort(key=lambda b: b.x0)
+    for row in _horizontal_rows(blocks):
         result.extend(row)
     return result
+
+
+def _horizontal_rows(blocks: Sequence[TextBlock]) -> List[List[TextBlock]]:
+    """Group horizontal text blocks into visual lines (top to bottom, each left to right).
+
+    Blocks belong to the same line when their vertical extents overlap, so small glyphs
+    whose boxes sit low or high in the line (「、」「。」, brackets, superscripts) stay with
+    the line they are printed on instead of forming a line of their own."""
+    if not blocks:
+        return []
+    heights = sorted(max(b.y1 - b.y0, 1.0) for b in blocks)
+    median_h = max(heights[len(heights) // 2], 2.0)
+    rows: List[Tuple[float, float, List[TextBlock]]] = []  # (top, bottom, blocks)
+    for blk in sorted(blocks, key=lambda b: ((b.y0 + b.y1) * 0.5, b.x0)):
+        cy = (blk.y0 + blk.y1) * 0.5
+        h = max(blk.y1 - blk.y0, 1.0)
+        if rows:
+            top, bottom, items = rows[-1]
+            overlap = min(bottom, blk.y1) - max(top, blk.y0)
+            if (top <= cy <= bottom) or overlap >= 0.5 * min(h, bottom - top):
+                items.append(blk)
+                if h >= 0.6 * median_h:  # only full-height glyphs define the line's extent
+                    rows[-1] = (min(top, blk.y0), max(bottom, blk.y1), items)
+                continue
+        rows.append((blk.y0, blk.y1, [blk]))
+    out: List[List[TextBlock]] = []
+    for _t, _b, items in rows:
+        items.sort(key=lambda b: b.x0)
+        out.append(items)
+    return out
+
+
+_PUNCT_INK_SHORTFALL_AFTER = {
+    **{c: 0.6 for c in "、。，．）」』】〕〉》"},
+    **{c: 0.35 for c in "：；・！？"},
+}
+_PUNCT_INK_SHORTFALL_BEFORE = {
+    **{c: 0.6 for c in "（「『【〔〈《"},
+    **{c: 0.35 for c in "：；・"},
+}
+
+
+def _join_fragment_text(left: str, right: str, gap: float, line_h: float) -> str:
+    """Join two runs of one printed line; printed blank space between them stays a space
+    (a wide gap, e.g. 「甲　：　住所」, as a full-width space)."""
+    if not left or not right:
+        return left + right
+    a, b = left[-1], right[0]
+    # Full-width punctuation advances a whole character, but the PDF box covers only its
+    # ink (「、」 sits left in its cell, 「（」 right, 「：」 in the middle): count the rest
+    # of the cell as part of the glyph, not as blank space.
+    gap -= line_h * (_PUNCT_INK_SHORTFALL_AFTER.get(a, 0.0) + _PUNCT_INK_SHORTFALL_BEFORE.get(b, 0.0))
+    if gap >= 0.8 * line_h:
+        return left + "\u3000" + right
+    tight = gap < 0.25 * line_h
+    if tight or b in _NO_SPACE_BEFORE or a in _NO_SPACE_AFTER or (_is_cjk_char(a) and _is_cjk_char(b)):
+        return left + right
+    return left + " " + right
+
+
+def merge_line_fragments(blocks: Sequence[TextBlock], *, writing_direction: str = "auto") -> List[TextBlock]:
+    """Reading-ordered blocks, with the pieces of one printed line of a text PDF joined.
+
+    A PDF's text layer often splits one printed line into several runs (font changes,
+    punctuation, numbering, a label and its value). Those are joined into one line in
+    reading order. Only runs very far apart on the same baseline stay separate lines.
+    OCR lines are left as they are."""
+    direction = str(writing_direction or "auto").strip().lower()
+    if len(blocks) <= 1 or direction == "vertical" or (
+        direction != "horizontal" and _infer_blocks_vertical(blocks)
+    ):
+        return sort_blocks_reading_order(blocks, writing_direction=writing_direction)
+    out: List[TextBlock] = []
+    for row in _horizontal_rows(blocks):
+        line_h = sorted(max(b.y1 - b.y0, 1.0) for b in row)[len(row) // 2]
+        cur: Optional[TextBlock] = None
+        for blk in row:
+            if (
+                cur is not None
+                and cur.source == "embedded"
+                and blk.source == "embedded"
+                and not blk.is_vertical
+                and (blk.x0 - cur.x1) <= 6.0 * line_h
+            ):
+                cur = TextBlock(
+                    x0=min(cur.x0, blk.x0),
+                    y0=min(cur.y0, blk.y0),
+                    x1=max(cur.x1, blk.x1),
+                    y1=max(cur.y1, blk.y1),
+                    text=_join_fragment_text(cur.text.rstrip(), blk.text.lstrip(), blk.x0 - cur.x1, line_h),
+                    source="embedded",
+                    is_vertical=False,
+                    confidence=min(cur.confidence, blk.confidence),
+                    font_size=max(cur.font_size, blk.font_size),
+                )
+                continue
+            if cur is not None:
+                out.append(cur)
+            cur = blk
+        if cur is not None:
+            out.append(cur)
+    return out
 
 
 def analyze_pdf_page(
@@ -1136,7 +1224,7 @@ def _blocks_to_page_result(
     writing_direction: str = "auto",
 ) -> Dict[str, Any]:
     """Convert merged/extracted TextBlocks (in pixel coordinates) to upstream-compatible page_result."""
-    ordered = sort_blocks_reading_order(blocks, writing_direction=writing_direction)
+    ordered = merge_line_fragments(blocks, writing_direction=writing_direction)
     json_lines: List[Dict[str, Any]] = []
     text_layer_lines: List[Dict[str, Any]] = []
     xml_lines: List[str] = []

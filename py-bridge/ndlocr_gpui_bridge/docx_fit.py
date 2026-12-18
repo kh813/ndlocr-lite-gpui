@@ -28,7 +28,9 @@ FILL_RATIO = 0.94
 
 _STYLE_BASE_HPS = {"SectionHeading": 24, "PageHeading": 18}
 # (before, after) paragraph spacing in twips implied by each style when not explicit
-_STYLE_SPACING = {None: (0, 80), "SectionHeading": (140, 80), "PageHeading": (0, 140)}
+# Each printed line is its own Word paragraph, so ordinary paragraphs get no extra space
+# (blank lines of the source are kept as empty paragraphs)
+_STYLE_SPACING = {None: (0, 0), "SectionHeading": (140, 80), "PageHeading": (0, 140)}
 _DEFAULT_HPS = 20
 
 _TOP_RE = re.compile(r"<w:tbl>.*?</w:tbl>|<w:p>.*?</w:p>|<w:p/>", re.S)

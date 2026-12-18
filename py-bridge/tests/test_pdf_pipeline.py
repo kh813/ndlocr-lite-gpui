@@ -872,6 +872,63 @@ class TestPdfPipeline(unittest.TestCase):
         self.assertNotIn("<u>", plain)
         self.assertIn("本文の行00です", plain)
 
+    def test_text_pdf_line_split_into_runs_is_output_as_one_line_in_reading_order(self) -> None:
+        """A text PDF (e.g. exported from Word) often stores one printed line as several
+        runs: numbering, text, and punctuation whose box sits low in the line. Those runs
+        must come out as that one line, in order -- not one run per line with 「、」 and
+        「。」 pushed to lines of their own. Blank space printed in a line is kept (wide gaps
+        as a full-width space); OCR lines and vertical pages are left as they are."""
+        from ndlocr_gpui_bridge.pdf_pipeline import TextBlock, _blocks_to_page_result
+
+        def tb(x0, y0, x1, y1, text, source="embedded"):
+            return TextBlock(x0=x0, y0=y0, x1=x1, y1=y1, text=text, source=source, font_size=10.0)
+
+        # Line 1 (y 53-63): "(1)" + text + 「、」(box low: y 60-63) + text
+        # Line 2 (y 66-74): text + 「。」 (box low)
+        # Line 3: 「甲」 + wide printed space + 「：住所」 (signature block)
+        # Line 4: a full-width-wide numbering "2．" right before its text
+        blocks = [
+            tb(114, 53, 124, 63, "(1)"),
+            tb(133, 53, 298, 63, "本書の内容を第三者に開示する場合"),
+            tb(300, 60, 302, 63, "、"),
+            tb(310, 54, 484, 63, "あらかじめ書面により承諾を得るものと"),
+            tb(133, 66, 288, 74, "し、その範囲は必要最小限とする"),
+            tb(291, 71, 293, 74, "。"),
+            tb(110, 90, 120, 100, "甲"),
+            tb(150, 90, 330, 100, "：東京都千代田区一丁目1番1号"),
+            tb(93, 110, 98, 120, "2"),
+            tb(99, 117, 102, 120, "．"),
+            tb(113, 110, 300, 120, "当事者は、本書の定めに従い"),
+        ]
+        res = _blocks_to_page_result(
+            blocks, page_name="p", img_width=600, img_height=850, strategy="embedded_text"
+        )
+        self.assertEqual(
+            res["text"].split("\n"),
+            [
+                "(1)\u3000本書の内容を第三者に開示する場合、あらかじめ書面により承諾を得るものと",
+                "し、その範囲は必要最小限とする。",
+                "甲\u3000：東京都千代田区一丁目1番1号",
+                "2．当事者は、本書の定めに従い",
+            ],
+        )
+        self.assertEqual(res["page_xml"].count("<LINE "), 4)
+
+        # OCR lines on one baseline (e.g. separate table cells) are not joined
+        ocr = [tb(100, 10, 200, 30, "会社法人等番号", "ocr"), tb(220, 10, 400, 30, "0100-01-123456", "ocr")]
+        res = _blocks_to_page_result(ocr, page_name="p", img_width=600, img_height=850, strategy="full_ocr")
+        self.assertEqual(res["text"].split("\n"), ["会社法人等番号", "0100-01-123456"])
+
+        # Vertical pages keep their column handling
+        vert = [
+            TextBlock(x0=500, y0=100, x1=512, y1=400, text="縦書きの一行目です", is_vertical=True, font_size=12.0),
+            TextBlock(x0=480, y0=100, x1=492, y1=300, text="二行目です", is_vertical=True, font_size=12.0),
+        ]
+        res = _blocks_to_page_result(
+            vert, page_name="p", img_width=600, img_height=850, strategy="embedded_text", writing_direction="vertical"
+        )
+        self.assertEqual(res["text"].split("\n"), ["縦書きの一行目です", "二行目です"])
+
     def test_word_keeps_each_source_page_on_one_word_page_by_setting_smaller_type(self) -> None:
         """Word page breaks only where the source's pages end: a page whose text would run
         past the Word page is set in smaller type (with exact line pitch) instead of
@@ -964,7 +1021,7 @@ class TestPdfPipeline(unittest.TestCase):
         per_line = line_len // 200  # 10pt full-width characters per line = 45
         para = lambda n: f'<w:p><w:r><w:t>{"字" * n}</w:t></w:r></w:p>'
         pitch = round(20 * 10 * docx_fit.LINE_PITCH)
-        after = 80
+        after = 0  # each printed line is its own paragraph: no space after it
         self.assertEqual(docx_fit.estimate_page_height(para(per_line), line_len), pitch + after)
         self.assertEqual(docx_fit.estimate_page_height(para(per_line + 1), line_len), 2 * pitch + after)
         self.assertEqual(docx_fit.estimate_page_height(para(3 * per_line), line_len), 3 * pitch + after)
@@ -975,7 +1032,7 @@ class TestPdfPipeline(unittest.TestCase):
         # (sz 10), and the estimate must use that written size, not 4.8pt
         self.assertEqual(
             docx_fit.estimate_page_height(para(1), line_len, 0.48),
-            round(10 * 10 * docx_fit.LINE_PITCH) + round(80 * 0.48),
+            round(10 * 10 * docx_fit.LINE_PITCH) + round(after * 0.48),
         )
         # Type is never set below the legibility floor, even for an impossible page
         huge = para(per_line) * 400
