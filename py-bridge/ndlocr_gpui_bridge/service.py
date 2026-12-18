@@ -1751,11 +1751,11 @@ class NdlOcrBackendService:
                     docx_pages,
                     header_text=hf_info.header_text if hf_info is not None else "",
                     footer_text=hf_info.footer_text if hf_info is not None else "",
-                    include_page_numbers=(
-                        (hf_info.has_page_numbers or len(docx_pages) > 1)
-                        if hf_info is not None
-                        else False
-                    ),
+                    # Only when the source itself prints page numbers: the output must not
+                    # show text (a page number) that the scanned / PDF pages do not contain.
+                    include_page_numbers=bool(hf_info is not None and hf_info.has_page_numbers),
+                    # No synthetic "file — Page N" headings in the body either.
+                    include_page_headers=False,
                     page_number_position=(
                         hf_info.page_number_position if hf_info is not None else "footer"
                     ),
@@ -2022,11 +2022,11 @@ class NdlOcrBackendService:
                         merged_docx_pages,
                         header_text=hf_img.header_text if hf_img is not None else "",
                         footer_text=hf_img.footer_text if hf_img is not None else "",
-                        include_page_numbers=(
-                            (hf_img.has_page_numbers or len(merged_docx_pages) > 1)
-                            if hf_img is not None
-                            else False
-                        ),
+                        # Only when the source itself prints page numbers: the output must not
+                        # show text (a page number) that the scanned / PDF pages do not contain.
+                        include_page_numbers=bool(hf_img is not None and hf_img.has_page_numbers),
+                        # No synthetic "file — Page N" headings in the body either.
+                        include_page_headers=False,
                         page_number_position=(
                             hf_img.page_number_position if hf_img is not None else "footer"
                         ),

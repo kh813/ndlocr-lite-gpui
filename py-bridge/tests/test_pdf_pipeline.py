@@ -740,6 +740,109 @@ class TestPdfPipeline(unittest.TestCase):
             self.assertNotRegex(doc, r"\d+/82")
             self.assertIn("本文の内容その3", doc)
 
+    def test_document_without_printed_page_numbers_gets_none_in_any_output(self) -> None:
+        """Only text printed on the source pages is transcribed: a multi-page scan with no
+        page numbers must not gain a Word `PAGE / NUMPAGES` footer, a `page_numbers`
+        frontmatter, or synthetic `file — Page N` headings (header/footer separation ON
+        and OFF)."""
+        import re
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pdf_path = root / "no_folio.pdf"
+            c = canvas.Canvas(str(pdf_path), pagesize=(595, 842))
+            for i in range(3):
+                png = root / f"p{i}.png"
+                img = Image.new("RGB", (1240, 1754), "white")
+                ImageDraw.Draw(img).rectangle((100, 1300, 600, 1330), fill="black")
+                img.save(png)
+                c.drawImage(str(png), 0, 0, width=595, height=842)
+                c.showPage()
+            c.save()
+
+            def fake_upstream_ocr(*, img, inputname, **_kw):
+                fake_upstream_ocr.n += 1
+                h, w = img.shape[:2]
+                rows = [f"第{fake_upstream_ocr.n}章の見出し", f"本文その{fake_upstream_ocr.n}です。"]
+                xml = "".join(
+                    f'<LINE TYPE="本文" ORDER="{k}" X="{int(w * 0.1)}" Y="{int(h * (0.3 + 0.1 * k))}" '
+                    f'WIDTH="{int(w * 0.6)}" HEIGHT="{int(h * 0.015)}" CONF="0.95" STRING="{t}"/>'
+                    for k, t in enumerate(rows)
+                )
+                text = "\n".join(rows)
+                return {
+                    "page_xml": f'<OCRDATASET><PAGE IMAGENAME="{inputname}" WIDTH="{w}" HEIGHT="{h}">{xml}</PAGE></OCRDATASET>',
+                    "text": text,
+                    "markdown_text": text,
+                    "markdown_styles": {},
+                    "json_lines": [],
+                    "text_layer_lines": [],
+                    "img_width": w,
+                    "img_height": h,
+                    "img_name": inputname,
+                    "line_count": len(rows),
+                    "vertical_line_count": 0,
+                }
+
+            for strip in (True, False):
+                with self.subTest(strip_headers_footers=strip):
+                    fake_upstream_ocr.n = 0
+                    svc = NdlOcrBackendService(emit_event=lambda _t, _p: None)
+                    try:
+                        svc.initialize([])
+                        svc.ensure_runtime_modules_loaded()
+                        svc._models_ready = True
+                        svc.prepare_input_file(str(pdf_path))
+                        with mock.patch.object(
+                            svc._ocr, "_run_ocr_on_image_array", side_effect=fake_upstream_ocr
+                        ):
+                            res = svc.run_ocr(
+                                output_dir=str(root / f"out_{strip}"),
+                                config_override={
+                                    "pdf_input_mode": "ocr",
+                                    "strip_headers_footers": strip,
+                                    "table_structure": False,
+                                    "txt": True,
+                                    "markdown": True,
+                                    "docx": True,
+                                    "tei": False,
+                                    "pdf": False,
+                                    "visualize": False,
+                                },
+                                auto_load_models=False,
+                            )
+                    finally:
+                        svc.cleanup()
+
+                    out = Path(res["effective_output_dir"])
+                    md = (out / "no_folio.md").read_text(encoding="utf-8")
+                    txt = (out / "no_folio.txt").read_text(encoding="utf-8")
+                    self.assertNotIn("page_numbers", md)
+                    self.assertNotIn("footer:", md)
+                    with zipfile.ZipFile(out / "no_folio.docx") as zf:
+                        names = set(zf.namelist())
+                        doc = zf.read("word/document.xml").decode("utf-8")
+                        hf_parts = "".join(
+                            zf.read(n).decode("utf-8")
+                            for n in ("word/header1.xml", "word/footer1.xml")
+                            if n in names
+                        )
+                    self.assertNotIn('w:instr="PAGE"', hf_parts)
+                    self.assertNotIn('w:instr="NUMPAGES"', hf_parts)
+                    doc_text = "".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", doc))
+                    expected = "".join(
+                        f"第{p}章の見出し本文その{p}です。" for p in range(1, 4)
+                    )
+                    # The Word body holds exactly the transcribed text, nothing added
+                    self.assertEqual(doc_text, expected)
+                    self.assertEqual(doc.count('w:type="page"'), 2)  # page breaks kept
+                    for out_text in (md, txt):
+                        self.assertNotRegex(out_text, r"(?i)page\s*\d|no_folio\.pdf|\d\s*/\s*3")
+                        for p in range(1, 4):
+                            self.assertIn(f"第{p}章の見出し", out_text)
+                            self.assertIn(f"本文その{p}です。", out_text)
+
     def test_header_footer_and_page_number_separation_word_and_markdown(self) -> None:
         """Verify repeated headers, footers, and page numbers are stripped from body
         and mapped to native Word header1.xml / footer1.xml (PAGE/NUMPAGES) + Markdown frontmatter."""
