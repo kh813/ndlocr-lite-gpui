@@ -44,6 +44,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v5
       - uses: Swatinem/rust-cache@v2
@@ -72,12 +74,64 @@ jobs:
           TAG: ${{ needs.prepare-release.outputs.tag }}
         run: gh release upload "$TAG" "dist/ndlocr-lite-alt-${TAG}-macos-arm64.tar.gz" --clobber
 
+  # GitHub's Apple Silicon runners are sometimes unavailable ("The job was not acquired by
+  # Runner ... capacity constraints"), which cancels build-macos-arm64 before it starts.
+  # Then the arm64 app is cross-compiled on an Intel Mac runner instead, so a release
+  # always gets its macOS asset. The release commit's full Rust + Python test suite has
+  # already run on Apple Silicon in CI (and runs in build-macos-arm64 when it gets a runner).
+  build-macos-arm64-fallback:
+    needs: [prepare-release, build-macos-arm64]
+    if: ${{ always() && needs.prepare-release.result == 'success' && needs.build-macos-arm64.result != 'success' }}
+    timeout-minutes: 40
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gpui-frontend -> target
+      - name: Cross-compile arm64 binary and build the .app bundle
+        env:
+          CARGO_BUILD_TARGET: aarch64-apple-darwin
+        run: |
+          cargo build --release --manifest-path gpui-frontend/Cargo.toml
+          # build_bundle.sh packages target/release/ndlocr-lite-alt; its own cargo build is
+          # then a no-op for the same target
+          mkdir -p gpui-frontend/target/release
+          cp gpui-frontend/target/aarch64-apple-darwin/release/ndlocr-lite-alt gpui-frontend/target/release/ndlocr-lite-alt
+          ./scripts/build_bundle.sh "$PWD"
+          file ndlocr-lite-alt.app/Contents/MacOS/ndlocr-lite-alt
+          lipo -archs ndlocr-lite-alt.app/Contents/MacOS/ndlocr-lite-alt | grep -qx arm64
+      - name: Package macOS arm64 release archive
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          STAGE="$(mktemp -d)"
+          PKG="${STAGE}/ndlocr-lite-alt-${TAG}-macos-arm64"
+          mkdir -p "$PKG"
+          cp -R ndlocr-lite-alt.app "$PKG/"
+          cp README.md LICENSE THIRD_PARTY_LICENSES.md "$PKG/"
+          mkdir -p dist
+          tar -czf "dist/ndlocr-lite-alt-${TAG}-macos-arm64.tar.gz" -C "$STAGE" "ndlocr-lite-alt-${TAG}-macos-arm64"
+          rm -rf "$STAGE"
+      - name: Upload macOS arm64 asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: gh release upload "$TAG" "dist/ndlocr-lite-alt-${TAG}-macos-arm64.tar.gz" --clobber
+
   build-windows-x64:
     needs: prepare-release
     timeout-minutes: 25
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v5
       - uses: Swatinem/rust-cache@v2
