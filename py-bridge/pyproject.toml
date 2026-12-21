@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ndlocr-gpui-bridge"
-version = "0.3.16"
+version = "0.3.17"
 license = "Apache-2.0"
 description = "Thin JSON-RPC stdio bridge for NDLOCR-Lite GPUI frontend"
 requires-python = ">=3.11"
