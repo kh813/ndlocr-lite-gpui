@@ -372,13 +372,108 @@ fi
     )
 }
 
+/// Ask Security.framework where a translocated `.app` really lives on disk.
+/// `SecTranslocateCreateOriginalPathForURL` is looked up at run time, so a macOS that lacks it
+/// simply yields `None`.
+#[cfg(target_os = "macos")]
+fn original_path_for_translocated(app: &Path) -> Option<PathBuf> {
+    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    type CFTypeRef = *const c_void;
+    type OriginalPathFn = unsafe extern "C" fn(CFTypeRef, *mut CFTypeRef) -> CFTypeRef;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(
+            alloc: CFTypeRef,
+            buf: *const u8,
+            len: isize,
+            is_dir: u8,
+        ) -> CFTypeRef;
+        fn CFURLGetFileSystemRepresentation(
+            url: CFTypeRef,
+            resolve_against_base: u8,
+            buf: *mut u8,
+            max_len: isize,
+        ) -> u8;
+        fn CFRelease(cf: CFTypeRef);
+    }
+    unsafe extern "C" {
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    const RTLD_LAZY: c_int = 0x1;
+
+    unsafe {
+        let lib = dlopen(
+            c"/System/Library/Frameworks/Security.framework/Security".as_ptr(),
+            RTLD_LAZY,
+        );
+        if lib.is_null() {
+            return None;
+        }
+        let sym = dlsym(lib, c"SecTranslocateCreateOriginalPathForURL".as_ptr());
+        if sym.is_null() {
+            return None;
+        }
+        let original_path: OriginalPathFn = std::mem::transmute(sym);
+
+        let bytes = app.as_os_str().as_bytes();
+        let url = CFURLCreateFromFileSystemRepresentation(
+            std::ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            1,
+        );
+        if url.is_null() {
+            return None;
+        }
+        let mut err: CFTypeRef = std::ptr::null();
+        let orig = original_path(url, &mut err);
+        CFRelease(url);
+        if !err.is_null() {
+            CFRelease(err);
+        }
+        if orig.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u8; 4096];
+        let ok = CFURLGetFileSystemRepresentation(orig, 1, buf.as_mut_ptr(), buf.len() as isize);
+        CFRelease(orig);
+        if ok == 0 {
+            return None;
+        }
+        let path = CStr::from_ptr(buf.as_ptr() as *const c_char).to_bytes();
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(path));
+        let path = PathBuf::from(path.to_string_lossy().trim_end_matches('/'));
+        (path.extension().and_then(|s| s.to_str()) == Some("app")
+            && !path.to_string_lossy().contains("AppTranslocation"))
+        .then_some(path)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+fn original_path_for_translocated(_app: &Path) -> Option<PathBuf> {
+    None
+}
+
 /// Resolve where macOS self-update should place the updated `.app`:
 /// - If running from a writable `.app` bundle (not AppTranslocation / read-only DMG): replace in-place.
 /// - Otherwise (e.g. AppTranslocation from Downloads or read-only `/Applications`): install permanently
 ///   into `~/Applications/ndlocr-lite-alt.app` so Gatekeeper prompts never recur on future updates.
 #[allow(dead_code)]
 pub fn resolve_macos_update_target(exe_path: &Path) -> Result<(PathBuf, bool), String> {
-    if let Some(current_app) = current_macos_app_bundle(exe_path) {
+    if let Some(running_app) = current_macos_app_bundle(exe_path) {
+        // A quarantined app is run from a random read-only AppTranslocation mount. Map it back
+        // to where the user actually put it, so the update replaces that copy instead of
+        // dropping a second one into ~/Applications.
+        let current_app = if running_app.to_string_lossy().contains("AppTranslocation") {
+            original_path_for_translocated(&running_app).unwrap_or(running_app)
+        } else {
+            running_app
+        };
         let s = current_app.to_string_lossy();
         let is_readonly_mount = s.contains("AppTranslocation") || s.starts_with("/Volumes/");
         if !is_readonly_mount {
@@ -542,9 +637,7 @@ pub fn download_and_schedule_gui_update(
         })?;
         let _ = fs::remove_file(&probe);
 
-        let stage_root = user_app_support_dir()
-            .join("tmp")
-            .join(format!("gui-update-{}", std::process::id()));
+        let stage_root = env::temp_dir().join(format!("ndlocr-gui-update-{}", std::process::id()));
         let _ = fs::remove_dir_all(&stage_root);
         fs::create_dir_all(&stage_root).map_err(|e| e.to_string())?;
         let archive_path = stage_root.join("release.zip");
@@ -652,9 +745,7 @@ pub fn download_and_schedule_gui_update(
         let exe_path = env::current_exe().map_err(|e| e.to_string())?;
         let (target_app, relocated_to_user_apps) = resolve_macos_update_target(&exe_path)?;
 
-        let stage_root = user_app_support_dir()
-            .join("tmp")
-            .join(format!("gui-update-{}", std::process::id()));
+        let stage_root = env::temp_dir().join(format!("ndlocr-gui-update-{}", std::process::id()));
         let _ = fs::remove_dir_all(&stage_root);
         fs::create_dir_all(&stage_root).map_err(|e| e.to_string())?;
         let archive_path = stage_root.join("release.tar.gz");
