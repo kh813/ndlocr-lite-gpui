@@ -465,12 +465,26 @@ fn original_path_for_translocated(_app: &Path) -> Option<PathBuf> {
 ///   into `~/Applications/ndlocr-lite-alt.app` so Gatekeeper prompts never recur on future updates.
 #[allow(dead_code)]
 pub fn resolve_macos_update_target(exe_path: &Path) -> Result<(PathBuf, bool), String> {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME environment variable is not set.".to_string())?;
+    resolve_macos_update_target_with(exe_path, &home, original_path_for_translocated)
+}
+
+/// `resolve_macos_update_target` with the home folder and the AppTranslocation lookup
+/// passed in, so the choice can be tested without a real translocated launch.
+#[allow(dead_code)]
+pub(crate) fn resolve_macos_update_target_with(
+    exe_path: &Path,
+    home: &Path,
+    original_path: impl Fn(&Path) -> Option<PathBuf>,
+) -> Result<(PathBuf, bool), String> {
     if let Some(running_app) = current_macos_app_bundle(exe_path) {
         // A quarantined app is run from a random read-only AppTranslocation mount. Map it back
         // to where the user actually put it, so the update replaces that copy instead of
         // dropping a second one into ~/Applications.
         let current_app = if running_app.to_string_lossy().contains("AppTranslocation") {
-            original_path_for_translocated(&running_app).unwrap_or(running_app)
+            original_path(&running_app).unwrap_or(running_app)
         } else {
             running_app
         };
@@ -486,13 +500,16 @@ pub fn resolve_macos_update_target(exe_path: &Path) -> Result<(PathBuf, bool), S
             }
         }
     }
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| "HOME environment variable is not set.".to_string())?;
     let user_apps = home.join("Applications");
     fs::create_dir_all(&user_apps)
         .map_err(|e| format!("Failed to create {}: {}", user_apps.display(), e))?;
     Ok((user_apps.join("ndlocr-lite-alt.app"), true))
+}
+
+/// Where a GUI self-update downloads and unpacks the new release: the system temp folder
+/// (`$TMPDIR` / `%TEMP%`), never next to the installed app or in the user's data folder.
+pub(crate) fn gui_update_stage_root(pid: u32) -> PathBuf {
+    env::temp_dir().join(format!("ndlocr-gui-update-{}", pid))
 }
 
 /// Build the detached Windows PowerShell updater script that waits for the current PID to exit,
@@ -637,7 +654,7 @@ pub fn download_and_schedule_gui_update(
         })?;
         let _ = fs::remove_file(&probe);
 
-        let stage_root = env::temp_dir().join(format!("ndlocr-gui-update-{}", std::process::id()));
+        let stage_root = gui_update_stage_root(std::process::id());
         let _ = fs::remove_dir_all(&stage_root);
         fs::create_dir_all(&stage_root).map_err(|e| e.to_string())?;
         let archive_path = stage_root.join("release.zip");
@@ -745,7 +762,7 @@ pub fn download_and_schedule_gui_update(
         let exe_path = env::current_exe().map_err(|e| e.to_string())?;
         let (target_app, relocated_to_user_apps) = resolve_macos_update_target(&exe_path)?;
 
-        let stage_root = env::temp_dir().join(format!("ndlocr-gui-update-{}", std::process::id()));
+        let stage_root = gui_update_stage_root(std::process::id());
         let _ = fs::remove_dir_all(&stage_root);
         fs::create_dir_all(&stage_root).map_err(|e| e.to_string())?;
         let archive_path = stage_root.join("release.tar.gz");
@@ -1004,14 +1021,202 @@ mod tests {
         assert!(script.contains("ndlocr-lite-alt.exe"));
     }
 
+    /// A fresh, empty scratch folder under the system temp dir for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("ndlocr-updater-test-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fake_app(dir: &Path, marker: &str) -> PathBuf {
+        let app = dir.join("ndlocr-lite-alt.app");
+        let macos = app.join("Contents").join("MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        fs::create_dir_all(app.join("Contents").join("Resources")).unwrap();
+        fs::write(macos.join("ndlocr-lite-alt"), marker).unwrap();
+        app
+    }
+
+    const TRANSLOCATED_EXE: &str =
+        "/private/var/folders/qn/test/T/AppTranslocation/ABC/d/ndlocr-lite-alt.app/Contents/MacOS/ndlocr-lite-alt";
+
+    /// Regression (v0.3.17): a quarantined app installed in its own folder
+    /// (~/Applications/ndlocr-lite-alt/ndlocr-lite-alt.app) runs from AppTranslocation;
+    /// the update must replace that copy, not create ../ndlocr-lite-alt.app next to the folder.
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_translocated_update_relocates_to_user_applications() {
-        let exe = Path::new(
-            "/private/var/folders/qn/test/T/AppTranslocation/ABC/d/ndlocr-lite-alt.app/Contents/MacOS/ndlocr-lite-alt",
-        );
-        let (target, relocated) = resolve_macos_update_target(exe).expect("resolve target");
+    fn macos_translocated_update_replaces_the_original_install_in_place() {
+        let root = scratch("translocated");
+        let home = root.join("home");
+        let install_dir = home.join("Applications").join("ndlocr-lite-alt");
+        let original = fake_app(&install_dir, "old");
+
+        let orig = original.clone();
+        let (target, relocated) =
+            resolve_macos_update_target_with(Path::new(TRANSLOCATED_EXE), &home, move |p| {
+                assert!(p.to_string_lossy().contains("AppTranslocation"));
+                Some(orig.clone())
+            })
+            .expect("resolve target");
+        assert_eq!(target, original);
+        assert!(!relocated);
+        // nothing was created next to the install folder
+        assert!(!home.join("Applications").join("ndlocr-lite-alt.app").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// When macOS cannot say where a translocated app came from, the update falls back to
+    /// ~/Applications/ndlocr-lite-alt.app (and says so).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_translocated_update_without_original_relocates_to_user_applications() {
+        let root = scratch("relocate");
+        let home = root.join("home");
+        let (target, relocated) =
+            resolve_macos_update_target_with(Path::new(TRANSLOCATED_EXE), &home, |_| None).unwrap();
         assert!(relocated);
-        assert!(target.ends_with("Applications/ndlocr-lite-alt.app"));
+        assert_eq!(target, home.join("Applications").join("ndlocr-lite-alt.app"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An app run from where it is installed (writable folder) is replaced in place; the
+    /// translocation lookup is not even consulted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_update_of_a_writable_install_replaces_it_in_place() {
+        let root = scratch("inplace");
+        let install_dir = root.join("Apps").join("ndlocr-lite-alt");
+        let app = fake_app(&install_dir, "old");
+        let exe = app.join("Contents").join("MacOS").join("ndlocr-lite-alt");
+        let (target, relocated) = resolve_macos_update_target_with(&exe, &root.join("home"), |_| {
+            panic!("not translocated: no lookup expected")
+        })
+        .unwrap();
+        assert_eq!(target, app);
+        assert!(!relocated);
+        // the write probe leaves nothing behind
+        let left: Vec<_> = fs::read_dir(&install_dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("ndlocr-lite-alt.app")]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The real Security.framework lookup is safe on a path that is not translocated.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_original_path_lookup_returns_none_for_a_non_translocated_path() {
+        assert_eq!(original_path_for_translocated(Path::new(TRANSLOCATED_EXE).parent().unwrap()), None);
+        assert_eq!(original_path_for_translocated(Path::new("/Applications/Nope.app")), None);
+    }
+
+    /// Regression (v0.3.17): download / unpack go to the system temp folder, not next to the
+    /// installed app or into ~/.ndlocr-lite-alt/tmp.
+    #[test]
+    fn gui_update_staging_is_in_the_system_temp_folder() {
+        let stage = gui_update_stage_root(4242);
+        assert!(stage.starts_with(env::temp_dir()), "{}", stage.display());
+        assert!(!stage.starts_with(user_app_support_dir()));
+        assert_eq!(stage.file_name().unwrap(), "ndlocr-gui-update-4242");
+    }
+
+    /// Run the generated macOS replace script for real (with `open` / `xattr` stubbed):
+    /// the new app lands exactly at the target, nothing appears beside the install folder,
+    /// the backup and the staging folder are gone, and the target is relaunched.
+    #[cfg(unix)]
+    #[test]
+    fn macos_replace_script_swaps_the_app_in_place_and_cleans_up() {
+        let root = scratch("script");
+        let install_dir = root.join("Applications").join("ndlocr-lite-alt");
+        let target = install_dir.join("ndlocr-lite-alt.app");
+        fs::create_dir_all(target.join("Contents")).unwrap();
+        fs::write(target.join("Contents").join("version"), "old").unwrap();
+        fs::write(install_dir.join("README.md"), "keep").unwrap();
+        let stage = root.join("tmp").join("ndlocr-gui-update-1");
+        let new_app = stage.join("extracted").join("ndlocr-lite-alt.app");
+        fs::create_dir_all(new_app.join("Contents")).unwrap();
+        fs::write(new_app.join("Contents").join("version"), "new").unwrap();
+
+        let (bin, log) = stub_bin(&root);
+        let dead_pid = Command::new("true").spawn().unwrap();
+        let pid = dead_pid.id();
+        let mut child = dead_pid;
+        child.wait().unwrap();
+
+        let script = root.join("apply_update.sh");
+        fs::write(&script, build_macos_replace_script(pid, &target, &new_app, &stage)).unwrap();
+        let status = Command::new("/bin/sh")
+            .arg(&script)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        assert_eq!(fs::read_to_string(target.join("Contents").join("version")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(install_dir.join("README.md")).unwrap(), "keep");
+        let mut beside: Vec<String> = fs::read_dir(&install_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        beside.sort();
+        assert_eq!(beside, vec!["README.md", "ndlocr-lite-alt.app"], "backup left behind?");
+        let apps: Vec<String> = fs::read_dir(root.join("Applications"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(apps, vec!["ndlocr-lite-alt"], "an app was created outside the install folder");
+        assert!(!stage.exists(), "staging folder not removed");
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.contains(&format!("open {}", target.display())), "{}", calls);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// If the new app cannot be moved into place, the old one is put back.
+    #[cfg(unix)]
+    #[test]
+    fn macos_replace_script_rolls_back_when_the_new_app_is_missing() {
+        let root = scratch("rollback");
+        let target = root.join("Apps").join("ndlocr-lite-alt.app");
+        fs::create_dir_all(target.join("Contents")).unwrap();
+        fs::write(target.join("Contents").join("version"), "old").unwrap();
+        let stage = root.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        let (bin, log) = stub_bin(&root);
+
+        let script = root.join("apply_update.sh");
+        fs::write(
+            &script,
+            build_macos_replace_script(999_999, &target, &stage.join("missing.app"), &stage),
+        )
+        .unwrap();
+        let status = Command::new("/bin/sh")
+            .arg(&script)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        assert_eq!(fs::read_to_string(target.join("Contents").join("version")).unwrap(), "old");
+        let left: Vec<_> = fs::read_dir(root.join("Apps")).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "backup not restored");
+        assert!(!fs::read_to_string(&log).unwrap_or_default().contains("open"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `open` and `xattr` stand-ins that only record their arguments.
+    #[cfg(unix)]
+    fn stub_bin(root: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let log = root.join("calls.log");
+        for name in ["open", "xattr"] {
+            let p = bin.join(name);
+            fs::write(&p, format!("#!/bin/sh\necho \"{} $*\" >> '{}'\n", name, log.display())).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (bin, log)
     }
 }
