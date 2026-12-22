@@ -23,7 +23,7 @@ import yaml
 from .document_analyzer import analyze_document, normalize_writing_direction
 from .docx_writer import write_docx_document
 from .flet_stub import ensure_flet_stub
-from .source_metrics import page_text_metrics
+from .source_metrics import page_text_metrics, table_frames
 from .underline import (
     detect_underlines,
     marked_page_xml,
@@ -749,6 +749,7 @@ class NdlOcrBackendService:
             str(page_result.get("page_xml") or ""),
             page_result.get("page_size_pt"),
             vertical=payload["vertical"],
+            frames=table_frames(payload.get("layout_elements")),
         )
         return payload
 

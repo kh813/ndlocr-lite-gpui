@@ -3132,6 +3132,14 @@ def _build_grid_table(
         "y0": ty0,
         "x1": tx1,
         "y1": ty1,
+        # The printed frame as a fraction of the page, so Word can put the table where and
+        # as wide as it is printed
+        "frame_ratio": (
+            round(tx0 / max(img_w, 1.0), 5),
+            round(ty0 / max(img_h, 1.0), 5),
+            round(tx1 / max(img_w, 1.0), 5),
+            round(ty1 / max(img_h, 1.0), 5),
+        ),
         "html": "".join(html_parts),
         "markdown": "\n".join(md_lines),
         "plain_text": "\n".join(plain_rows),

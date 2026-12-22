@@ -175,6 +175,26 @@ class _SectionGeometry:
         return out
 
 
+def _table_placement(elem: Dict[str, Any], geo: _SectionGeometry) -> Tuple[int, int]:
+    """(width, indent from the left margin) in twips for a table: where and as wide as its
+    printed frame when known, otherwise the full text width."""
+    full = geo.content_width
+    try:
+        x0, _y0, x1, _y1 = (float(v) for v in elem.get("frame_ratio") or ())
+    except (TypeError, ValueError):
+        return full, 0
+    if geo.vertical or not (0.0 <= x0 < x1 <= 1.0):
+        return full, 0
+    indent = int(round(x0 * geo.width)) - geo.left
+    indent = max(0, min(indent, full - 1440))
+    width = int(round((x1 - x0) * geo.width))
+    width = max(1440, min(width, full - indent))
+    # Within ~1 mm of the full text width: just use it
+    if indent <= 60 and full - width <= 60:
+        return full, 0
+    return width, indent
+
+
 # Header/footer lines: 9pt type at an exact 11pt pitch
 _HF_LINE_TWIPS = 220
 
@@ -662,8 +682,11 @@ class _HtmlTableGridParser(HTMLParser):
                 self._current_line_parts.append(cleaned)
 
 
-def html_table_to_ooxml(table_html: str, content_width: int = _A4_CONTENT_WIDTH_TWIPS) -> str:
-    """Convert an HTML table (with optional rowspan/colspan) into an OOXML `<w:tbl>` string."""
+def html_table_to_ooxml(
+    table_html: str, content_width: int = _A4_CONTENT_WIDTH_TWIPS, indent: int = 0
+) -> str:
+    """Convert an HTML table (with optional rowspan/colspan) into an OOXML `<w:tbl>` string,
+    `content_width` wide and `indent` twips in from the left margin."""
     parser = _HtmlTableGridParser()
     try:
         parser.feed(table_html)
@@ -773,9 +796,9 @@ def html_table_to_ooxml(table_html: str, content_width: int = _A4_CONTENT_WIDTH_
         "<w:tbl>"
         "<w:tblPr>"
         f'<w:tblW w:w="{sum(widths)}" w:type="dxa"/>'
-        '<w:tblLayout w:type="fixed"/>'
+        + (f'<w:tblInd w:w="{indent}" w:type="dxa"/>' if indent > 0 else "")
         # Printed ruled lines are reproduced as plain black single rules
-        "<w:tblBorders>"
+        + "<w:tblBorders>"
         '<w:top w:val="single" w:sz="6" w:space="0" w:color="000000"/>'
         '<w:left w:val="single" w:sz="6" w:space="0" w:color="000000"/>'
         '<w:bottom w:val="single" w:sz="6" w:space="0" w:color="000000"/>'
@@ -783,6 +806,7 @@ def html_table_to_ooxml(table_html: str, content_width: int = _A4_CONTENT_WIDTH_
         '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="000000"/>'
         '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="000000"/>'
         "</w:tblBorders>"
+        '<w:tblLayout w:type="fixed"/>'
         "<w:tblCellMar>"
         '<w:top w:w="60" w:type="dxa"/>'
         '<w:left w:w="100" w:type="dxa"/>'
@@ -982,7 +1006,8 @@ def write_docx_document(
                     continue
                 etype = elem.get("type")
                 if etype == "table":
-                    tbl_xml = html_table_to_ooxml(str(elem.get("html") or ""), content_width)
+                    tbl_w, tbl_ind = _table_placement(elem, geometries[min(idx, len(geometries) - 1)])
+                    tbl_xml = html_table_to_ooxml(str(elem.get("html") or ""), tbl_w, tbl_ind)
                     if tbl_xml:
                         body_parts.append(tbl_xml)
                         body_parts.append(_w_paragraph("", compact=True))

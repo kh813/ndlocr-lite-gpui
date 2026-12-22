@@ -66,10 +66,32 @@ def _page_px_size(page_xml: str) -> Optional[Tuple[float, float]]:
     return (w, h) if w > 0 and h > 0 else None
 
 
+def table_frames(elements: Any) -> List[Tuple[float, float, float, float]]:
+    """Printed table frames of a page's layout elements, as page fractions (x0, y0, x1, y1)."""
+    out: List[Tuple[float, float, float, float]] = []
+    for el in elements if isinstance(elements, list) else []:
+        if not isinstance(el, dict) or el.get("type") != "table":
+            continue
+        try:
+            x0, y0, x1, y1 = (float(v) for v in el.get("frame_ratio") or ())
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0:
+            out.append((x0, y0, x1, y1))
+    return out
+
+
 def page_text_metrics(
-    page_xml: str, page_size_pt: Optional[Sequence[float]], *, vertical: bool = False
+    page_xml: str,
+    page_size_pt: Optional[Sequence[float]],
+    *,
+    vertical: bool = False,
+    frames: Sequence[Tuple[float, float, float, float]] = (),
 ) -> Optional[Dict[str, Any]]:
     """Typesetting of one source page in points, or None when it cannot be measured.
+
+    `frames` are the page's printed table frames (page fractions): a ruled table's border
+    lies outside the text in its cells, so the text area runs out to the frames.
 
     Returns {"margins_pt": (left, top, right, bottom), "font_pt": f, "pitch_pt": p} where
     `font_pt` / `pitch_pt` may be None when the page has too little text to tell."""
@@ -92,15 +114,21 @@ def page_text_metrics(
     # wide), its bottom only on a
     # full page. Otherwise the right margin is taken as no larger than the left one and
     # the bottom as no larger than the top (symmetric margins, the common case).
-    left = min(max(min(l[0] for l in lines), _MIN_MARGIN_PT), pw * 0.3)
-    top = min(max(min(l[1] for l in lines), _MIN_MARGIN_PT), ph * 0.3)
+    boxes = [(x0 * pw, y0 * ph, x1 * pw, y1 * ph) for x0, y0, x1, y1 in frames]
+    left = min(max(min([l[0] for l in lines] + [b[0] for b in boxes]), _MIN_MARGIN_PT), pw * 0.3)
+    top = min(max(min([l[1] for l in lines] + [b[1] for b in boxes]), _MIN_MARGIN_PT), ph * 0.3)
     max_x1 = max(l[2] for l in lines)
     full_lines = sum(1 for l in lines if max_x1 - l[2] <= pw * 0.02)
     right = max(pw - max_x1, _MIN_MARGIN_PT)
     if not (full_lines >= 3 and full_lines >= 0.3 * len(lines) and max_x1 - left >= 0.5 * pw):
         right = min(right, left)
+    # A printed frame's right rule is a real edge of the text area
+    wide = [b for b in boxes if b[2] - b[0] >= 0.5 * pw]
+    if wide:
+        right = min(right, max(pw - max(b[2] for b in wide), _MIN_MARGIN_PT))
     right = min(right, pw * 0.3)
-    bottom = min(max(ph - max(l[3] for l in lines), _MIN_MARGIN_PT), top)
+    bottom_edge = max([l[3] for l in lines] + [b[3] for b in boxes])
+    bottom = min(max(ph - bottom_edge, _MIN_MARGIN_PT), top)
 
     # Type size: the advance of full-width characters along the line
     ems: List[float] = []

@@ -729,6 +729,13 @@ def build_digital_pdf_layout(
                     "type": "table",
                     "y0": vt.y0,
                     "y1": vt.y1,
+                    # printed frame as a fraction of the page (see scan_preprocess)
+                    "frame_ratio": (
+                        round(vt.x0 / pw, 5),
+                        round(vt.y0 / max(analysis.page_height_pt, 1.0), 5),
+                        round(vt.x1 / pw, 5),
+                        round(vt.y1 / max(analysis.page_height_pt, 1.0), 5),
+                    ),
                     "html": vt.html,
                     "markdown": vt.markdown,
                     "plain_text": vt.plain_text,

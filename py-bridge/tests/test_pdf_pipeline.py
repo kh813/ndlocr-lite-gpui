@@ -866,6 +866,17 @@ class TestPdfPipeline(unittest.TestCase):
         widths = [float(v) for v in re.findall(r'<col style="width:([0-9.]+)%"/>', tbl["html"])]
         self.assertEqual(len(widths), 2)
         self.assertAlmostEqual(widths[0], 100.0 * (div - fx0) / (fx1 - fx0), delta=1.5)
+        # The printed frame's position is kept, and it -- not the text in the (empty-left)
+        # frame -- sets the Word page's left margin (it was ~220pt from the text alone)
+        fr = tbl["frame_ratio"]
+        self.assertAlmostEqual(fr[0], fx0 / w, delta=0.005)
+        self.assertAlmostEqual(fr[2], fx1 / w, delta=0.005)
+        from ndlocr_gpui_bridge.source_metrics import page_text_metrics, table_frames
+
+        a4 = (595.0, 842.0)
+        self.assertGreater(page_text_metrics(page_xml, a4)["margins_pt"][0], 150.0)
+        left = page_text_metrics(page_xml, a4, frames=table_frames(elements))["margins_pt"][0]
+        self.assertAlmostEqual(left, fx0 * 595.0 / w, delta=2.0)
         self.assertIn("<u>本文の行00です</u>", tbl["html"])
         self.assertIn("<u>本文の行05です</u>", md)
         self.assertNotIn("<u>本文の行06です</u>", md)
@@ -1008,6 +1019,74 @@ class TestPdfPipeline(unittest.TestCase):
         m = page_text_metrics(page(cols, vertical=True), a4, vertical=True)
         self.assertAlmostEqual(m["font_pt"], 10.0, delta=0.05)
         self.assertAlmostEqual(m["pitch_pt"], 18.0, delta=0.05)
+
+    def test_registry_table_frame_sets_the_text_area_and_the_word_table_position(self) -> None:
+        """A registry (登記簿) page is one large ruled table on A4. Its text sits inside the
+        cells, a little in from the printed rules, so measuring the text area from the text
+        alone made the left margin too wide and set the Word table off to the right. The
+        table's printed frame now bounds the text area, and the Word table is placed at the
+        frame's own position and width."""
+        from ndlocr_gpui_bridge.source_metrics import page_text_metrics, table_frames
+
+        a4 = (595.0, 842.0)
+        # 2x-resolution scan; frame x 40..555pt, y 100..780pt; label column text at x=50,
+        # content text from x=140 with ragged right ends
+        frame = (40 / 595, 100 / 842, 555 / 595, 780 / 842)
+        lines = [(50, 110 + 30 * i, 70, 11, "所在地番") for i in range(20)]
+        lines += [(140, 110 + 30 * i, 300 + (i % 5) * 20, 11, "あ" * 30) for i in range(20)]
+        body = "".join(
+            f'<LINE X="{x * 2}" Y="{y * 2}" WIDTH="{w * 2}" HEIGHT="{h * 2}" STRING="{t}"/>'
+            for x, y, w, h, t in lines
+        )
+        page_xml = f'<PAGE WIDTH="1190" HEIGHT="1684">{body}</PAGE>'
+        elements = [{"type": "table", "html": "<table></table>", "frame_ratio": frame}]
+        self.assertEqual(len(table_frames(elements)), 1)
+
+        # text alone: left margin at the text (50pt), right mirrored from it
+        self.assertEqual(page_text_metrics(page_xml, a4)["margins_pt"][0], 50.0)
+        m = page_text_metrics(page_xml, a4, frames=table_frames(elements))
+        left, top, right, _bottom = m["margins_pt"]
+        self.assertAlmostEqual(left, 40.0, delta=0.05)
+        self.assertAlmostEqual(top, 100.0, delta=0.05)
+        self.assertAlmostEqual(right, 40.0, delta=0.05)
+
+        html = (
+            '<table><colgroup><col style="width:20%"/><col style="width:80%"/></colgroup>'
+            "<tr><td>所在</td><td>千代田区</td></tr></table>"
+        )
+
+        def word_tables(frame_ratio):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                path = Path(tmpdir) / "r.docx"
+                write_docx_document(
+                    path,
+                    [{
+                        "text": "",
+                        "layout_elements": [{"type": "table", "html": html, "frame_ratio": frame_ratio}],
+                        "page_size_pt": a4,
+                        "text_metrics": m,
+                    }],
+                    include_page_headers=False,
+                )
+                with zipfile.ZipFile(path) as zf:
+                    doc = zf.read("word/document.xml").decode("utf-8")
+            return re.findall(r"<w:tblPr>(.*?)</w:tblPr>", doc), doc
+
+        # the frame fills the text area: full width from the left margin, no indent
+        (tblpr,), doc = word_tables(frame)
+        self.assertIn('<w:pgMar w:top="2000" w:right="800" w:bottom="1240" w:left="800"', doc)
+        self.assertIn('<w:tblW w:w="10300" w:type="dxa"/>', tblpr)  # 595pt = 11900tw, - 2 * 800
+        self.assertNotIn("tblInd", tblpr)
+        # a narrower frame further in keeps its printed position and width
+        (tblpr,), _ = word_tables((100 / 595, 0.2, 400 / 595, 0.5))
+        self.assertIn('<w:tblInd w:w="1200" w:type="dxa"/>', tblpr)  # (100 - 40) pt
+        self.assertIn('<w:tblW w:w="6000" w:type="dxa"/>', tblpr)  # 300 pt
+        # CT_TblPr element order (Word rejects out-of-order properties)
+        order = [t for t in re.findall(r"<w:(\w+)", tblpr) if t in ("tblW", "tblInd", "tblBorders", "tblLayout", "tblCellMar")]
+        self.assertEqual(order, ["tblW", "tblInd", "tblBorders", "tblLayout", "tblCellMar"])
+        # without a frame (older results, detected-table tokens): full text width as before
+        (tblpr,), _ = word_tables(None)
+        self.assertIn('<w:tblW w:w="10300" w:type="dxa"/>', tblpr)
 
     def test_word_page_set_in_source_margins_type_size_and_line_pitch(self) -> None:
         """With the source's typesetting measured, the Word section takes the source's
